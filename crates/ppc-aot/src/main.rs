@@ -1,0 +1,38 @@
+use ppc_aot::{Function, emit};
+use std::path::Path;
+#[path = "../../private_output.rs"]
+mod private_output;
+fn hex(value: &str) -> Result<u32, Box<dyn std::error::Error>> {
+    Ok(u32::from_str_radix(value.trim_start_matches("0x"), 16)?)
+}
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let args: Vec<_> = std::env::args().collect();
+    if args.len() != 5 {
+        return Err("usage: ppc-aot MAPPED_IMAGE BASE_HEX FUNCTION_SPEC PRIVATE_OUTPUT.rs\nSpec lines: ADDRESS_HEX INSTRUCTION_COUNT; # comments allowed".into());
+    }
+    let output = private_output::prepare(&std::env::current_dir()?, Path::new(&args[4]), "rs")?;
+    let image = std::fs::read(&args[1])?;
+    let base = hex(&args[2])?;
+    let mut functions = Vec::new();
+    for line in std::fs::read_to_string(&args[3])?.lines() {
+        let line = line.split('#').next().unwrap().trim();
+        if line.is_empty() {
+            continue;
+        }
+        let fields: Vec<_> = line.split_whitespace().collect();
+        if fields.len() != 2 {
+            return Err("malformed function spec".into());
+        }
+        functions.push(Function {
+            address: hex(fields[0])?,
+            instructions: fields[1].parse()?,
+        });
+    }
+    let source = emit(&image, base, &functions)?;
+    private_output::replace_atomically(&output, source.as_bytes())?;
+    println!(
+        "Emitted {} bounded functions; compile generated source separately. No game execution performed.",
+        functions.len()
+    );
+    Ok(())
+}

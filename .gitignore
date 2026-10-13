@@ -1,0 +1,25 @@
+/skate 2 xbox 360 rom files/
+/private/
+/target/
+/tools/cargo/
+/tools/rustup/
+/tools/downloads/
+/tools/npm-cache/
+/tools/android/
+/tools/reference-extractor/
+/tools/rea*/
+/tools/providers*/
+/tools/ghidra*/
+/tools/jdk*/
+/tools/references/
+/release-staging/
+*.log
+*.dmp
+*.xex
+*.iso
+*.rar
+*.rdc
+*.xtr
+*.save
+*.pem
+*.key

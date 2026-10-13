@@ -1,0 +1,6 @@
+cmake_minimum_required(VERSION 3.25)
+project(SkateRustReferenceExtractor LANGUAGES CXX)
+find_package(rexglue CONFIG REQUIRED)
+add_executable(reference-extractor main.cpp)
+target_compile_features(reference-extractor PRIVATE cxx_std_23)
+target_link_libraries(reference-extractor PRIVATE rex::runtime)

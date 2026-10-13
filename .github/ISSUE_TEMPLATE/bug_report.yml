@@ -1,0 +1,27 @@
+name: Reproducible issue
+description: Report an issue in a named research build or future player build.
+body:
+  - type: textarea
+    id: build
+    attributes:
+      label: Build and platform
+      description: Build hash/version, OS, device, CPU/GPU, driver, controller and connection type. Do not include personal paths or account data.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Reproduction and result
+      description: Exact steps, expected result, observed result, and whether it repeats. Name the mission/location or tool command without uploading game assets or personal saves.
+    validations:
+      required: true
+  - type: textarea
+    id: graphics
+    attributes:
+      label: Graphics and timing context
+      description: Output/internal resolution, quality, cap/refresh, power mode, temperatures, session duration, cold/warm cache, and simulation speed. Separate presentation FPS from useful rendered frames.
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Sanitized evidence
+      description: Short logs, permitted screenshots, or timing summaries. Do not attach executables, original assets, game-derived source, keys or full crash dumps.

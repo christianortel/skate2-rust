@@ -1,0 +1,26 @@
+{
+  "schema_version": 1,
+  "rust": {
+    "version": "1.99.0",
+    "host": "x86_64-pc-windows-msvc",
+    "targets": ["x86_64-pc-windows-msvc", "x86_64-unknown-linux-musl", "aarch64-linux-android"]
+  },
+  "linux_test_environment": {
+    "distribution": "Alpine 3.24.2 x86_64",
+    "local_wsl_name": "Skate2RustResearch",
+    "rootfs_url": "https://dl-cdn.alpinelinux.org/alpine/v3.24/releases/x86_64/alpine-minirootfs-3.24.2-x86_64.tar.gz",
+    "rootfs_sha256": "c5ca053cfe1d85c5b96dff8b9bc57045f7f184a30ffb6b65776409ca90388677",
+    "observed_kernel": "6.6.87.2-microsoft-standard-WSL2",
+    "scope": "native Linux CPU and importer validation inside a VM; no physical Linux/Steam Deck graphics or input test"
+  },
+  "android_ndk": {
+    "release": "r30",
+    "revision": "30.0.16248370",
+    "host_tag": "windows-x86_64",
+    "archive_url": "https://dl.google.com/android/repository/android-ndk-r30-windows.zip",
+    "publisher_sha1": "9bf167a1985fa7d4a036186b78f702eab9179408",
+    "observed_sha256": "b830098aaf18b67a42eb831c404e15e5f2990a474f054ac145b0bc957ac6d729",
+    "provisional_build_api": 26,
+    "scope": "linked ARM64 slice only; not an APK or minimum supported device/API claim"
+  }
+}

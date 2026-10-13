@@ -1,0 +1,45 @@
+{
+  "schema_version": 1,
+  "resolved_on": "2026-10-12",
+  "rea": {
+    "npm_version": "6.4.0",
+    "source_revision": "1770f38cfc6cbe87491d0de8b8730c305c5cf8ea",
+    "source_url": "https://github.com/morluto/rea",
+    "license": "MIT",
+    "role": "local CLI diagnostics; target rejected as unsupported"
+  },
+  "ghidra": {
+    "version": "12.1.4",
+    "url": "https://github.com/NationalSecurityAgency/ghidra/releases/download/Ghidra_12.1.4_build/ghidra_12.1.4_PUBLIC_20260921.zip",
+    "sha256": "ddac49f903da9d5bac833e5cc79395098b9c33cfd3279be5f31bd00387d2d4db",
+    "license": "Apache-2.0; bundled dependencies retain notices",
+    "language": "PowerPC:BE:64:64-32addr",
+    "role": "independent bounded static analysis"
+  },
+  "jdk": {
+    "version": "Temurin-21.0.12.1+1",
+    "url": "https://github.com/adoptium/temurin21-binaries/releases/download/jdk-21.0.12.1%2B1/OpenJDK21U-jdk_x64_windows_hotspot_21.0.12.1_1.zip",
+    "sha256": "f9d6e191ab098c0d416e7d588a24420a8621cd2f4720dab2459b8b7b2d2d8b4e",
+    "license": "GPL-2.0-with-classpath-exception; preserve archive legal/ notices",
+    "role": "external Ghidra runtime only"
+  },
+  "rexglue": {
+    "source_url": "https://github.com/rexglue/rexglue-sdk",
+    "documentation_revision": "c94f5ebdcb3c9d1a460ca48e04f9758448f8d518",
+    "local_reference_revision": "f5337cdc947ff6d4c4196737e2c807a48f2a1fc2",
+    "license": "BSD-3-Clause with Xenia attribution",
+    "role": "development extraction and compatibility oracle only"
+  },
+  "xenia": {
+    "source_url": "https://github.com/xenia-project/xenia",
+    "documentation_revision": "95a5c3ee250f80c3b9d139658649d9ffb6db3eec",
+    "license": "BSD-3-Clause",
+    "role": "architectural and semantic reference; no standalone Xenia binary benchmarked"
+  },
+  "halo_ce_universal": {
+    "source_url": "https://github.com/harryvinett/halo-ce-universal",
+    "revision": "13d1ae224f450dadfbdf53807183e91be5b7d9d0",
+    "license": "root CC0-1.0; third-party components retain separate licenses",
+    "role": "read-only Android source study; no code transplanted"
+  }
+}

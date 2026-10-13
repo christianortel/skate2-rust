@@ -1,0 +1,48 @@
+# Architecture decision: native Linux first
+
+Decision date: 2026-10-13. The requested product is a standalone Skate 2 port. Linux x64 is the lead target; Windows x64 and Android ARM64 share the Rust core. No cross-game integration is in scope. These are architecture decisions with the implementation status stated below, not supported-platform claims.
+
+## Evidence supporting the current direction
+
+Six real functions can be translated directly from PowerPC machine words into Rust statements and compiled for a host CPU. Native Windows and Linux runs agree with the isolated C++ reference for the bounded cases. Explicit `u32` guest addresses backed by checked owned buffers work without reserving a 4 GB host range or equating host pointers with guest pointers. That is a useful foundation for ARM64 portability.
+
+The actual renderer archive includes material definitions and embedded shader source. This supports investigating game-specific native rendering. It does not yet justify an entire renderer replacement: mesh/texture layouts, draw-time constants, skinning and camera state are not recovered sufficiently to render a faithful pass.
+
+Use a mixed strategy: preserve understood original control flow through ahead-of-time translation; reconstruct services and renderer interfaces only when behavior can be specified and compared. Wholesale idiomatic reconstruction has no demonstrated fidelity advantage for unknown physics or campaign code. Translating every discovered function immediately would propagate unsupported CPU semantics and leave the main renderer hypothesis untested.
+
+## Component boundaries
+
+| Component | Intended responsibility | Implemented now |
+| --- | --- | --- |
+| `ppc-aot` | Decode verified instruction ranges and generate Rust before player execution | Small strict emitter; unsupported words/targets are errors |
+| `ppc-runtime` | Guest register/layout semantics and explicit checked 32-bit memory | Sparse memory and bounded scalar/FP/vector/call slice |
+| Game module | Translated/recovered Skate 2 gameplay, physics, animation, campaign and replay | Six private test functions; no game boot path |
+| Importer | Revision checks, read-only source, validated copies, useful errors | Rust XEX verifier, direct AES/LZX extractor, inventory, staged importer, mapped-image inspector |
+| Platform services | Narrow time/thread/file/input/audio/config/save/lifecycle adapters | Not implemented; no success-returning stubs |
+| Renderer | Owned game-level meshes/materials/textures/constants and ordered native passes | Asset recovery and evidence checks only |
+| Launcher / game settings | Controller-friendly setup, import, display/input/audio settings, errors | Planned; no launcher masquerading as a game |
+| Networking | Private host/join, transport, replication, authority, version compatibility | Investigation and acceptance plan only |
+
+Render packets must describe verified game content instead of forwarding an Xbox command stream and calling that a native renderer. Vulkan on Linux is the first graphics lane; Windows Vulkan and Android exercise the same assumptions. wgpu is a candidate after a complete workload exists; ash is an alternative for a demonstrated missing feature or measured cost. Neither is currently a runtime dependency.
+
+Platform adapters must not expose host pointers to persistent or guest data. Use fixed-width serialization with specified byte order; reject out-of-range offsets. Simulation updates, rendered frames and presentations need distinct counters. Do not alter physics or trick timing as a quality setting. Settings for internal resolution, shadows, reflections, post-processing, AA and residency need separately measured costs.
+
+## Application state and player workflow
+
+Reserve application identifier `org.skate2rust.research`; it is distinct from the existing C++ release. Development state is under ignored `private/`. Future Linux paths should follow XDG config/data/cache conventions under `skate2-rust`; Windows should use a dedicated LocalAppData directory; Android should use its application sandbox and a system document picker. These adapters are not implemented yet.
+
+A Rust launcher will provide first-run import, controller-friendly display/input/audio settings and actionable diagnostics. Once the game UI works, expose the same versioned settings there. Launching from Steam Gaming Mode and a normal Android application icon are separate packaging checks. Player packages must not require a compiler, shell or analysis tools. Keep original saves untouched; any import must be opt-in and verified from a protected copy.
+
+## Dependency and safety boundary
+
+The current Rust tools use the standard library plus pinned Rust serialization, hash, AES and LZX crates. Direct XEX extraction for the supported revision now runs entirely through those Rust libraries; normal import and AOT generation require no emulator or compatibility-runtime executable. The earlier XEX extraction helper and differential C++ oracle remain **optional historical development references**, inventoried separately. The direct loader does not apply kernel/import patches or provide a bootable runtime. Legacy page-descriptor digest semantics remain explicitly unresolved; whole-file and compressed-block checks are verified.
+
+New Rust crates forbid unsafe code. Future graphics/OS bindings and native codecs need a separate unsafe/FFI inventory and lifetime review. Shader languages, drivers, the Rust compiler, operating-system APIs and external analysis tools are not Rust application code. The MIT license on authored tools does not relicense game-derived output or third-party code.
+
+## Gates before scaling
+
+1. Extend CPU verification to nontrivial control flow, CR/XER, full FP/FPSCR, VMX128, atomics/reservations and the actual ABI, using stronger reference traces. Recover executed indirect targets rather than assuming synthetic vtables cover them.
+2. Recover a real game-level draw workload with camera, geometry, textures, constants and ordered states. Demonstrate output fidelity and measure equivalent passes before committing the renderer architecture.
+3. Implement the services reached by a bounded boot path, recording coverage and every missing behavior. A missing service must remain an explicit failure.
+4. Prove Free Skate and career, then sustained timing, saves/audio/replay, controller/lifecycle and clean installation on each platform.
+5. Validate two-client private sessions, then internet traversal, wider modes, matchmaking and cross-platform sessions.
