@@ -112,6 +112,7 @@ impl Decoder<'_> {
         if depth > 16 {
             return Err("action nesting exceeds budget".into());
         }
+        let initial_pool = pool.clone();
         let mut cursor = start;
         let mut instructions = Vec::new();
         let mut boundaries = BTreeSet::new();
@@ -136,6 +137,13 @@ impl Decoder<'_> {
                 value["operation"] = json!(name);
             } else {
                 match op {
+                    0x83 => {
+                        cursor = cursor.next_multiple_of(4);
+                        value["operation"] = json!("GetUrl");
+                        value["url"] = json!(self.r.text(self.r.u32(cursor)?)?);
+                        value["target"] = json!(self.r.text(self.r.u32(cursor + 4)?)?);
+                        cursor += 8;
+                    }
                     0xa1 | 0xa4..=0xa7 => {
                         cursor = cursor.next_multiple_of(4);
                         let pointer = self.r.u32(cursor)?;
@@ -224,31 +232,55 @@ impl Decoder<'_> {
                         });
                         value["target_offset"] = json!(target);
                     }
-                    0x8e => {
+                    0x8e | 0x9b => {
                         cursor = cursor.next_multiple_of(4);
                         let name = self.r.text(self.r.u32(cursor)?)?;
                         let n = self.r.u32(cursor + 4)?;
-                        let registers = self.r.u16(cursor + 8)?;
-                        let flags = self.r.u16(cursor + 10)?;
-                        let params = self.r.u32(cursor + 12)?;
-                        let size = self.r.u32(cursor + 16)?;
+                        let is_function2 = op == 0x8e;
+                        let registers = if is_function2 {
+                            self.r.u16(cursor + 8)?
+                        } else {
+                            0
+                        };
+                        let flags = if is_function2 {
+                            self.r.u16(cursor + 10)?
+                        } else {
+                            0
+                        };
+                        let params = self.r.u32(cursor + if is_function2 { 12 } else { 8 })?;
+                        let size = self.r.u32(cursor + if is_function2 { 16 } else { 12 })?;
                         if n > 256 || size > 1024 * 1024 {
                             return Err("action function budget exceeded".into());
                         }
-                        if self.r.u32(cursor + 20)? != 0x98765432
-                            || self.r.u32(cursor + 24)? != 0x12345678
+                        let markers = cursor + if is_function2 { 20 } else { 16 };
+                        if self.r.u32(markers)? != 0x98765432
+                            || self.r.u32(markers + 4)? != 0x12345678
                         {
                             return Err("unexpected function scratch markers".into());
                         }
                         let mut parameters = Vec::new();
                         for i in 0..n {
-                            parameters.push(json!({"register":self.r.u32(params+i*8)?,"name":self.r.text(self.r.u32(params+i*8+4)?)?}));
+                            let register = if is_function2 {
+                                self.r.u32(params + i * 8)?
+                            } else {
+                                0
+                            };
+                            let name_at = if is_function2 {
+                                params + i * 8 + 4
+                            } else {
+                                params + i * 4
+                            };
+                            parameters.push(json!({"register":register,"name":self.r.text(self.r.u32(name_at)?)?}));
                         }
-                        cursor += 28;
+                        cursor += if is_function2 { 28 } else { 24 };
                         let function_end =
                             cursor.checked_add(size).ok_or("function size overflow")?;
                         self.r.bytes(cursor, size)?;
-                        value["operation"] = json!("DefineFunction2");
+                        value["operation"] = json!(if is_function2 {
+                            "DefineFunction2"
+                        } else {
+                            "DefineFunction"
+                        });
                         value["name"] = json!(name);
                         value["register_count"] = json!(registers);
                         value["flags"] = json!(flags);
@@ -307,7 +339,9 @@ impl Decoder<'_> {
         if branches.iter().any(|target| !boundaries.contains(target)) {
             return Err("action branch does not land on instruction boundary".into());
         }
-        Ok(json!({"start_offset":start,"end_offset":cursor,"instructions":instructions}))
+        Ok(
+            json!({"start_offset":start,"end_offset":cursor,"initial_dictionary_indices":initial_pool,"instructions":instructions}),
+        )
     }
 }
 pub fn inspect_actions(apt: &[u8], constant_bytes: &[u8], start: usize) -> Result<Value> {

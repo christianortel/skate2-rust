@@ -6,13 +6,29 @@ mod private_output;
 use std::{fs, io::Write, path::Path};
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args().collect();
-    if args.len() != 3 {
-        return Err("usage: skate-native-boot supported-default.xex private/report.json".into());
+    if !(args.len() == 3 || (args.len() == 4 && args[3] == "--dump-memory")) {
+        return Err(
+            "usage: skate-native-boot supported-default.xex private/report.json [--dump-memory]"
+                .into(),
+        );
     }
     let output = private_output::prepare(&std::env::current_dir()?, Path::new(&args[2]), "json")?;
     if output.exists() {
         return Err("refusing to replace an existing boot report".into());
     }
+    let dump_path = if args.len() == 4 {
+        let path = private_output::prepare(
+            &std::env::current_dir()?,
+            &output.with_extension("memory.bin"),
+            "bin",
+        )?;
+        if path.exists() {
+            return Err("refusing to replace an existing memory snapshot".into());
+        }
+        Some(path)
+    } else {
+        None
+    };
     let input = fs::read(&args[1])?;
     let mut boot = skate_runtime::BootState::from_xex(&input)?;
     boot.machine.call_budget = 1000;
@@ -23,6 +39,32 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         serde_json::json!({"address":address.0,"bytes":bytes.len(),"sha256":skate_import::digest(bytes)})
     }).collect();
     memory.sort_by_key(|region| region["address"].as_u64());
+    let memory_dump = if let Some(path) = dump_path {
+        let mut regions: Vec<_> = boot.machine.memory.regions().collect();
+        regions.sort_by_key(|(address, _)| address.0);
+        let mut dump = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)?;
+        dump.write_all(b"SK2MEM01")?;
+        dump.write_all(&u32::try_from(regions.len())?.to_be_bytes())?;
+        let mut entries = Vec::new();
+        let mut offset = 12_u64;
+        for (address, bytes) in regions {
+            dump.write_all(&address.0.to_be_bytes())?;
+            dump.write_all(&u64::try_from(bytes.len())?.to_be_bytes())?;
+            offset += 12;
+            entries.push(serde_json::json!({"address":address.0,"offset":offset,"bytes":bytes.len(),"sha256":skate_import::digest(bytes)}));
+            dump.write_all(bytes)?;
+            offset += bytes.len() as u64;
+        }
+        dump.sync_all()?;
+        Some(
+            serde_json::json!({"format":"SK2MEM01: big-endian count, then base:u32/length:u64/raw bytes per region","path":path,"sha256":skate_import::file_digest(&path)?,"regions":entries}),
+        )
+    } else {
+        None
+    };
     let report = serde_json::json!({
         "schema_version": 2,
         "scope": "Native Rust AOT startup attempt; unresolved execution is a fault, not a successful game boot",
@@ -51,6 +93,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "vr": boot.machine.ctx.vr.to_vec(),
         "fpscr": boot.machine.ctx.fpscr,
         "memory": memory,
+        "memory_dump": memory_dump,
         "lr": boot.machine.ctx.lr,
         "ctr": boot.machine.ctx.ctr,
         "cr": boot.machine.ctx.cr,

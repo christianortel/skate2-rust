@@ -7,6 +7,26 @@ mod private_output;
 fn run() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
+        Some("execute-screenmanager") if args.len()==4=>{
+            let apt=read_bounded(Path::new(&args[1]),MAX_DECODED)?;
+            let constants=read_bounded(Path::new(&args[2]),MAX_DECODED)?;
+            let report=ui_script::execute_screenmanager(&apt,&constants)?;
+            let output=private_output::prepare(&std::env::current_dir().map_err(|e|e.to_string())?,Path::new(&args[3]),"json").map_err(|e|e.to_string())?;
+            private_output::replace_atomically(&output,&serde_json::to_vec_pretty(&report).map_err(|e|e.to_string())?).map_err(|e|e.to_string())?;
+            println!("{}",serde_json::json!({"status":report["status"],"instructions_attempted":report["instructions_attempted"],"instructions_completed":report["instructions_completed"],"fault":report["fault"],"renderer_submission":false}));
+            if !report["constructor_complete"].as_bool().unwrap_or(false){return Err("screen-manager execution stopped; diagnostic report saved without renderer submission".into());}
+        }
+        Some("execute-ui-constructor") if args.len()==8 => {
+            let inputs:Vec<_>=args[1..5].iter().map(|p|read_bounded(Path::new(p),MAX_DECODED)).collect::<Result<_>>()?;
+            let high_def=match args[5].as_str(){"hd"=>true,"sd"=>false,_=>return Err("explicit hd or sd input required".into())};
+            let pal=match args[6].as_str(){"pal"=>true,"ntsc"=>false,_=>return Err("explicit pal or ntsc input required".into())};
+            let scene=ui_assets::recover_ui(&inputs[0],&inputs[1],&inputs[2],&inputs[3],0)?;
+            let report=ui_script::execute_constructor(&inputs[0],&inputs[1],&scene,high_def,pal)?;
+            let output=private_output::prepare(&std::env::current_dir().map_err(|e|e.to_string())?,Path::new(&args[7]),"json").map_err(|e|e.to_string())?;
+            private_output::replace_atomically(&output,&serde_json::to_vec_pretty(&report).map_err(|e|e.to_string())?).map_err(|e|e.to_string())?;
+            println!("{}",serde_json::json!({"status":report["status"],"instructions_attempted":report["instructions_attempted"],"instructions_completed":report["instructions_completed"],"fault":report["fault"],"renderer_submission":false}));
+            if !report["constructor_complete"].as_bool().unwrap_or(false){return Err("constructor stopped; diagnostic report saved without renderer submission".into());}
+        }
         Some("add-ui-text") if args.len()==7 => {
             let inputs:Vec<_>=args[1..6].iter().map(|p|read_bounded(Path::new(p),MAX_DECODED)).collect::<Result<_>>()?;
             let mut scene:ui_assets::UiScene=serde_json::from_slice(&inputs[0]).map_err(|e|e.to_string())?;
@@ -85,7 +105,7 @@ fn run() -> Result<()> {
             let frames: Vec<FrameSample> = serde_json::from_slice(&read_bounded(Path::new(&args[1]),64*1024*1024)?).map_err(|e| e.to_string())?;
             println!("{}",serde_json::to_string_pretty(&summarize_timing(&frames)?).map_err(|e| e.to_string())?);
         }
-        _ => return Err("usage: render-probe inspect-actions APT CONST OFFSET private/REPORT.json | inspect-language LABELS VALUES private/REPORT.json | inspect-font BMPFONT RX2 private/REPORT.json | inspect-big ARCHIVE | extract-big ARCHIVE ENTRY OUTPUT | recover-ui APT CONST GEO RX2 private/SCENE.json FRAME | render-ui SCENE.json private/OUTPUT.png vulkan|dx12 (gpu feature) | validate-workload MANIFEST.json | accept-workload MANIFEST.json | summarize-timing SAMPLES.json".into()),
+        _ => return Err("usage: render-probe execute-screenmanager APT CONST private/REPORT.json | execute-ui-constructor APT CONST GEO RX2 hd|sd pal|ntsc private/REPORT.json | add-ui-text SCENE LABELS VALUES BMPFONT RX2 private/SCENE.json | inspect-actions APT CONST OFFSET private/REPORT.json | inspect-language LABELS VALUES private/REPORT.json | inspect-font BMPFONT RX2 private/REPORT.json | inspect-big ARCHIVE | extract-big ARCHIVE ENTRY OUTPUT | recover-ui APT CONST GEO RX2 private/SCENE.json FRAME | render-ui SCENE.json private/OUTPUT.png vulkan|dx12 (gpu feature) | validate-workload MANIFEST.json | accept-workload MANIFEST.json | summarize-timing SAMPLES.json".into()),
     }
     Ok(())
 }

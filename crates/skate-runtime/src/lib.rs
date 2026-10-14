@@ -26,6 +26,7 @@ pub struct BootLayout {
     pub tls: u32,
     pub processor_control: u32,
     pub initial_thread: u32,
+    pub initial_thread_id: u32,
 }
 impl Default for BootLayout {
     fn default() -> Self {
@@ -37,6 +38,7 @@ impl Default for BootLayout {
             tls: 0x71200000,
             processor_control: 0x71300000,
             initial_thread: 0x71400000,
+            initial_thread_id: 1,
         }
     }
 }
@@ -122,6 +124,12 @@ impl BootState {
             ),
             (GuestAddr(layout.processor_control + 0x150), vec![0; 4]),
             (GuestAddr(layout.initial_thread + 0x73), vec![1]),
+            // The runtime owns one title-thread identity. It is an opaque
+            // guest ID, independent of the object address and host thread ID.
+            (
+                GuestAddr(layout.initial_thread + 0x14c),
+                layout.initial_thread_id.to_be_bytes().to_vec(),
+            ),
             (
                 GuestAddr(layout.initial_thread + 0x68),
                 (layout.tls + loader.tls.data_size).to_be_bytes().to_vec(),

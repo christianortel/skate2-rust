@@ -19,6 +19,7 @@ pub enum Fault {
     ServiceUnavailable { target: u32 },
     UnsupportedBranchState,
     UnsupportedIntegerState,
+    GuestTrap { pc: u32, word: u32 },
 }
 
 impl std::fmt::Display for Fault {
@@ -263,6 +264,42 @@ impl Machine {
         self.compare_word(0, value as u32, 0, true);
         Ok(())
     }
+    /// The startup subset only needs products representable as signed words.
+    /// Reject wider products until their mode-dependent record behavior is covered.
+    pub fn multiply_word(&mut self, a: u64, b: u64, record: bool) -> Result<u64, Fault> {
+        let product = i64::from(a as i32) * i64::from(b as i32);
+        if i32::try_from(product).is_err() {
+            return Err(Fault::UnsupportedIntegerState);
+        }
+        let value = product as u64;
+        if record {
+            self.record_result(value)?;
+        }
+        Ok(value)
+    }
+    /// Word trap comparisons are independent of the register's upper word.
+    /// Exception delivery is not implemented: a triggered trap is a hard fault.
+    pub fn trap_word_immediate(
+        &self,
+        value: u64,
+        immediate: i16,
+        options: u8,
+        pc: u32,
+        word: u32,
+    ) -> Result<(), Fault> {
+        let a = value as u32;
+        let b = immediate as i32 as u32;
+        let trap = (options & 16 != 0 && (a as i32) < (b as i32))
+            || (options & 8 != 0 && (a as i32) > (b as i32))
+            || (options & 4 != 0 && a == b)
+            || (options & 2 != 0 && a < b)
+            || (options & 1 != 0 && a > b);
+        if trap {
+            Err(Fault::GuestTrap { pc, word })
+        } else {
+            Ok(())
+        }
+    }
     /// Bounded SUBFIC: reject inputs whose carry depends on guest MSR width.
     pub fn subfic(&mut self, value: u64, immediate: i16) -> Result<u64, Fault> {
         let operand = immediate as i64 as u64;
@@ -411,6 +448,27 @@ pub fn exact_fadds(a: f64, b: f64, fpscr: u32) -> Result<f64, Fault> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn trap_options_compare_signed_and_unsigned_words_with_sign_extended_immediate() {
+        let m = Machine::default();
+        // -2 is signed-less than -1, but unsigned-greater than zero.
+        for (value, immediate, options, expected) in [
+            (0xffff_fffe, -1, 16, true),
+            (0xffff_fffe, -1, 8, false),
+            (0xffff_fffe, 0, 1, true),
+            (0xffff_fffe, 0, 2, false),
+            (0xffff_ffff, -1, 4, true),
+            (0, -1, 2, true),
+            (0, -1, 8, true),
+            (0, 0, 0, false),
+        ] {
+            assert_eq!(
+                m.trap_word_immediate(value, immediate, options, 4, 8)
+                    .is_err(),
+                expected
+            );
+        }
+    }
     #[test]
     fn big_endian_and_high_guest_address() {
         let mut m = GuestMemory::default();

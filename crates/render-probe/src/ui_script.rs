@@ -1,0 +1,998 @@
+//! Bounded APT/AVM1 game-script executor. This does not execute PowerPC code.
+//! Unknown operations and host services stop execution without a dummy result.
+use crate::{Result, sha256, ui_actions::inspect_actions, ui_assets::UiScene};
+use serde_json::{Value as Json, json};
+use std::collections::BTreeMap;
+
+#[derive(Clone, Debug, PartialEq)]
+enum Value {
+    Undefined,
+    Null,
+    Bool(bool),
+    Number(f64),
+    String(String),
+    Object(usize),
+    Native(&'static str),
+    External(String),
+}
+impl Value {
+    fn truth(&self) -> Result<bool> {
+        Ok(match self {
+            Self::Undefined | Self::Null => false,
+            Self::Bool(v) => *v,
+            Self::Number(v) => *v != 0. && !v.is_nan(),
+            Self::String(v) => !v.is_empty(),
+            Self::External(_) => return Err("truth test of unresolved external binding".into()),
+            _ => true,
+        })
+    }
+    fn name(&self) -> Result<String> {
+        match self {
+            Self::String(v) => Ok(v.clone()),
+            Self::Number(v)
+                if v.is_finite() && v.fract() == 0. && v.abs() <= 9_007_199_254_740_991. =>
+            {
+                Ok(v.to_string())
+            }
+            _ => Err("property/function name is not a supported string/number".into()),
+        }
+    }
+    fn object(&self) -> Result<usize> {
+        if let Self::Object(v) = self {
+            Ok(*v)
+        } else {
+            Err("member target is not an object".into())
+        }
+    }
+}
+struct Object {
+    name: String,
+    fields: BTreeMap<String, Value>,
+    flags: BTreeMap<String, u32>,
+    prototype: Option<usize>,
+    function: Option<Json>,
+    movie: bool,
+    strict_missing: bool,
+    function_target: Option<usize>,
+    super_constructor: Option<usize>,
+    external_callable: Option<String>,
+}
+struct Frame {
+    this: Value,
+    target: usize,
+    locals: BTreeMap<String, Value>,
+    registers: Vec<Value>,
+    stack: Vec<Value>,
+}
+impl Frame {
+    fn pop(&mut self) -> Result<Value> {
+        self.stack.pop().ok_or("APT operand stack underflow".into())
+    }
+    fn arguments(&mut self) -> Result<Vec<Value>> {
+        let Value::Number(n) = self.pop()? else {
+            return Err("non-numeric APT argument count".into());
+        };
+        if !(0. ..=256.).contains(&n) || n.fract() != 0. {
+            return Err("APT argument count outside budget".into());
+        }
+        (0..n as usize).map(|_| self.pop()).collect()
+    }
+}
+struct Machine {
+    objects: Vec<Object>,
+    trace: Vec<Json>,
+    events: Vec<Json>,
+    steps: usize,
+    completed: usize,
+    offset: usize,
+    global: usize,
+    root: usize,
+    high_def: bool,
+    call_stack: Vec<usize>,
+}
+impl Machine {
+    fn alloc(&mut self, name: String, movie: bool) -> Result<usize> {
+        if self.objects.len() >= 4096 {
+            return Err("APT object budget exceeded".into());
+        }
+        let id = self.objects.len();
+        self.objects.push(Object {
+            name,
+            fields: BTreeMap::new(),
+            flags: BTreeMap::new(),
+            prototype: None,
+            function: None,
+            movie,
+            strict_missing: false,
+            function_target: None,
+            super_constructor: None,
+            external_callable: None,
+        });
+        Ok(id)
+    }
+    fn describe(&self, v: &Value) -> Json {
+        match v {
+            Value::Undefined => json!({"type":"undefined"}),
+            Value::Null => Json::Null,
+            Value::Bool(v) => json!(v),
+            Value::Number(v) => json!(v),
+            Value::String(v) => json!(v),
+            Value::Object(id) => json!({"object":id,"name":self.objects[*id].name}),
+            Value::Native(n) => json!({"native":n}),
+            Value::External(n) => json!({"unresolved_external":n}),
+        }
+    }
+    fn get(&self, object: &Value, name: &str) -> Result<Value> {
+        Ok(self.lookup(object, name)?.unwrap_or(Value::Undefined))
+    }
+    fn lookup(&self, object: &Value, name: &str) -> Result<Option<Value>> {
+        if let Value::External(path) = object {
+            return Ok(Some(Value::External(format!("{path}.{name}"))));
+        }
+        let mut id = object.object()?;
+        for _ in 0..64 {
+            if let Some(value) = self.objects[id].fields.get(name) {
+                return Ok(Some(value.clone()));
+            }
+            if self.objects[id].strict_missing {
+                return Err(format!(
+                    "unresolved host property {}.{name}",
+                    self.objects[id].name
+                ));
+            }
+            if let Some(next) = self.objects[id].prototype {
+                id = next;
+            } else {
+                return Ok(None);
+            }
+        }
+        Err("APT prototype depth exceeded".into())
+    }
+    fn set(&mut self, object: &Value, name: String, value: Value) -> Result<()> {
+        let id = object.object()?;
+        if self.objects[id].fields.len() >= 4096 && !self.objects[id].fields.contains_key(&name) {
+            return Err("APT property budget exceeded".into());
+        }
+        if self.objects[id].flags.get(&name).copied().unwrap_or(0) & 4 != 0 {
+            return Err("write to readonly APT property".into());
+        }
+        self.events.push(json!({"offset":self.offset,"event":"set-member","object":self.describe(object),"property":name,"value":self.describe(&value)}));
+        self.objects[id].fields.insert(name, value);
+        Ok(())
+    }
+    fn variable(&self, frame: &Frame, name: &str) -> Result<Value> {
+        if name == "_global" {
+            return Ok(Value::Object(self.global));
+        }
+        if let Some(v) = frame.locals.get(name) {
+            return Ok(v.clone());
+        }
+        if let Some(value) = self.lookup(&Value::Object(frame.target), name)? {
+            Ok(value)
+        } else {
+            self.get(&Value::Object(self.global), name)
+        }
+    }
+    fn native(&mut self, name: &str, this: Value, args: Vec<Value>) -> Result<Value> {
+        self.events.push(json!({"offset":self.offset,"event":"native-call","name":name,"this":self.describe(&this),"arguments":args.iter().map(|v|self.describe(v)).collect::<Vec<_>>() }));
+        match name {
+            "MovieClip.stop" if args.is_empty() && self.objects[this.object()?].movie => {
+                self.set(&this, "__playing".into(), Value::Bool(false))?;
+                Ok(Value::Undefined)
+            }
+            "Game.IsHighDef" if args.is_empty() => Ok(Value::Bool(self.high_def)),
+            "ASSetPropFlags" if args.len() == 3 => {
+                let id = args[0].object()?;
+                let Value::Number(set) = args[2] else {
+                    return Err("unsupported ASSetPropFlags flags".into());
+                };
+                if args[1] != Value::Null || set != 1. {
+                    return Err("only original all-property dont-enumerate ASSetPropFlags contract is supported".into());
+                }
+                for key in self.objects[id].fields.clone().keys() {
+                    let flags = self.objects[id].flags.entry(key.clone()).or_default();
+                    *flags |= 1;
+                }
+                Ok(Value::Undefined)
+            }
+            _ => Err(format!(
+                "unsupported host method {name}; no result supplied"
+            )),
+        }
+    }
+    fn invoke(
+        &mut self,
+        function: Value,
+        this: Value,
+        args: Vec<Value>,
+        target: usize,
+        depth: usize,
+    ) -> Result<Value> {
+        if depth > 16 {
+            return Err("APT call depth exceeded".into());
+        }
+        match function {
+            Value::Native(name) => self.native(name, this, args),
+            Value::External(name) => {
+                self.events.push(json!({"offset":self.offset,"event":"unresolved-call","name":name,"this":self.describe(&this),"arguments":args.iter().map(|v|self.describe(v)).collect::<Vec<_>>(),"continued":false}));
+                Err(format!(
+                    "unresolved external call {name}; constructor stopped without a return value"
+                ))
+            }
+            Value::Object(id) => {
+                if let Some(name) = self.objects[id].external_callable.clone() {
+                    return self.invoke(Value::External(name), this, args, target, depth);
+                }
+                if self.objects[id].function_target != Some(target) {
+                    return Err("cross-movie function scope is unresolved".into());
+                }
+                let function = self.objects[id]
+                    .function
+                    .clone()
+                    .ok_or("attempted to call non-function object")?;
+                let count = number(&function, "register_count")?;
+                if count > 256 {
+                    return Err("function register count exceeds budget".into());
+                }
+                let flags = number(&function, "flags")?;
+                if flags & !0x13b != 0 || flags & 0x8 == 0 || !matches!(flags & 0x30, 0x10 | 0x20) {
+                    return Err("unsupported function preload/scope flags".into());
+                }
+                if flags & 3 == 3 {
+                    return Err("contradictory this preload/suppress flags".into());
+                }
+                let mut frame = Frame {
+                    this: this.clone(),
+                    target,
+                    locals: BTreeMap::new(),
+                    registers: vec![Value::Undefined; count + 1],
+                    stack: Vec::new(),
+                };
+                let mut register = 1;
+                if flags & 1 != 0 {
+                    *frame
+                        .registers
+                        .get_mut(register)
+                        .ok_or("this preload register outside function")? = this.clone();
+                    register += 1;
+                }
+                if flags & 2 == 0 {
+                    frame.locals.insert("this".into(), this);
+                }
+                if flags & 0x10 != 0 {
+                    let superclass = self.objects[id]
+                        .super_constructor
+                        .ok_or("preloaded super has no recovered inheritance")?;
+                    *frame
+                        .registers
+                        .get_mut(register)
+                        .ok_or("super preload register outside function")? =
+                        Value::Object(superclass);
+                    register += 1;
+                }
+                if flags & 0x100 != 0 {
+                    *frame
+                        .registers
+                        .get_mut(register)
+                        .ok_or("global preload register outside function")? =
+                        Value::Object(self.global);
+                }
+                let parameters = function["parameters"]
+                    .as_array()
+                    .ok_or("missing parameters")?;
+                for (i, param) in parameters.iter().enumerate() {
+                    let value = args.get(i).cloned().unwrap_or(Value::Undefined);
+                    let reg = number(param, "register")?;
+                    if reg == 0 {
+                        frame.locals.insert(string(param, "name")?.into(), value);
+                    } else {
+                        *frame
+                            .registers
+                            .get_mut(reg)
+                            .ok_or("parameter register outside function")? = value;
+                    }
+                }
+                self.call_stack.push(number(&function, "offset")?);
+                let result = self.execute(&function["body"], &mut frame, depth + 1);
+                if result.is_ok() {
+                    self.call_stack.pop();
+                }
+                result
+            }
+            _ => Err("unresolved/non-callable APT method; no dummy return supplied".into()),
+        }
+    }
+    fn execute(&mut self, body: &Json, frame: &mut Frame, depth: usize) -> Result<Value> {
+        let mut pool = body["initial_dictionary_indices"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        let instructions = body["instructions"]
+            .as_array()
+            .ok_or("missing instructions")?;
+        let mut index = 0;
+        let offsets: BTreeMap<_, _> = instructions
+            .iter()
+            .enumerate()
+            .map(|(i, v)| Ok((number(v, "offset")?, i)))
+            .collect::<Result<_>>()?;
+        while index < instructions.len() {
+            self.steps += 1;
+            if self.steps > 65536 || frame.stack.len() > 4096 {
+                return Err("APT instruction/stack budget exceeded".into());
+            }
+            let ins = &instructions[index];
+            index += 1;
+            self.offset = number(ins, "offset")?;
+            let op = string(ins, "operation")?;
+            self.trace.push(json!({"offset":self.offset,"operation":op,"depth":depth,"stack_depth":frame.stack.len()}));
+            if ins.get("dictionary_index").is_some()
+                && pool.get(number(ins, "dictionary_index")?) != Some(&ins["constant_index"])
+            {
+                return Err(
+                    "executed dictionary differs from decoded reference; no substituted constant"
+                        .into(),
+                );
+            }
+            match op {
+                "End" => {
+                    self.completed += 1;
+                    return Ok(Value::Undefined);
+                }
+                "Return" => {
+                    let value = frame.pop()?;
+                    self.completed += 1;
+                    return Ok(value);
+                }
+                "DefineDictionary" => {
+                    pool = ins["constant_indices"]
+                        .as_array()
+                        .ok_or("missing dictionary entries")?
+                        .clone();
+                }
+                "PushThisVariable" | "PushThis" => frame.stack.push(frame.this.clone()),
+                "PushGlobalVariable" | "PushGlobal" => frame.stack.push(Value::Object(self.global)),
+                "PushZero" => frame.stack.push(Value::Number(0.)),
+                "PushOne" => frame.stack.push(Value::Number(1.)),
+                "PushTrue" => frame.stack.push(Value::Bool(true)),
+                "PushFalse" => frame.stack.push(Value::Bool(false)),
+                "PushNull" => frame.stack.push(Value::Null),
+                "PushUndefined" => frame.stack.push(Value::Undefined),
+                "PushByte" | "PushWord" => frame
+                    .stack
+                    .push(Value::Number(number(ins, "value")? as f64)),
+                "PushDword" => frame.stack.push(Value::Number(
+                    number(ins, "big_endian_bits")? as u32 as i32 as f64,
+                )),
+                "PushFloatBits" => {
+                    let value = f32::from_bits(number(ins, "big_endian_bits")? as u32);
+                    if !value.is_finite() {
+                        return Err("nonfinite APT float is unsupported".into());
+                    }
+                    frame.stack.push(Value::Number(value as f64));
+                }
+                "PushString" => frame
+                    .stack
+                    .push(Value::String(string(ins, "string")?.into())),
+                "DictionaryPush" => frame.stack.push(constant(&ins["value"])?),
+                "PushRegister" => frame.stack.push(
+                    frame
+                        .registers
+                        .get(number(ins, "value")?)
+                        .ok_or("read register outside function")?
+                        .clone(),
+                ),
+                "StoreRegister" => {
+                    let value = frame
+                        .stack
+                        .last()
+                        .ok_or("store-register stack underflow")?
+                        .clone();
+                    *frame
+                        .registers
+                        .get_mut(number(ins, "value")?)
+                        .ok_or("write register outside function")? = value;
+                }
+                "Pop" => {
+                    frame.pop()?;
+                }
+                "Not" => {
+                    let value = frame.pop()?;
+                    frame.stack.push(Value::Bool(!value.truth()?));
+                }
+                "Equals2" => {
+                    let rhs = frame.pop()?;
+                    let lhs = frame.pop()?;
+                    let result = equals(&lhs, &rhs)?;
+                    frame.stack.push(Value::Bool(result));
+                }
+                "GetVariable" | "DictionaryGetVariable" | "StringGetVariable" => {
+                    let name = operand_name(ins, frame)?;
+                    let value = self.variable(frame, &name)?;
+                    frame.stack.push(value);
+                }
+                "GetMember" | "DictionaryGetMember" | "StringGetMember" => {
+                    let name = operand_name(ins, frame)?;
+                    let object = frame.pop()?;
+                    frame.stack.push(self.get(&object, &name)?);
+                }
+                "SetMember" => {
+                    let value = frame.pop()?;
+                    let name = frame.pop()?.name()?;
+                    let object = frame.pop()?;
+                    self.set(&object, name, value)?;
+                }
+                "DefineLocal" => {
+                    let value = frame.pop()?;
+                    let name = frame.pop()?.name()?;
+                    frame.locals.insert(name, value);
+                }
+                "DefineFunction2" | "DefineFunction" => {
+                    let captured = ins["body"]["initial_dictionary_indices"]
+                        .as_array()
+                        .cloned()
+                        .unwrap_or_default();
+                    if pool != captured {
+                        return Err("function dictionary capture differs from executed pool".into());
+                    }
+                    if depth != 0 || !frame.locals.is_empty() {
+                        return Err("nested/lexical function capture is unresolved".into());
+                    }
+                    let id = self.alloc(format!("function@{:#x}", self.offset), false)?;
+                    let prototype = self.alloc(format!("prototype@{:#x}", self.offset), false)?;
+                    self.objects[id]
+                        .fields
+                        .insert("prototype".into(), Value::Object(prototype));
+                    self.objects[id].function = Some(ins.clone());
+                    self.objects[id].function_target = Some(frame.target);
+                    let name = string(ins, "name")?;
+                    if name.is_empty() {
+                        frame.stack.push(Value::Object(id));
+                    } else {
+                        frame.locals.insert(name.into(), Value::Object(id));
+                    }
+                }
+                "CallMethod" | "CallMethodPop" | "DictionaryCallMethodPop" => {
+                    let name = if op == "DictionaryCallMethodPop" {
+                        constant(&ins["value"])?
+                    } else {
+                        frame.pop()?
+                    };
+                    let this = frame.pop()?;
+                    let args = frame.arguments()?;
+                    let direct = matches!(&name, Value::Undefined)
+                        || matches!(&name,Value::String(v) if v.is_empty());
+                    let (function, receiver) = if direct {
+                        (this, frame.this.clone())
+                    } else {
+                        (self.get(&this, &name.name()?)?, this)
+                    };
+                    let result = self.invoke(function, receiver, args, frame.target, depth)?;
+                    if op == "CallMethod" {
+                        frame.stack.push(result);
+                    }
+                }
+                "CallFunction" | "CallFunctionPop" | "DictionaryCallFunctionPop" => {
+                    let name = operand_name(ins, frame)?;
+                    let args = frame.arguments()?;
+                    let function = self.variable(frame, &name)?;
+                    if matches!(function, Value::Object(_)) {
+                        return Err("script CallFunction receiver binding is unresolved".into());
+                    }
+                    let result = self.invoke(
+                        function,
+                        Value::Object(self.global),
+                        args,
+                        frame.target,
+                        depth,
+                    )?;
+                    if op == "CallFunction" {
+                        frame.stack.push(result);
+                    }
+                }
+                "NewObject" => {
+                    let name = frame.pop()?.name()?;
+                    let args = frame.arguments()?;
+                    let function = self.variable(frame, &name)?;
+                    let prototype = self.get(&function, "prototype")?.object()?;
+                    let id = self.alloc(format!("instance:{name}"), false)?;
+                    self.objects[id].prototype = Some(prototype);
+                    self.invoke(function, Value::Object(id), args, frame.target, depth)?;
+                    frame.stack.push(Value::Object(id));
+                }
+                "Extends" => {
+                    let superclass = frame.pop()?.object()?;
+                    let subclass = frame.pop()?.object()?;
+                    let inherited = self
+                        .get(&Value::Object(superclass), "prototype")?
+                        .object()?;
+                    if self.objects[subclass].function.is_none() {
+                        return Err("Extends subclass is not a recovered function".into());
+                    }
+                    let prototype =
+                        self.alloc(format!("inherited-prototype@{:#x}", self.offset), false)?;
+                    self.objects[prototype].prototype = Some(inherited);
+                    self.objects[prototype]
+                        .fields
+                        .insert("__constructor__".into(), Value::Object(superclass));
+                    self.objects[subclass]
+                        .fields
+                        .insert("prototype".into(), Value::Object(prototype));
+                    self.objects[subclass].super_constructor = Some(superclass);
+                }
+                "Branch" | "BranchIfTrue" | "BranchIfFalse" => {
+                    let branch = if op == "Branch" {
+                        true
+                    } else {
+                        frame.pop()?.truth()? == (op == "BranchIfTrue")
+                    };
+                    if branch {
+                        let target = number(ins, "target_offset")?;
+                        index = if target == number(body, "end_offset")? {
+                            instructions.len()
+                        } else {
+                            *offsets.get(&target).ok_or("branch outside current body")?
+                        };
+                    }
+                }
+                "Stop" => {
+                    self.native("MovieClip.stop", Value::Object(frame.target), vec![])?;
+                }
+                "Delete" => {
+                    let name = frame.pop()?.name()?;
+                    let target = frame.pop()?.object()?;
+                    if self.objects[target].flags.get(&name).copied().unwrap_or(0) & 2 != 0 {
+                        frame.stack.push(Value::Bool(false));
+                    } else {
+                        self.objects[target].fields.remove(&name);
+                        frame.stack.push(Value::Bool(true));
+                    }
+                }
+                _ => return Err(format!("unsupported APT operation {op}; no continuation")),
+            }
+            self.completed += 1;
+        }
+        Ok(Value::Undefined)
+    }
+}
+fn equals(lhs: &Value, rhs: &Value) -> Result<bool> {
+    use Value::*;
+    Ok(match (lhs,rhs) {
+        (Bool(a), Number(b)) | (Number(b), Bool(a)) => (*a as u8 as f64)==*b,
+        (Undefined,Null)|(Null,Undefined)=>true,
+        (Undefined,Undefined)|(Null,Null)=>true,
+        (Bool(a),Bool(b))=>a==b,(Number(a),Number(b))=>a==b,(String(a),String(b))=>a==b,(Object(a),Object(b))=>a==b,
+        (External(_),_)|(_,External(_))=>return Err("equality of unresolved external binding".into()),
+        (Null|Undefined,_)|(_,Null|Undefined)=>false,
+        _=>return Err("Equals2 coercion for these operand types is not implemented; no false result substituted".into()),
+    })
+}
+fn number(value: &Json, key: &str) -> Result<usize> {
+    value[key]
+        .as_u64()
+        .and_then(|v| usize::try_from(v).ok())
+        .ok_or_else(|| format!("invalid numeric action field {key}"))
+}
+fn string<'a>(value: &'a Json, key: &str) -> Result<&'a str> {
+    value[key]
+        .as_str()
+        .ok_or_else(|| format!("invalid string action field {key}"))
+}
+fn constant(value: &Json) -> Result<Value> {
+    match value {
+        Json::String(v) => Ok(Value::String(v.clone())),
+        Json::Null => Ok(Value::Null),
+        _ => Err("unsupported dictionary constant kind".into()),
+    }
+}
+fn operand_name(ins: &Json, frame: &mut Frame) -> Result<String> {
+    if let Some(v) = ins.get("string") {
+        constant(v)?.name()
+    } else if let Some(v) = ins.get("dictionary_index") {
+        let _ = v;
+        constant(&ins["value"])?.name()
+    } else {
+        frame.pop()?.name()
+    }
+}
+
+/// Execute source-verified frame-zero initializers and root actions. The global
+/// screen manager is an unresolved binding until its original state is recovered.
+/// A blocked report is not success and is never applied to a renderer scene.
+pub fn execute_constructor(
+    apt: &[u8],
+    constants: &[u8],
+    scene: &UiScene,
+    high_def: bool,
+    pal: bool,
+) -> Result<Json> {
+    execute_movie(apt, constants, scene, Some((high_def, pal)))
+}
+
+pub fn execute_screenmanager(apt: &[u8], constants: &[u8]) -> Result<Json> {
+    let scene = crate::ui_assets::recover_script_movie(apt, constants)?;
+    execute_movie(apt, constants, &scene, None)
+}
+
+fn execute_movie(
+    apt: &[u8],
+    constants: &[u8],
+    scene: &UiScene,
+    display_inputs: Option<(bool, bool)>,
+) -> Result<Json> {
+    if scene.frame != 0
+        || scene.inputs_sha256.get("apt") != Some(&sha256(apt))
+        || scene.inputs_sha256.get("const") != Some(&sha256(constants))
+    {
+        return Err("constructor requires matching original frame-zero scene and bytes".into());
+    }
+    let mut machine = Machine {
+        objects: vec![],
+        trace: vec![],
+        events: vec![],
+        steps: 0,
+        completed: 0,
+        offset: 0,
+        global: 0,
+        root: 0,
+        high_def: display_inputs.map(|v| v.0).unwrap_or(false),
+        call_stack: vec![],
+    };
+    let global = machine.alloc("_global".into(), false)?;
+    machine.global = global;
+    let mut paths = BTreeMap::new();
+    for node in &scene.nodes {
+        let id = machine.alloc(format!("movie:{}", node.path), matches!(node.kind, 5 | 9))?;
+        if paths.insert(node.path.clone(), id).is_some() {
+            return Err("duplicate display instance path".into());
+        }
+        if node.path.is_empty() {
+            machine.root = id;
+        }
+        if machine.objects[id].movie {
+            machine.objects[id]
+                .fields
+                .insert("stop".into(), Value::Native("MovieClip.stop"));
+            machine.objects[id]
+                .fields
+                .insert("__playing".into(), Value::Bool(true));
+        }
+        if let Some(field) = &node.text {
+            machine.objects[id]
+                .fields
+                .insert("text".into(), Value::String(field.initial_text.clone()));
+        }
+    }
+    if !paths.contains_key("") {
+        return Err("missing root display instance".into());
+    }
+    for node in &scene.nodes {
+        if let Some(name) = &node.name {
+            let parent = *paths.get(&node.parent).ok_or("missing display parent")?;
+            if machine.objects[parent]
+                .fields
+                .insert(name.clone(), Value::Object(paths[&node.path]))
+                .is_some()
+            {
+                return Err("duplicate named display child".into());
+            }
+        }
+    }
+    let game = machine.alloc("Game".into(), false)?;
+    machine.objects[game].strict_missing = true;
+    machine.objects[game]
+        .fields
+        .insert("IsHighDef".into(), Value::Native("Game.IsHighDef"));
+    machine.objects[global].fields.extend([
+        ("Game".into(), Value::Object(game)),
+        (
+            "PALMode".into(),
+            display_inputs
+                .map(|v| Value::Bool(v.1))
+                .unwrap_or(Value::External("PALMode".into())),
+        ),
+        (
+            "ScreenManager".into(),
+            Value::External("ScreenManager".into()),
+        ),
+        ("ASSetPropFlags".into(), Value::Native("ASSetPropFlags")),
+    ]);
+    if display_inputs.is_none() {
+        machine.objects[global]
+            .fields
+            .insert("Game".into(), Value::External("Game".into()));
+        machine.objects[global]
+            .fields
+            .insert("Flow".into(), Value::External("Flow".into()));
+        let constructor = machine.alloc("MovieClip".into(), false)?;
+        let prototype = machine.alloc("MovieClip.prototype".into(), false)?;
+        machine.objects[prototype].strict_missing = true;
+        machine.objects[constructor].external_callable = Some("MovieClip.constructor".into());
+        machine.objects[constructor]
+            .fields
+            .insert("prototype".into(), Value::Object(prototype));
+        machine.objects[global]
+            .fields
+            .insert("MovieClip".into(), Value::Object(constructor));
+    }
+    let root = machine.root;
+    let mut frame = Frame {
+        this: Value::Object(root),
+        target: root,
+        locals: BTreeMap::new(),
+        registers: vec![Value::Undefined; 256],
+        stack: vec![],
+    };
+    let mut blocks: Vec<_> = scene
+        .action_blocks
+        .iter()
+        .filter(|a| a.frame == 0)
+        .collect();
+    let root_offset = scene
+        .nodes
+        .iter()
+        .find(|node| node.path.is_empty())
+        .ok_or("missing root node")?
+        .character_offset;
+    let initializer_count = if display_inputs.is_some() { 1 } else { 2 };
+    if blocks.len() != initializer_count + 1
+        || blocks.iter().any(|b| b.character != root_offset)
+        || blocks.iter().filter(|b| b.kind == 8).count() != initializer_count
+        || blocks.iter().filter(|b| b.kind == 1).count() != 1
+    {
+        return Err("bounded profile requires the observed root initializer count and one root frame-zero action block; child/action scheduling is unresolved".into());
+    }
+    blocks.sort_by_key(|a| (if a.kind == 8 { 0 } else { 1 }, a.control_offset));
+    let mut source = Vec::new();
+    let mut fault = None;
+    for block in blocks {
+        let actions = inspect_actions(apt, constants, block.action_offset)?;
+        source.push(json!({"control_offset":block.control_offset,"action_offset":block.action_offset,"kind":block.kind,"decoded_actions_sha256":sha256(&serde_json::to_vec(&actions).map_err(|e|e.to_string())?)}));
+        frame.stack.clear();
+        if let Err(message) = machine.execute(&actions["body"], &mut frame, 0) {
+            fault = Some(
+                json!({"offset":machine.offset,"message":message,"call_stack":machine.call_stack}),
+            );
+            break;
+        }
+    }
+    let objects:Vec<_>=machine.objects.iter().enumerate().map(|(id,o)|json!({"id":id,"name":o.name,"prototype":o.prototype,"fields":o.fields.iter().map(|(k,v)|(k,machine.describe(v))).collect::<BTreeMap<_,_>>(),"flags":o.flags})).collect();
+    Ok(
+        json!({"format":"skate2-bounded-apt-execution-v1","profile":if display_inputs.is_some(){"legal-screen"}else{"screen-manager"},"status":if fault.is_some(){"blocked"}else{"completed-bounded-script"},"apt_sha256":sha256(apt),"const_sha256":sha256(constants),"inputs":display_inputs.map(|(hd,pal)|json!({"high_def":hd,"pal":pal})),"fault":fault,"source_blocks":source,"instructions_attempted":machine.steps,"instructions_completed":machine.completed,"trace":machine.trace,"events":machine.events,"objects":objects,"constructor_complete":fault.is_none(),"renderer_submission":false,"original_runtime_parity":false,"full_game_boot":false,"limitation":"APT game-script subset only. Original lifecycle/host state is unresolved; unsupported methods stop without a dummy result. No blocked state is sent to a renderer."}),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn machine() -> Machine {
+        Machine {
+            objects: vec![],
+            trace: vec![],
+            events: vec![],
+            steps: 0,
+            completed: 0,
+            offset: 0,
+            global: 0,
+            root: 0,
+            high_def: false,
+            call_stack: vec![],
+        }
+    }
+    fn frame(target: usize) -> Frame {
+        Frame {
+            this: Value::Object(target),
+            target,
+            locals: BTreeMap::new(),
+            registers: vec![],
+            stack: vec![],
+        }
+    }
+    #[test]
+    fn undefined_target_binding_does_not_fall_back_to_global() {
+        let mut m = machine();
+        m.alloc("global".into(), false).unwrap();
+        let target = m.alloc("movie".into(), true).unwrap();
+        m.objects[0].fields.insert("x".into(), Value::Bool(true));
+        m.objects[target]
+            .fields
+            .insert("x".into(), Value::Undefined);
+        assert_eq!(m.variable(&frame(target), "x").unwrap(), Value::Undefined);
+        m.objects[target].fields.remove("x");
+        assert_eq!(m.variable(&frame(target), "x").unwrap(), Value::Bool(true));
+    }
+    #[test]
+    fn skipped_dictionary_and_function_capture_fail_closed() {
+        let mut m = machine();
+        let body = json!({"initial_dictionary_indices":[0],"end_offset":4,"instructions":[
+            {"offset":0,"operation":"Branch","target_offset":2},
+            {"offset":1,"operation":"DefineDictionary","constant_indices":[1]},
+            {"offset":2,"operation":"DictionaryPush","dictionary_index":0,"constant_index":1,"value":"wrong"},
+            {"offset":3,"operation":"End"}]});
+        let mut f = frame(0);
+        assert!(
+            m.execute(&body, &mut f, 0)
+                .unwrap_err()
+                .contains("executed dictionary differs")
+        );
+        assert!(f.stack.is_empty());
+        let body = json!({"end_offset":1,"instructions":[{"offset":0,"operation":"DefineFunction2","body":{"initial_dictionary_indices":[1]}}]});
+        assert!(
+            m.execute(&body, &mut f, 0)
+                .unwrap_err()
+                .contains("dictionary capture differs")
+        );
+        assert!(m.objects.is_empty());
+    }
+    #[test]
+    fn script_callfunction_requires_recovered_receiver_binding() {
+        let mut m = machine();
+        m.alloc("global".into(), false).unwrap();
+        let target = m.alloc("movie".into(), true).unwrap();
+        let function = m.alloc("function".into(), false).unwrap();
+        m.objects[target]
+            .fields
+            .insert("f".into(), Value::Object(function));
+        let mut f = frame(target);
+        f.stack = vec![Value::Number(0.), Value::String("f".into())];
+        let body = json!({"end_offset":1,"instructions":[{"offset":0,"operation":"CallFunction"}]});
+        assert!(
+            m.execute(&body, &mut f, 0)
+                .unwrap_err()
+                .contains("receiver binding is unresolved")
+        );
+        assert!(m.events.is_empty());
+    }
+    #[test]
+    fn extends_records_super_and_unknown_parent_call_stops() {
+        let mut m = machine();
+        let base = m.alloc("MovieClip".into(), false).unwrap();
+        let base_proto = m.alloc("MovieClip.prototype".into(), false).unwrap();
+        m.objects[base]
+            .fields
+            .insert("prototype".into(), Value::Object(base_proto));
+        m.objects[base].external_callable = Some("MovieClip.constructor".into());
+        let child = m.alloc("derived".into(), false).unwrap();
+        m.objects[child].function_target = Some(0);
+        m.objects[child].function = Some(
+            json!({"offset":10,"register_count":3,"flags":281,"parameters":[],"body":{"end_offset":16,"instructions":[
+            {"offset":11,"operation":"PushZero"},{"offset":12,"operation":"PushRegister","value":2},
+            {"offset":13,"operation":"PushUndefined"},{"offset":14,"operation":"CallMethodPop"},{"offset":15,"operation":"PushTrue"}]}}),
+        );
+        let mut f = frame(0);
+        f.stack = vec![Value::Object(child), Value::Object(base)];
+        m.execute(
+            &json!({"end_offset":1,"instructions":[{"offset":0,"operation":"Extends"}]}),
+            &mut f,
+            0,
+        )
+        .unwrap();
+        let proto = m
+            .get(&Value::Object(child), "prototype")
+            .unwrap()
+            .object()
+            .unwrap();
+        assert_eq!(m.objects[proto].prototype, Some(base_proto));
+        assert_eq!(m.objects[child].super_constructor, Some(base));
+        assert!(
+            m.invoke(Value::Object(child), Value::Object(child), vec![], 0, 0)
+                .unwrap_err()
+                .contains("MovieClip.constructor")
+        );
+        assert_eq!(m.offset, 14);
+        assert_eq!(m.events.last().unwrap()["continued"], false);
+    }
+    #[test]
+    fn unsupported_coercions_and_scope_writes_fail_closed() {
+        assert!(equals(&Value::Number(1.), &Value::String("1".into())).is_err());
+        assert!(equals(&Value::Bool(true), &Value::String("1".into())).is_err());
+        assert!(equals(&Value::Bool(true), &Value::Number(1.)).unwrap());
+        assert!(equals(&Value::Null, &Value::Undefined).unwrap());
+        assert!(!equals(&Value::Bool(false), &Value::Bool(true)).unwrap());
+        assert!(Value::External("unknown".into()).truth().is_err());
+        let mut m = machine();
+        m.alloc("global".into(), false).unwrap();
+        let mut f = Frame {
+            this: Value::Object(0),
+            target: 0,
+            locals: BTreeMap::new(),
+            registers: vec![],
+            stack: vec![Value::String("scope".into()), Value::Bool(true)],
+        };
+        let body = json!({"end_offset":1,"instructions":[{"offset":0,"operation":"SetVariable"}]});
+        assert!(
+            m.execute(&body, &mut f, 0)
+                .unwrap_err()
+                .contains("unsupported APT operation SetVariable")
+        );
+        assert!(f.locals.is_empty());
+        assert_eq!(f.stack.len(), 2);
+    }
+    #[test]
+    fn invalid_preload_and_unknown_host_property_are_errors() {
+        let mut m = machine();
+        let id = m.alloc("function".into(), false).unwrap();
+        m.objects[id].function_target = Some(0);
+        m.objects[id].function = Some(json!({"register_count":0,"flags":297}));
+        assert!(
+            m.invoke(Value::Object(id), Value::Object(id), vec![], 0, 0)
+                .unwrap_err()
+                .contains("preload register")
+        );
+        m.objects[id].strict_missing = true;
+        assert!(
+            m.get(&Value::Object(id), "unknown")
+                .unwrap_err()
+                .contains("unresolved host property")
+        );
+    }
+    #[test]
+    fn explicit_hd_input_is_used_only_by_known_native_query() {
+        for hd in [false, true] {
+            let mut m = machine();
+            m.high_def = hd;
+            assert_eq!(
+                m.native("Game.IsHighDef", Value::Null, vec![]).unwrap(),
+                Value::Bool(hd)
+            );
+            assert!(m.native("Game.Unknown", Value::Null, vec![]).is_err());
+        }
+    }
+    #[test]
+    fn unresolved_call_never_runs_following_side_effects() {
+        let mut m = Machine {
+            objects: vec![],
+            trace: vec![],
+            events: vec![],
+            steps: 0,
+            completed: 0,
+            offset: 0,
+            global: 0,
+            root: 0,
+            high_def: false,
+            call_stack: vec![],
+        };
+        m.alloc("global".into(), false).unwrap();
+        let mut frame = Frame {
+            this: Value::Object(0),
+            target: 0,
+            locals: BTreeMap::new(),
+            registers: vec![],
+            stack: vec![
+                Value::Number(0.),
+                Value::External("MissingService".into()),
+                Value::String("run".into()),
+            ],
+        };
+        let body = json!({"end_offset":3,"instructions":[{"offset":0,"operation":"CallMethodPop"},{"offset":1,"operation":"PushTrue"},{"offset":2,"operation":"End"}]});
+        assert!(
+            m.execute(&body, &mut frame, 0)
+                .unwrap_err()
+                .contains("unresolved external call")
+        );
+        assert_eq!(m.steps, 1);
+        assert_eq!(m.events[0]["continued"], false);
+        assert!(frame.stack.is_empty());
+    }
+    #[test]
+    fn arguments_pop_in_original_left_to_right_order() {
+        let mut f = Frame {
+            this: Value::Null,
+            target: 0,
+            locals: BTreeMap::new(),
+            registers: vec![],
+            stack: vec![
+                Value::String("second".into()),
+                Value::String("first".into()),
+                Value::Number(2.),
+            ],
+        };
+        assert_eq!(
+            f.arguments().unwrap(),
+            vec![
+                Value::String("first".into()),
+                Value::String("second".into())
+            ]
+        );
+    }
+}

@@ -395,3 +395,153 @@ fn compiled_sign_extension_classifies_the_low_byte_and_preserves_other_cr_fields
         assert_eq!(m.ctx.xer, 0x80000000);
     }
 }
+
+#[test]
+fn compiled_unsigned_division_ignores_upper_words_and_rejects_zero_divisor() {
+    let mut m = machine();
+    m.ctx.gpr[3] = 0x12345678_fffff000;
+    m.ctx.gpr[4] = 0xabcdef00_00000003;
+    m.ctx.xer = 0xa0000000;
+    m.ctx.cr = 0x12345678;
+    bounded::dispatch(&mut m, 0x16a0).unwrap();
+    assert_eq!(m.ctx.gpr[5], 0x55555000);
+    assert_eq!((m.ctx.xer, m.ctx.cr), (0xa0000000, 0x12345678));
+    m.ctx.gpr[4] = 1_u64 << 32;
+    assert_eq!(
+        bounded::dispatch(&mut m, 0x16a0),
+        Err(Fault::UnsupportedIntegerState)
+    );
+    assert_eq!(m.ctx.gpr[5], 0x55555000);
+    assert_eq!(m.last_pc, Some(0x16a0));
+}
+
+#[test]
+fn compiled_signed_multiply_records_exact_words_and_refuses_wider_products() {
+    for (a, b, product, cr) in [(1, 196, 196, 5), (-7, 9, -63, 9), (0, -5, 0, 3)] {
+        let mut m = machine();
+        m.ctx.gpr[3] = a as i64 as u64;
+        m.ctx.gpr[4] = b as i64 as u64;
+        m.ctx.xer = 0x80000000;
+        m.ctx.cr = 0x12345678;
+        bounded::dispatch(&mut m, 0x16b0).unwrap();
+        assert_eq!(m.ctx.gpr[5], product as i64 as u64);
+        assert_eq!(m.ctx.cr, (cr << 28) | 0x02345678);
+        assert_eq!(m.ctx.xer, 0x80000000);
+    }
+    let mut m = machine();
+    m.ctx.gpr[3] = i32::MAX as u64;
+    m.ctx.gpr[4] = 2;
+    m.ctx.gpr[5] = 0xabcd;
+    m.ctx.cr = 0x12345678;
+    assert_eq!(
+        bounded::dispatch(&mut m, 0x16b0),
+        Err(Fault::UnsupportedIntegerState)
+    );
+    assert_eq!((m.ctx.gpr[5], m.ctx.cr), (0xabcd, 0x12345678));
+}
+
+#[test]
+fn compiled_trap_checks_word_condition_and_never_executes_the_successor_on_trap() {
+    let mut m = machine();
+    m.ctx.gpr[3] = 1;
+    bounded::dispatch(&mut m, 0x16c0).unwrap();
+    assert_eq!(m.ctx.gpr[4], 7);
+    m.ctx.gpr[3] = 1_u64 << 32;
+    m.ctx.gpr[4] = 0xabcd;
+    m.ctx.cr = 0x12345678;
+    assert_eq!(
+        bounded::dispatch(&mut m, 0x16c0),
+        Err(Fault::GuestTrap {
+            pc: 0x16c0,
+            word: 0x0cc30000
+        })
+    );
+    assert_eq!((m.ctx.gpr[4], m.ctx.cr), (0xabcd, 0x12345678));
+    assert_eq!(m.last_pc, Some(0x16c0));
+}
+
+#[test]
+fn compiled_recorded_or_and_subtract_preserve_status_and_reject_ambiguous_width() {
+    let mut m = machine();
+    m.ctx.gpr[3] = 7;
+    m.ctx.gpr[4] = 12;
+    m.ctx.cr = 0x02345678;
+    m.ctx.xer = 0xa0000000;
+    bounded::dispatch(&mut m, 0x16d0).unwrap();
+    assert_eq!(
+        (m.ctx.gpr[5], m.ctx.cr, m.ctx.xer),
+        (15, 0x52345678, 0xa0000000)
+    );
+    bounded::dispatch(&mut m, 0x16e0).unwrap();
+    assert_eq!((m.ctx.gpr[5], m.ctx.cr), (5, 0x52345678));
+    m.ctx.gpr[4] = 2;
+    bounded::dispatch(&mut m, 0x16e0).unwrap();
+    assert_eq!((m.ctx.gpr[5], m.ctx.cr), ((-5_i64) as u64, 0x92345678));
+    for address in [0x16d0, 0x16e0] {
+        m.ctx.gpr[3] = 0;
+        m.ctx.gpr[4] = 0x80000000;
+        m.ctx.gpr[5] = 0xabcd;
+        m.ctx.cr = 0x12345678;
+        assert_eq!(
+            bounded::dispatch(&mut m, address),
+            Err(Fault::UnsupportedIntegerState)
+        );
+        assert_eq!((m.ctx.gpr[5], m.ctx.cr), (0xabcd, 0x12345678));
+    }
+}
+
+#[test]
+fn compiled_bit_operations_preserve_masked_upper_words_and_replicate_wrapped_rotation() {
+    let mut m = machine();
+    m.ctx.gpr[3] = 0x12345678_abcdef01;
+    m.ctx.gpr[4] = 0xf0f0f0f0_aaaaaaaa;
+    m.ctx.cr = 0x12345678;
+    bounded::dispatch(&mut m, 0x16f0).unwrap();
+    assert_eq!(m.ctx.gpr[5], 0xe2c4a688_016745ab);
+    assert_eq!(m.ctx.gpr[6], 0x02040608_01454501);
+    assert_eq!(m.ctx.cr, 0x12345678);
+    m.ctx.gpr[4] = 0xfeedface_12345678;
+    bounded::dispatch(&mut m, 0x1710).unwrap();
+    assert_eq!(m.ctx.gpr[4], 0xfeedface_12340178);
+    m.ctx.gpr[4] = 0xfeedface_000000a5;
+    bounded::dispatch(&mut m, 0x17c0).unwrap();
+    assert_eq!(m.ctx.gpr[4], 0xfeedface_0000a5a5);
+    m.ctx.gpr[3] = 1;
+    m.ctx.gpr[4] = 0xfeedface_ffffffff;
+    bounded::dispatch(&mut m, 0x1700).unwrap();
+    assert_eq!(m.ctx.gpr[4], 0x00000001_00000011);
+    bounded::dispatch(&mut m, 0x1720).unwrap();
+    assert_eq!(m.ctx.gpr[4], 0x00000001_00000001);
+    m.ctx.gpr[3] = 0xffff_ffff_ffff_ff80;
+    m.ctx.xer = 0x80000000;
+    bounded::dispatch(&mut m, 0x1730).unwrap();
+    assert_eq!((m.ctx.gpr[4], m.ctx.cr), (0x80, 0x52345678));
+}
+
+#[test]
+fn compiled_ctr_prediction_hints_and_combined_cr_conditions_preserve_branch_semantics() {
+    for count in [1, 2, 5] {
+        let mut m = machine();
+        m.ctx.gpr[3] = count;
+        bounded::dispatch(&mut m, 0x1740).unwrap();
+        assert_eq!((m.ctx.gpr[4], m.ctx.ctr), (count, 0));
+        bounded::dispatch(&mut m, 0x1760).unwrap();
+        assert_eq!(m.ctx.gpr[4], if count == 1 { 1 } else { 2 });
+        assert_eq!(m.ctx.ctr, count - 1);
+        m.ctx.gpr[4] = 0xabcd;
+        bounded::dispatch(&mut m, 0x1780).unwrap();
+        assert_eq!(m.ctx.gpr[4], if count == 1 { 0xabcd } else { 7 });
+        assert_eq!(m.ctx.ctr, count - 1);
+        bounded::dispatch(&mut m, 0x17a0).unwrap();
+        assert_eq!(
+            (m.ctx.gpr[4], m.ctx.ctr),
+            (count.min(2), count - count.min(2))
+        );
+    }
+    let mut m = machine();
+    m.ctx.gpr[3] = 0;
+    assert_eq!(
+        bounded::dispatch(&mut m, 0x1780),
+        Err(Fault::UnsupportedBranchState)
+    );
+}

@@ -145,7 +145,7 @@ pub fn inspect_font(metadata: &[u8], rx2: &[u8]) -> Result<Value> {
     let mut glyph_ids = std::collections::BTreeSet::new();
     let mut character_ids = std::collections::BTreeSet::new();
     for g in &glyphs {
-        if g[0] < 0 || !glyph_ids.insert(g[0]) || g[1] < 0 || g[4] < 0 || g[5] < 0 {
+        if g[0] < 0 || !glyph_ids.insert(g[0]) || g[1] < 0 || g[4] < 0 || g[5] < 0 || g[8] < 0 {
             return Err("invalid/duplicate glyph".into());
         }
         let texture = textures
@@ -315,8 +315,8 @@ pub fn add_initial_text(
                 top + glyph[5] as f32 * scale,
             ];
             let texture = &atlas[glyph[1] as usize];
-            let atlas_left = (glyph[2] + glyph[6]) as f32;
-            let atlas_top = (glyph[3] - glyph[7]) as f32;
+            let atlas_left = (i64::from(glyph[2]) + i64::from(glyph[6])) as f32;
+            let atlas_top = (i64::from(glyph[3]) - i64::from(glyph[7])) as f32;
             glyph_report.push(json!({"codepoint":ch as u32,"glyph":id,"pen_x":pen_x,"kerning_x":adjustment,"advance_x":glyph[8] as f32*scale,"local_bounds":[left,top,right,bottom],"atlas_bounds":[atlas_left,atlas_top,atlas_left+glyph[4] as f32,atlas_top+glyph[5] as f32],"texture_index":texture_base+glyph[1] as usize}));
             if glyph[4] == 0 || glyph[5] == 0 {
                 continue;
@@ -385,6 +385,13 @@ pub fn add_initial_text(
     });
     scene.textures.extend(atlas);
     scene.text_layout = reports;
+    for node in &scene.nodes {
+        if node.text.is_some() {
+            let prefix = format!("character {} kind 2:", node.character);
+            scene.unresolved.retain(|item| !item.starts_with(&prefix));
+            scene.unresolved.push(format!("character {}: initial localized glyphs recovered; live text state and EAText draw parity unresolved",node.character));
+        }
+    }
     for (name, bytes) in [
         ("language_labels", labels),
         ("language_values", values),

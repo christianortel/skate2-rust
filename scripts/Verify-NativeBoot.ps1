@@ -1,6 +1,7 @@
 param(
     [ValidateSet('Windows','Linux','AndroidBuild')][string]$Platform = 'Windows',
-    [string]$Distro = 'Skate2RustResearch'
+    [string]$Distro = 'Skate2RustResearch',
+    [switch]$DumpMemory
 )
 $ErrorActionPreference = 'Stop'
 $projectRoot = Split-Path -Parent $PSScriptRoot
@@ -49,13 +50,15 @@ overflow-checks = true
     $binary = "private/build/boot/$target/release/skate-native-boot$suffix"
     $report = "private/boot/native-$($Platform.ToLowerInvariant())-$stamp.json"
     $runExit = $null
+    $runOptions = @()
+    if ($DumpMemory) { $runOptions += '--dump-memory' }
     if ($Platform -eq 'Windows') {
-        & $binary private/game/default.xex $report
+        & $binary private/game/default.xex $report @runOptions
         $runExit = $LASTEXITCODE
     } elseif ($Platform -eq 'Linux') {
         if ($projectRoot -notmatch '^([A-Za-z]):\\(.*)$') { throw 'Linux runner requires a drive-based workspace.' }
         $linuxRoot = '/mnt/' + $Matches[1].ToLowerInvariant() + '/' + $Matches[2].Replace('\','/')
-        & wsl.exe --distribution $Distro --cd $linuxRoot --exec ($linuxRoot + '/' + $binary) private/game/default.xex $report
+        & wsl.exe --distribution $Distro --cd $linuxRoot --exec ($linuxRoot + '/' + $binary) private/game/default.xex $report @runOptions
         $runExit = $LASTEXITCODE
     }
     if ($null -ne $runExit -and $runExit -notin @(0,2)) { throw "Native startup runner failed with exit $runExit." }

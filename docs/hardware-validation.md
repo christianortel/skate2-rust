@@ -1,6 +1,6 @@
 # Hardware and regression coverage
 
-Updated 2026-10-13. The local Windows RTX 3060 has executed a bounded native Rust UI asset pass through Vulkan and Direct3D 12 with identical output pixels. This is incomplete authored UI content, not original-frame parity or a playable Rust build. The metadata snapshot and one-shot pass are not sustained performance evidence. The user's latest priority is Windows native Rust gameplay first; Linux, Android and multiplayer follow later.
+Updated 2026-10-13. The local Windows RTX 3060 has executed a bounded native Rust UI asset pass through Vulkan and Direct3D 12 with identical output pixels. A separate Vulkan pass now includes 73 original bitmap glyph draws alongside the five original geometry draws (78 draws / 156 triangles / four textures); a clean archive-to-image repeat matched its PNG and RGBA hashes. This remains initial authored text with experimental metric-to-field layout, not constructor-selected text, original-frame parity or a playable Rust build. The metadata snapshot and one-shot passes are not sustained performance evidence. The user's latest priority is Windows native Rust gameplay first; Linux, Android and multiplayer follow later.
 
 ## Device matrix
 
@@ -19,6 +19,8 @@ Updated 2026-10-13. The local Windows RTX 3060 has executed a bounded native Rus
 The Windows snapshot reported the active Windows power scheme as **Turbo**, battery status code 2 and 100% charge. `nvidia-smi` reported 47°C and 23.84 W at one instant, with the power limit unavailable. These are not sustained gameplay measurements, proof of ASUS firmware/fan mode, or an independent plugged-in benchmark confirmation. WMI's 32-bit `AdapterRAM` value was inconsistent with physical NVIDIA VRAM; use the 6,144 MiB driver report, not the truncated WMI value. Record actual external power, firmware performance mode, temperatures and duration again immediately before a comparison. The snapshot must not be presented as live state on another date.
 
 Private evidence: `private/renderer-hardware.json`. Initial sandbox CIM queries were denied; a read-only elevated query succeeded. No power settings were changed.
+
+The initial-text Vulkan repeat is `private/renderer/ui-text-repro-v2/vulkan-initial-text-frame24-report.json`: adapter RTX 3060 Laptop, vendor `0x10de`, device `0x2520`, authored viewport 1280×720, PNG SHA-256 `aea9180afea18caaa1622991617f81365298887add35a72f27e23cbb531a7729`. Per-glyph source metrics and geometry hashes are retained privately. This extra text workload has been executed on Windows Vulkan only; do not inherit the earlier geometry-only DX12 result. Original font shader/blend/gamma and live game submission remain unverified. The separate native APT constructor trace stops before unresolved screen registration in every explicit HD/SD and PAL/NTSC configuration and does not provide renderer input.
 
 ## Regression inventory
 

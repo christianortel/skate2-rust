@@ -789,6 +789,51 @@ pub fn recover_ui(
     rx2: &[u8],
     frame: u32,
 ) -> Result<UiScene> {
+    recover_structure(
+        apt,
+        constants,
+        parse_geo(geo)?,
+        parse_rx2(rx2)?,
+        frame,
+        BTreeMap::from([
+            ("apt".into(), sha256(apt)),
+            ("const".into(), sha256(constants)),
+            ("geo".into(), sha256(geo)),
+            ("rx2".into(), sha256(rx2)),
+        ]),
+    )
+}
+
+/// Recover a script-only movie. Any referenced geometry fails instead of using
+/// invented assets; this function cannot produce a renderable placeholder pass.
+pub fn recover_script_movie(apt: &[u8], constants: &[u8]) -> Result<UiScene> {
+    let mut scene = recover_structure(
+        apt,
+        constants,
+        Geometry { shapes: vec![] },
+        vec![],
+        0,
+        BTreeMap::from([
+            ("apt".into(), sha256(apt)),
+            ("const".into(), sha256(constants)),
+        ]),
+    )?;
+    if !scene.draws.is_empty() || scene.nodes.iter().any(|n| n.text.is_some()) {
+        return Err("script-only movie contains drawable content".into());
+    }
+    scene.format = "skate2-script-only-movie-v1".into();
+    scene.assumptions=vec!["Script-only root movie; no graphics resources or native lifecycle callbacks are synthesized.".into()];
+    Ok(scene)
+}
+
+fn recover_structure(
+    apt: &[u8],
+    constants: &[u8],
+    geometry: Geometry,
+    textures: Vec<Texture>,
+    frame: u32,
+    inputs_sha256: BTreeMap<String, String>,
+) -> Result<UiScene> {
     let r = Reader(apt);
     let c = Reader(constants);
     if !r.bytes(0, 16)?.starts_with(b"Apt Data:")
@@ -815,11 +860,11 @@ pub fn recover_ui(
     if width == 0 || height == 0 || width > 8192 || height > 8192 {
         return Err("invalid APT stage dimensions".into());
     }
-    let mut scene=UiScene{format:"skate2-ui-asset-pass-v1".into(),inputs_sha256:BTreeMap::from([("apt".into(),sha256(apt)),("const".into(),sha256(constants)),("geo".into(),sha256(geo)),("rx2".into(),sha256(rx2))]),frame,width,height,milliseconds_per_frame:r.u32(body+28)?,background_argb:0,draws:Vec::new(),textures:parse_rx2(rx2)?,unresolved:Vec::new(),assumptions:vec!["Explicit authored root frame selected by researcher; runtime ActionScript state is not captured.".into(),"Alpha blend/sampling implementation is experimental pending APT native draw capture; recovered material/font states are not assumed to be APT states.".into(),"APT stage background is used for offscreen asset inspection; original game framebuffer composition is unproven.".into()],original_frame_parity:false,nodes:Vec::new(),action_blocks:Vec::new(),text_layout:Vec::new()};
+    let mut scene=UiScene{format:"skate2-ui-asset-pass-v1".into(),inputs_sha256,frame,width,height,milliseconds_per_frame:r.u32(body+28)?,background_argb:0,draws:Vec::new(),textures,unresolved:Vec::new(),assumptions:vec!["Explicit authored root frame selected by researcher; runtime ActionScript state is not captured.".into(),"Alpha blend/sampling implementation is experimental pending APT native draw capture; recovered material/font states are not assumed to be APT states.".into(),"APT stage background is used for offscreen asset inspection; original game framebuffer composition is unproven.".into()],original_frame_parity:false,nodes:Vec::new(),action_blocks:Vec::new(),text_layout:Vec::new()};
     Apt {
         r,
         characters,
-        geometry: parse_geo(geo)?,
+        geometry,
         visited: 0,
     }
     .visit(

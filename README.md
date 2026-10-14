@@ -31,12 +31,12 @@ With the supported inputs imported and extracted, reproduce the Windows startup 
 
 ```powershell
 scripts/Generate-BootSlice.ps1
-scripts/Verify-NativeBoot.ps1 -Platform Windows
+scripts/Verify-NativeBoot.ps1 -Platform Windows -DumpMemory
 cargo build -p render-probe --features gpu --locked --offline
 scripts/Recover-UiPass.ps1 -ScreensBig private/game/data/fe/screens.big -OutputDirectory private/renderer/new-ui-pass
 ```
 
-Startup reports preserve the exact next fault instead of claiming a successful boot. The UI probe uses optional `render-probe/gpu` dependencies and saves private offscreen captures; it does not launch the game.
+Startup reports preserve the exact next fault instead of claiming a successful boot. The optional `-DumpMemory` switch also saves all mapped regions for independent checks of heap, TLS and initializer mutations. The UI probe uses optional `render-probe/gpu` dependencies and saves private offscreen captures; it does not launch the game. `scripts/Recover-UiConstructor.ps1` reproduces the separate bounded original-script execution and its unresolved screen-registration boundary.
 
 ## Local inputs
 

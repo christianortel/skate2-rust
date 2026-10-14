@@ -167,6 +167,16 @@ pub fn emit_with_options(
             writeln!(output, " // {pc:08x}: {w:08x}").unwrap();
             writeln!(output, " m.step(0x{pc:08x})?;").unwrap();
             let line = match w >> 26 {
+                3 => format!(
+                    "m.trap_word_immediate(m.ctx.gpr[{a}],{imm}_i16,{d},0x{pc:08x},0x{w:08x})?;"
+                ),
+                31 if xo == 235 => format!(
+                    "m.ctx.gpr[{d}] = m.multiply_word(m.ctx.gpr[{a}],m.ctx.gpr[{b}],{})?;",
+                    w & 1 != 0
+                ),
+                31 if xo == 459 && w & 1 == 0 => format!(
+                    "m.ctx.gpr[{d}] = u64::from((m.ctx.gpr[{a}] as u32).checked_div(m.ctx.gpr[{b}] as u32).ok_or(Fault::UnsupportedIntegerState)?);"
+                ),
                 31 if xo == 954 && b == 0 => {
                     let record = if w & 1 != 0 {
                         "m.record_result(value)?;"
@@ -255,7 +265,11 @@ pub fn emit_with_options(
                         format!("m.ctx.gpr[{a}] = m.ctx.gpr[{d}] {op} {operand}_u64;")
                     }
                 }
-                21 => {
+                28 => format!(
+                    "let value = m.ctx.gpr[{d}] & {}_u64; m.record_result(value)?; m.ctx.gpr[{a}] = value;",
+                    w & 0xffff
+                ),
+                20 | 21 => {
                     let sh = (w >> 11) & 31;
                     let mb = (w >> 6) & 31;
                     let me = (w >> 1) & 31;
@@ -272,12 +286,30 @@ pub fn emit_with_options(
                     } else {
                         ""
                     };
-                    let masked = if mask == u32::MAX {
-                        format!("(m.ctx.gpr[{d}] as u32).rotate_left({sh})")
+                    // ROTL32 duplicates the low word across 64 bits. MASK uses
+                    // MB+32..ME+32; a wrapped mask includes the upper word.
+                    if w >> 26 == 20 || mb > me {
+                        let mask =
+                            u64::from(mask) | if mb > me { 0xffff_ffff_0000_0000 } else { 0 };
+                        let value = if w >> 26 == 20 {
+                            format!(
+                                "((rotated | (rotated << 32)) & 0x{mask:016x}_u64) | (m.ctx.gpr[{a}] & 0x{:016x}_u64)",
+                                !mask
+                            )
+                        } else {
+                            format!("(rotated | (rotated << 32)) & 0x{mask:016x}_u64")
+                        };
+                        format!(
+                            "let rotated = u64::from((m.ctx.gpr[{d}] as u32).rotate_left({sh})); let value = {value}; {record} m.ctx.gpr[{a}] = value;"
+                        )
                     } else {
-                        format!("(m.ctx.gpr[{d}] as u32).rotate_left({sh}) & 0x{mask:08x}")
-                    };
-                    format!("let value = u64::from({masked}); {record} m.ctx.gpr[{a}] = value;")
+                        let masked = if mask == u32::MAX {
+                            format!("(m.ctx.gpr[{d}] as u32).rotate_left({sh})")
+                        } else {
+                            format!("(m.ctx.gpr[{d}] as u32).rotate_left({sh}) & 0x{mask:08x}")
+                        };
+                        format!("let value = u64::from({masked}); {record} m.ctx.gpr[{a}] = value;")
+                    }
                 }
                 37 if a != 0 => format!(
                     "let ea = m.ea({a},{imm}); m.memory.store_u32(ea, m.ctx.gpr[{d}] as u32)?; m.ctx.gpr[{a}] = u64::from(ea.0);"
@@ -294,8 +326,15 @@ pub fn emit_with_options(
                 31 if xo == 266 && w & 1 == 0 => {
                     format!("m.ctx.gpr[{d}] = m.ctx.gpr[{a}].wrapping_add(m.ctx.gpr[{b}]);")
                 }
-                31 if xo == 40 && w & 1 == 0 => {
-                    format!("m.ctx.gpr[{d}] = m.ctx.gpr[{b}].wrapping_sub(m.ctx.gpr[{a}]);")
+                31 if xo == 40 => {
+                    let record = if w & 1 != 0 {
+                        "m.record_result(value)?;"
+                    } else {
+                        ""
+                    };
+                    format!(
+                        "let value = m.ctx.gpr[{b}].wrapping_sub(m.ctx.gpr[{a}]); {record} m.ctx.gpr[{d}] = value;"
+                    )
                 }
                 31 if (xo == 278 || xo == 246) && d == 0 && w & 1 == 0 => {
                     "// Architecturally optional cache touch hint; no architectural data result."
@@ -303,6 +342,15 @@ pub fn emit_with_options(
                 }
                 31 if xo == 28 && w & 1 == 0 => {
                     format!("m.ctx.gpr[{a}] = m.ctx.gpr[{d}] & m.ctx.gpr[{b}];")
+                }
+                31 if (xo == 60 || xo == 316) && w & 1 == 0 => {
+                    let op = if xo == 60 { "& !" } else { "^" };
+                    format!("m.ctx.gpr[{a}] = m.ctx.gpr[{d}] {op} m.ctx.gpr[{b}];")
+                }
+                31 if xo == 444 && w & 1 != 0 => {
+                    format!(
+                        "let value = m.ctx.gpr[{d}] | m.ctx.gpr[{b}]; m.record_result(value)?; m.ctx.gpr[{a}] = value;"
+                    )
                 }
                 31 if xo == 444 && w & 1 == 0 => {
                     if d == b && a == d {
@@ -387,7 +435,11 @@ pub fn emit_with_options(
                 16 if w & 1 == 0 => {
                     let bo = (w >> 21) & 31;
                     let bi = (w >> 16) & 31;
-                    if ![4, 5, 6, 7, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21].contains(&bo) {
+                    if ![
+                        0, 4, 5, 6, 7, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 25, 26,
+                    ]
+                    .contains(&bo)
+                    {
                         return Err(error(pc, w));
                     }
                     let target = control::branch_target(pc, w);
@@ -404,7 +456,10 @@ pub fn emit_with_options(
                     terminated = true;
                     "return m.check_return_to(expected_return);".into()
                 }
-                19 if xo == 16 && w & 0xe001 == 0 && [4, 5, 6, 7, 12, 13, 14, 15].contains(&d) => {
+                19 if xo == 16
+                    && w & 0xe001 == 0
+                    && [4, 5, 6, 7, 12, 13, 14, 15, 26].contains(&d) =>
+                {
                     format!(
                         "if m.branch_condition({d},{a})? {{ return m.check_return_to(expected_return); }}"
                     )
