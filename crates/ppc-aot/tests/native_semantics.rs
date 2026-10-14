@@ -3,6 +3,10 @@ use ppc_runtime::{Fault, GuestAddr, Machine};
 mod fixture {
     include!(concat!(env!("OUT_DIR"), "/synthetic_aot.rs"));
 }
+#[allow(unused_imports, unused_variables)]
+mod bounded {
+    include!(concat!(env!("OUT_DIR"), "/bounded_aot.rs"));
+}
 fn machine() -> Machine {
     let mut m = Machine::default();
     m.ctx.lr = 0x8003;
@@ -101,5 +105,293 @@ fn compiled_standalone_float_stores_reject_loss_and_modes_without_memory_write()
             m.memory.load_u32(GuestAddr(0x2000)).unwrap(),
             value.to_bits()
         );
+    }
+}
+
+#[test]
+fn compiled_word_comparisons_preserve_cr_fields_and_copy_summary_overflow() {
+    for (value, field, selected) in [(u64::MAX, 3, 2), (0xffff_fffe, 9, 1), (0, 5, 1)] {
+        let mut m = machine();
+        m.ctx.gpr[3] = value;
+        m.ctx.cr = 0xa5a5a5a5;
+        m.ctx.xer = 0x80000000;
+        fixture::dispatch(&mut m, 0x1100).unwrap();
+        assert_eq!(m.ctx.cr, (0xa5a5a5a5 & !0xf0) | (field << 4));
+        assert_eq!(m.ctx.gpr[4], selected);
+    }
+    for (value, field) in [(0xffff, 2), (u64::MAX, 4), (0, 8)] {
+        let mut m = machine();
+        m.ctx.gpr[3] = value;
+        m.ctx.cr = 0xabcdef00;
+        fixture::dispatch(&mut m, 0x1120).unwrap();
+        assert_eq!(m.ctx.cr, 0xabcdef00 | field);
+    }
+}
+
+#[test]
+fn compiled_native_ctr_loop_is_bounded_and_forward_exit_leaves_loop() {
+    let mut m = machine();
+    m.ctx.gpr[3] = 6;
+    fixture::dispatch(&mut m, 0x1140).unwrap();
+    assert_eq!((m.ctx.gpr[4], m.ctx.ctr), (6, 0));
+    let mut m = machine();
+    fixture::dispatch(&mut m, 0x11c0).unwrap();
+    assert_eq!((m.ctx.gpr[4], m.ctx.ctr, m.ctx.gpr[6]), (3, 4, 0));
+    let mut m = machine();
+    m.ctx.gpr[3] = 100;
+    m.instruction_budget = 10;
+    assert_eq!(
+        fixture::dispatch(&mut m, 0x1140),
+        Err(Fault::ExecutionBudgetExhausted)
+    );
+    assert_eq!(m.last_pc, Some(0x1148));
+    for ctr in [0, 1_u64 << 32] {
+        let mut m = machine();
+        m.ctx.gpr[3] = ctr;
+        assert_eq!(
+            fixture::dispatch(&mut m, 0x1140),
+            Err(Fault::UnsupportedBranchState)
+        );
+        assert_eq!(m.ctx.ctr, ctr);
+    }
+}
+
+#[test]
+fn compiled_doubleword_byte_and_integer_operations_preserve_guest_endianness() {
+    let mut m = machine();
+    m.ctx.gpr[4] = 0x12345678_90abcdef;
+    fixture::dispatch(&mut m, 0x1160).unwrap();
+    assert_eq!(m.ctx.gpr[5], 0x12345678_90abcdef);
+    assert_eq!(m.ctx.gpr[6], 0x12);
+    assert_eq!(
+        m.memory.read::<8>(GuestAddr(0x2000), 1).unwrap(),
+        [0x12, 0x34, 0x56, 0x78, 0x90, 0xab, 0xcd, 0x12]
+    );
+    assert_eq!(m.ctx.gpr[7], 0x12345678_90abdfff);
+    assert_eq!(m.ctx.gpr[8], 0x12345678_90ab2000);
+    assert_eq!((m.ctx.gpr[9], m.ctx.gpr[10]), (0, 0));
+    let mut m = machine();
+    m.ctx.gpr[3] = 0x2004;
+    assert!(matches!(
+        fixture::dispatch(&mut m, 0x1160),
+        Err(Fault::Misaligned { alignment: 8, .. })
+    ));
+    assert_eq!(m.memory.read::<16>(GuestAddr(0x2000), 1).unwrap(), [0; 16]);
+}
+
+#[test]
+fn compiled_host_calls_require_an_explicit_service_and_preserve_return_contract() {
+    let mut m = machine();
+    assert_eq!(
+        fixture::dispatch(&mut m, 0x11a0),
+        Err(Fault::ServiceUnavailable { target: 0x1200 })
+    );
+    assert_eq!(m.last_pc, Some(0x11a4));
+    struct Service;
+    impl ppc_runtime::Services for Service {
+        fn call(&mut self, m: &mut Machine, target: u32) -> Result<(), Fault> {
+            assert_eq!(target, 0x1200);
+            assert_eq!(m.ctx.lr, 0x11a8);
+            m.ctx.gpr[3] = 42;
+            Ok(())
+        }
+    }
+    let mut m = machine();
+    fixture::dispatch_with_services(&mut m, 0x11a0, &mut Service).unwrap();
+    assert_eq!(m.ctx.gpr[3], 42);
+    assert_eq!(m.ctx.lr, 0x8003);
+}
+
+#[test]
+fn compiled_static_blocks_and_explicit_holes_never_skip_reached_unknown_bytes() {
+    let mut m = machine();
+    bounded::dispatch(&mut m, 0x1400).unwrap();
+    assert_eq!((m.ctx.gpr[3], m.ctx.gpr[4]), (1, 0));
+    let mut m = machine();
+    bounded::dispatch(&mut m, 0x1500).unwrap();
+    assert_eq!(m.ctx.gpr[3], 8);
+    for (entry, fault) in [(0x1520, 0x1528), (0x1540, 0x1544)] {
+        let mut m = machine();
+        assert_eq!(
+            bounded::dispatch(&mut m, entry),
+            Err(Fault::UntranslatedCode(fault))
+        );
+        assert_eq!(m.last_pc, Some(entry));
+    }
+}
+
+#[test]
+fn compiled_carry_and_record_update_preserve_status_and_reject_ambiguous_modes() {
+    for (input, result, carry, cr) in [(0, 8, true, 5), (8, 0, true, 3), (9, u64::MAX, false, 9)] {
+        let mut m = machine();
+        m.ctx.gpr[3] = input;
+        m.ctx.xer = 0xdfabcdef;
+        m.ctx.cr = 0x01234567;
+        let status = bounded::dispatch(&mut m, 0x1580);
+        if input == 9 {
+            assert_eq!(status, Err(Fault::UnsupportedIntegerState));
+        } else {
+            status.unwrap();
+            assert_eq!(m.ctx.cr, (cr << 28) | 0x01234567);
+        }
+        assert_eq!(m.ctx.gpr[4], result);
+        assert_eq!(
+            m.ctx.xer,
+            (0xdfabcdef & !(1 << 29)) | ((carry as u32) << 29)
+        );
+    }
+    let mut m = machine();
+    m.ctx.gpr[3] = 1_u64 << 32;
+    m.ctx.xer = 0x12345678;
+    assert_eq!(
+        bounded::dispatch(&mut m, 0x1580),
+        Err(Fault::UnsupportedIntegerState)
+    );
+    assert_eq!(m.ctx.xer, 0x12345678);
+    assert_eq!(m.ctx.gpr[4], 0);
+}
+
+#[test]
+fn compiled_update_addressing_is_atomic_on_fault_and_conditional_lr_return_is_exact() {
+    let mut m = machine();
+    m.memory
+        .store_u64(GuestAddr(0x2008), 0x0123456789abcdef)
+        .unwrap();
+    m.ctx.gpr[4] = 0x1ff8;
+    bounded::dispatch(&mut m, 0x15a0).unwrap();
+    assert_eq!((m.ctx.gpr[3], m.ctx.gpr[4]), (0x2008, 0x2000));
+    assert_eq!(
+        m.memory.load_u64(GuestAddr(0x2000)).unwrap(),
+        0x0123456789abcdef
+    );
+    let mut m = machine();
+    m.ctx.gpr[3] = 0x2008;
+    assert!(matches!(
+        bounded::dispatch(&mut m, 0x15a0),
+        Err(Fault::Unmapped { .. })
+    ));
+    assert_eq!(m.ctx.gpr[3], 0x2008);
+    assert_eq!(m.ctx.gpr[5], 0);
+    for (value, result) in [(0x2000, 0), (0x2001, 42)] {
+        let mut m = machine();
+        m.ctx.gpr[3] = value;
+        bounded::dispatch(&mut m, 0x15b0).unwrap();
+        assert_eq!(m.ctx.gpr[4], result);
+        assert_eq!(m.ctx.lr, 0x8003);
+    }
+}
+
+#[test]
+fn compiled_addic_record_carry_and_halfword_store_match_exact_results() {
+    for (input, result, carry, cr, halfword) in [(0, u64::MAX, false, 8, 0), (3, 2, true, 4, 2)] {
+        let mut m = machine();
+        m.ctx.gpr[3] = input;
+        m.ctx.gpr[6] = 0x2000;
+        m.ctx.xer = 0x00123456;
+        bounded::dispatch(&mut m, 0x15c0).unwrap();
+        assert_eq!(m.ctx.gpr[4], result);
+        assert_eq!(m.ctx.cr, cr << 28);
+        assert_eq!(m.ctx.xer, 0x00123456 | ((carry as u32) << 29));
+        assert_eq!(
+            m.memory.read::<2>(GuestAddr(0x2000), 2).unwrap(),
+            [0, halfword]
+        );
+    }
+    let mut m = machine();
+    m.ctx.gpr[3] = u64::from(u32::MAX);
+    m.ctx.xer = 0x12345678;
+    m.ctx.cr = 0xabcdef12;
+    assert_eq!(
+        bounded::dispatch(&mut m, 0x15c0),
+        Err(Fault::UnsupportedIntegerState)
+    );
+    assert_eq!((m.ctx.xer, m.ctx.cr), (0x12345678, 0xabcdef12));
+    assert_eq!(m.ctx.gpr[4], 0);
+}
+
+#[test]
+fn compiled_word_shift_and_addze_round_negative_division_toward_zero() {
+    for input in [0_i32, 1, 17, -1, -16, -17, i32::MIN, i32::MAX] {
+        let mut m = machine();
+        m.ctx.gpr[3] = input as i64 as u64;
+        m.ctx.gpr[7] = 0x2000;
+        m.ctx.gpr[8] = 4;
+        m.memory.write(GuestAddr(0x2000), [0x12, 0x34], 2).unwrap();
+        bounded::dispatch(&mut m, 0x15d0).unwrap();
+        assert_eq!(m.ctx.gpr[4], (input >> 4) as i64 as u64);
+        assert_eq!(m.ctx.gpr[5], (input / 16) as i64 as u64);
+        assert_eq!(m.ctx.gpr[6], 0x1234);
+        assert_eq!(m.memory.load_u32(GuestAddr(0x2004)).unwrap(), 0x1234);
+        assert_eq!(
+            m.ctx.cr >> 28,
+            if input / 16 == 0 {
+                2
+            } else if input < 0 {
+                8
+            } else {
+                4
+            }
+        );
+    }
+}
+
+#[test]
+fn compiled_proven_stack_restore_tail_carries_original_return_contract() {
+    let mut m = machine();
+    m.ctx.gpr[1] = 0x2010;
+    bounded::dispatch(&mut m, 0x1600).unwrap();
+    assert_eq!(m.ctx.lr, 0x8003);
+    assert_eq!(m.calls, [0x1600, 0x1630, 0x1620]);
+    let mut m = machine();
+    m.ctx.gpr[1] = 0x2010;
+    m.memory.store_u32(GuestAddr(0x2008), 0x7777).unwrap();
+    assert_eq!(
+        bounded::dispatch(&mut m, 0x1620),
+        Err(Fault::UnsupportedReturn {
+            expected: 0x8000,
+            actual: 0x7774
+        })
+    );
+}
+
+#[test]
+fn compiled_word_shift_uses_low_six_count_bits_and_indexed_load_is_big_endian() {
+    for (shift, expected) in [
+        (0, 0x80000001),
+        (1, 2),
+        (31, 0x80000000),
+        (32, 0),
+        (63, 0),
+        (64, 0x80000001),
+    ] {
+        let mut m = machine();
+        m.ctx.gpr[3] = 0xabcd000080000001;
+        m.ctx.gpr[4] = shift;
+        m.ctx.gpr[7] = 0x2000;
+        m.ctx.gpr[8] = 4;
+        m.memory.store_u32(GuestAddr(0x2004), 0x12345678).unwrap();
+        bounded::dispatch(&mut m, 0x1660).unwrap();
+        assert_eq!(m.ctx.gpr[5], expected);
+        assert_eq!(m.ctx.gpr[6], 0x12345678);
+    }
+}
+
+#[test]
+fn compiled_sign_extension_classifies_the_low_byte_and_preserves_other_cr_fields() {
+    for (input, result, cr) in [
+        (0, 0, 3),
+        (0x7f, 127, 5),
+        (0x80, -128, 9),
+        (0xff, -1, 9),
+        (0xff000100, 0, 3),
+    ] {
+        let mut m = machine();
+        m.ctx.gpr[3] = input;
+        m.ctx.cr = 0x12345678;
+        m.ctx.xer = 0x80000000;
+        bounded::dispatch(&mut m, 0x1680).unwrap();
+        assert_eq!(m.ctx.gpr[4], result as i64 as u64);
+        assert_eq!(m.ctx.cr, (cr << 28) | 0x02345678);
+        assert_eq!(m.ctx.xer, 0x80000000);
     }
 }

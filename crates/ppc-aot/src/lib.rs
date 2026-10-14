@@ -3,6 +3,18 @@
 #![forbid(unsafe_code)]
 use std::collections::BTreeSet;
 use std::fmt::Write;
+mod control;
+
+#[derive(Default)]
+pub struct EmitOptions<'a> {
+    pub external_targets: &'a [u32],
+    /// Explicit half-open holes in a bounded function inventory. Any reached
+    /// branch/fallthrough into a hole faults; its bytes are never translated.
+    pub excluded_ranges: &'a [(u32, u32)],
+    /// Missing statically known code produces an explicit execution fault.
+    /// This is only for reviewable, deliberately bounded boot inventories.
+    pub allow_untranslated_edges: bool,
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct Function {
@@ -14,10 +26,49 @@ fn error(pc: u32, word: u32) -> String {
     format!("unsupported instruction at {pc:08x}: {word:08x}; no output emitted")
 }
 
+// Prove the narrow shared stack-restore shape directly from machine words.
+fn is_stack_restore(bytes: &[u8]) -> bool {
+    let words: Vec<_> = bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|b| u32::from_be_bytes(*b))
+        .collect();
+    if words.len() < 3 || words[words.len() - 3..] != [0x8181fff8, 0x7d8803a6, 0x4e800020] {
+        return false;
+    }
+    words[..words.len() - 3].iter().all(|&w| {
+        w >> 26 == 58 && w & 3 == 0 && (w >> 16) & 31 == 1 && (14..=31).contains(&((w >> 21) & 31))
+    })
+}
+
 pub fn emit(image: &[u8], base: u32, functions: &[Function]) -> Result<String, String> {
+    emit_with_options(image, base, functions, &EmitOptions::default())
+}
+
+pub fn emit_with_options(
+    image: &[u8],
+    base: u32,
+    functions: &[Function],
+    options: &EmitOptions<'_>,
+) -> Result<String, String> {
     let starts: BTreeSet<_> = functions.iter().map(|f| f.address).collect();
     if functions.is_empty() || starts.len() != functions.len() {
         return Err("empty or duplicate function inventory".into());
+    }
+    let external: BTreeSet<_> = options.external_targets.iter().copied().collect();
+    if !options.excluded_ranges.is_empty() && !options.allow_untranslated_edges {
+        return Err("excluded code ranges require bounded mode".into());
+    }
+    for &(a, b) in options.excluded_ranges {
+        if a >= b || a % 4 != 0 || b % 4 != 0 {
+            return Err("invalid excluded code range".into());
+        }
+    }
+    if external.len() != options.external_targets.len()
+        || external.iter().any(|a| a % 4 != 0 || starts.contains(a))
+    {
+        return Err("invalid external target inventory".into());
     }
     let mut intervals = Vec::new();
     for f in functions {
@@ -29,19 +80,35 @@ pub fn emit(image: &[u8], base: u32, functions: &[Function]) -> Result<String, S
         if f.address % 4 != 0 || length == 0 || end > 1_u64 << 32 {
             return Err("invalid function range".into());
         }
-        if intervals
-            .iter()
-            .any(|&(a, b)| u64::from(f.address) < b && end > a)
-        {
+        if intervals.iter().any(|&(a, b)| {
+            u64::from(f.address) < b && end > a && !(options.allow_untranslated_edges && end == b)
+        }) {
             return Err("overlapping function inventory".into());
         }
         intervals.push((u64::from(f.address), end));
     }
+    let restoring: BTreeSet<_> = functions
+        .iter()
+        .filter_map(|f| {
+            let offset = f.address.checked_sub(base)? as usize;
+            let length = f.instructions.checked_mul(4)?;
+            let bytes = image.get(offset..offset.checked_add(length)?)?;
+            is_stack_restore(bytes).then_some(f.address)
+        })
+        .collect();
     let mut output = String::from(
-        "// PRIVATE: generated from user-owned executable; review distribution separately.\nuse ppc_runtime::{Fault,GuestAddr,Machine,exact_fadds,exact_lfs,exact_stfs};\npub fn dispatch(m: &mut Machine, target: u32) -> Result<(),Fault> {\n m.enter(target)?;\n match target {\n",
+        "// PRIVATE: generated from user-owned executable; review distribution separately.\nuse ppc_runtime::{Fault,GuestAddr,Machine,Services,RejectServices,exact_fadds,exact_lfs,exact_stfs};\npub fn dispatch(m: &mut Machine, target: u32) -> Result<(),Fault> { dispatch_with_services(m,target,&mut RejectServices) }\npub fn dispatch_with_services(m: &mut Machine, target: u32, services: &mut dyn Services) -> Result<(),Fault> {\n let expected_return = (m.ctx.lr as u32) & !3; dispatch_expected(m,target,services,expected_return)\n}\nfn dispatch_expected(m:&mut Machine,target:u32,services:&mut dyn Services,expected_return:u32)->Result<(),Fault> {\n m.enter(target)?;\n match target {\n",
     );
     for f in functions {
-        writeln!(output, " 0x{:08x} => f_{:08x}(m),", f.address, f.address).unwrap();
+        writeln!(
+            output,
+            " 0x{:08x} => f_{:08x}(m,services,expected_return),",
+            f.address, f.address
+        )
+        .unwrap();
+    }
+    for address in &external {
+        writeln!(output, " 0x{address:08x} => services.call(m,target),").unwrap();
     }
     output.push_str(" _ => Err(Fault::UnsupportedTarget(target)),\n }\n}\n");
     for f in functions {
@@ -58,24 +125,83 @@ pub fn emit(image: &[u8], base: u32, functions: &[Function]) -> Result<String, S
             .ok_or("function outside mapped image")?;
         writeln!(
             output,
-            "fn f_{:08x}(m: &mut Machine) -> Result<(),Fault> {{\n let expected_return = (m.ctx.lr as u32) & !3;",
+            "#[allow(unreachable_code,unused_variables,unused_mut,unused_labels,clippy::needless_return,clippy::never_loop)]\nfn f_{:08x}(m: &mut Machine, services: &mut dyn Services, expected_return:u32) -> Result<(),Fault> {{\n let _ = &services;",
             f.address
         )
         .unwrap();
+        let words: Vec<_> = bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| u32::from_be_bytes(*b))
+            .collect();
+        let relevant: Vec<_> = options
+            .excluded_ranges
+            .iter()
+            .copied()
+            .filter(|&(a, b)| u64::from(a) < u64::from(f.address) + length as u64 && b > f.address)
+            .collect();
+        let layout = if options.allow_untranslated_edges {
+            control::Layout::bounded(f.address, &words, &relevant)?
+        } else {
+            control::Layout::new(f.address, &words)?
+        };
+        layout.open_root(&mut output);
         let mut terminated = false;
         for (i, bytes) in bytes.as_chunks::<4>().0.iter().enumerate() {
             let pc = f.address + (i as u32) * 4;
+            if !layout.is_code(pc) {
+                continue;
+            }
             let w = u32::from_be_bytes(*bytes);
-            if terminated {
+            if terminated && !layout.is_target(pc) {
                 return Err(format!("instructions after terminator at {pc:08x}"));
             }
+            terminated = false;
+            layout.before(pc, &mut output);
             let d = ((w >> 21) & 31) as usize;
             let a = ((w >> 16) & 31) as usize;
             let b = ((w >> 11) & 31) as usize;
             let imm = w as u16 as i16 as i64;
             let xo = (w >> 1) & 1023;
             writeln!(output, " // {pc:08x}: {w:08x}").unwrap();
+            writeln!(output, " m.step(0x{pc:08x})?;").unwrap();
             let line = match w >> 26 {
+                31 if xo == 954 && b == 0 => {
+                    let record = if w & 1 != 0 {
+                        "m.record_result(value)?;"
+                    } else {
+                        ""
+                    };
+                    format!(
+                        "let value = m.ctx.gpr[{d}] as i8 as i64 as u64; {record} m.ctx.gpr[{a}] = value;"
+                    )
+                }
+                31 if xo == 23 && w & 1 == 0 => format!(
+                    "m.ctx.gpr[{d}] = u64::from(m.memory.load_u32(m.indexed_ea({a},{b}))?);"
+                ),
+                31 if xo == 24 && w & 1 == 0 => format!(
+                    "m.ctx.gpr[{a}] = u64::from((m.ctx.gpr[{d}] as u32).checked_shl((m.ctx.gpr[{b}] & 63) as u32).unwrap_or(0));"
+                ),
+                40 => format!(
+                    "m.ctx.gpr[{d}] = u64::from(u16::from_be_bytes(m.memory.read(m.ea({a},{imm}),2)?));"
+                ),
+                31 if xo == 824 => format!(
+                    "m.ctx.gpr[{a}] = m.shift_right_word(m.ctx.gpr[{d}],{b},{})?;",
+                    w & 1 != 0
+                ),
+                31 if xo == 202 && b == 0 => format!(
+                    "m.ctx.gpr[{d}] = m.add_zero_extended(m.ctx.gpr[{a}],{})?;",
+                    w & 1 != 0
+                ),
+                31 if xo == 151 && w & 1 == 0 => {
+                    format!("m.memory.store_u32(m.indexed_ea({a},{b}),m.ctx.gpr[{d}] as u32)?;")
+                }
+                8 => format!("m.ctx.gpr[{d}] = m.subfic(m.ctx.gpr[{a}],{imm}_i16)?;"),
+                12 | 13 => format!(
+                    "m.ctx.gpr[{d}] = m.addic(m.ctx.gpr[{a}],{imm}_i16,{})?;",
+                    w >> 26 == 13
+                ),
                 14 | 15 => {
                     let imm = if w >> 26 == 15 { imm << 16 } else { imm };
                     let base = if a == 0 {
@@ -86,7 +212,73 @@ pub fn emit(image: &[u8], base: u32, functions: &[Function]) -> Result<String, S
                     format!("m.ctx.gpr[{d}] = {base}.wrapping_add({imm}_i64 as u64);")
                 }
                 32 => format!("m.ctx.gpr[{d}] = u64::from(m.memory.load_u32(m.ea({a},{imm}))?);"),
+                34 => format!(
+                    "m.ctx.gpr[{d}] = u64::from(m.memory.read::<1>(m.ea({a},{imm}),1)?[0]);"
+                ),
                 36 => format!("m.memory.store_u32(m.ea({a},{imm}), m.ctx.gpr[{d}] as u32)?;"),
+                35 if a != 0 && a != d => format!(
+                    "let ea = m.ea({a},{imm}); let value = m.memory.read::<1>(ea,1)?[0]; m.ctx.gpr[{d}] = u64::from(value); m.ctx.gpr[{a}] = u64::from(ea.0);"
+                ),
+                38 => format!("m.memory.write(m.ea({a},{imm}),[m.ctx.gpr[{d}] as u8],1)?;"),
+                44 => format!(
+                    "m.memory.write(m.ea({a},{imm}),(m.ctx.gpr[{d}] as u16).to_be_bytes(),2)?;"
+                ),
+                39 if a != 0 => format!(
+                    "let ea = m.ea({a},{imm}); m.memory.write(ea,[m.ctx.gpr[{d}] as u8],1)?; m.ctx.gpr[{a}] = u64::from(ea.0);"
+                ),
+                58 if w & 3 == 0 => {
+                    format!("m.ctx.gpr[{d}] = m.memory.load_u64(m.ea({a},{imm}))?;")
+                }
+                62 if w & 3 == 0 => format!("m.memory.store_u64(m.ea({a},{imm}),m.ctx.gpr[{d}])?;"),
+                58 if w & 3 == 1 && a != 0 && a != d => format!(
+                    "let ea = m.ea({a},{}); let value = m.memory.load_u64(ea)?; m.ctx.gpr[{d}] = value; m.ctx.gpr[{a}] = u64::from(ea.0);",
+                    imm & !3
+                ),
+                62 if w & 3 == 1 && a != 0 => format!(
+                    "let ea = m.ea({a},{}); m.memory.store_u64(ea,m.ctx.gpr[{d}])?; m.ctx.gpr[{a}] = u64::from(ea.0);",
+                    imm & !3
+                ),
+                10 | 11 if w & 0x0060_0000 == 0 => {
+                    let field = (w >> 23) & 7;
+                    let signed = w >> 26 == 11;
+                    let operand = if signed { imm as u32 } else { w & 0xffff };
+                    format!(
+                        "m.compare_word({field},m.ctx.gpr[{a}] as u32,0x{operand:08x},{signed});"
+                    )
+                }
+                24..=26 => {
+                    let op = if w >> 26 == 26 { "^" } else { "|" };
+                    let operand = (w & 0xffff) << if w >> 26 == 25 { 16 } else { 0 };
+                    if a == d {
+                        format!("m.ctx.gpr[{a}] {op}= {operand}_u64;")
+                    } else {
+                        format!("m.ctx.gpr[{a}] = m.ctx.gpr[{d}] {op} {operand}_u64;")
+                    }
+                }
+                21 => {
+                    let sh = (w >> 11) & 31;
+                    let mb = (w >> 6) & 31;
+                    let me = (w >> 1) & 31;
+                    let mut mask = 0_u32;
+                    for bit in 0..32 {
+                        if (mb <= me && bit >= mb && bit <= me)
+                            || (mb > me && (bit >= mb || bit <= me))
+                        {
+                            mask |= 1 << (31 - bit);
+                        }
+                    }
+                    let record = if w & 1 != 0 {
+                        "m.record_result(value)?;"
+                    } else {
+                        ""
+                    };
+                    let masked = if mask == u32::MAX {
+                        format!("(m.ctx.gpr[{d}] as u32).rotate_left({sh})")
+                    } else {
+                        format!("(m.ctx.gpr[{d}] as u32).rotate_left({sh}) & 0x{mask:08x}")
+                    };
+                    format!("let value = u64::from({masked}); {record} m.ctx.gpr[{a}] = value;")
+                }
                 37 if a != 0 => format!(
                     "let ea = m.ea({a},{imm}); m.memory.store_u32(ea, m.ctx.gpr[{d}] as u32)?; m.ctx.gpr[{a}] = u64::from(ea.0);"
                 ),
@@ -102,6 +294,33 @@ pub fn emit(image: &[u8], base: u32, functions: &[Function]) -> Result<String, S
                 31 if xo == 266 && w & 1 == 0 => {
                     format!("m.ctx.gpr[{d}] = m.ctx.gpr[{a}].wrapping_add(m.ctx.gpr[{b}]);")
                 }
+                31 if xo == 40 && w & 1 == 0 => {
+                    format!("m.ctx.gpr[{d}] = m.ctx.gpr[{b}].wrapping_sub(m.ctx.gpr[{a}]);")
+                }
+                31 if (xo == 278 || xo == 246) && d == 0 && w & 1 == 0 => {
+                    "// Architecturally optional cache touch hint; no architectural data result."
+                        .into()
+                }
+                31 if xo == 28 && w & 1 == 0 => {
+                    format!("m.ctx.gpr[{a}] = m.ctx.gpr[{d}] & m.ctx.gpr[{b}];")
+                }
+                31 if xo == 444 && w & 1 == 0 => {
+                    if d == b && a == d {
+                        "// Register move to itself.".into()
+                    } else if d == b {
+                        format!("m.ctx.gpr[{a}] = m.ctx.gpr[{d}];")
+                    } else {
+                        format!("m.ctx.gpr[{a}] = m.ctx.gpr[{d}] | m.ctx.gpr[{b}];")
+                    }
+                }
+                31 if xo == 26 && w & 1 == 0 && b == 0 => {
+                    format!("m.ctx.gpr[{a}] = u64::from((m.ctx.gpr[{d}] as u32).leading_zeros());")
+                }
+                31 if (xo == 0 || xo == 32) && w & 0x0060_0001 == 0 => format!(
+                    "m.compare_word({},m.ctx.gpr[{a}] as u32,m.ctx.gpr[{b}] as u32,{});",
+                    (w >> 23) & 7,
+                    xo == 0
+                ),
                 31 if xo == 339 && w & 1 == 0 => {
                     let spr = ((w >> 16) & 31) | ((w >> 6) & 0x3e0);
                     match spr {
@@ -129,28 +348,76 @@ pub fn emit(image: &[u8], base: u32, functions: &[Function]) -> Result<String, S
                     } else {
                         pc.wrapping_add(disp as u32)
                     };
-                    if !starts.contains(&target) {
-                        return Err(format!("unresolved direct target {target:08x} at {pc:08x}"));
-                    }
-                    if w & 1 == 1 {
-                        format!(
-                            "m.ctx.lr = 0x{:08x}; dispatch(m,0x{target:08x})?;",
-                            pc.wrapping_add(4)
-                        )
+                    let internal = layout.is_code(target);
+                    if w & 1 == 0 && internal {
+                        layout.jump(pc, target)
+                    } else if w & 1 == 0
+                        && target >= f.address
+                        && u64::from(target) < u64::from(f.address) + length as u64
+                    {
+                        format!("return Err(Fault::UntranslatedCode(0x{target:08x}));")
                     } else {
-                        terminated = true;
-                        format!("m.check_return_to(expected_return)?; dispatch(m,0x{target:08x})")
+                        if !starts.contains(&target)
+                            && !external.contains(&target)
+                            && !options.allow_untranslated_edges
+                        {
+                            return Err(format!(
+                                "unresolved direct target {target:08x} at {pc:08x}"
+                            ));
+                        }
+                        if w & 1 == 1 {
+                            format!(
+                                "m.ctx.lr = 0x{:08x}; dispatch_with_services(m,0x{target:08x},services)?;",
+                                pc.wrapping_add(4)
+                            )
+                        } else {
+                            terminated = true;
+                            if restoring.contains(&target) {
+                                format!(
+                                    "return dispatch_expected(m,0x{target:08x},services,expected_return);"
+                                )
+                            } else {
+                                format!(
+                                    "m.check_return_to(expected_return)?; return dispatch_with_services(m,0x{target:08x},services);"
+                                )
+                            }
+                        }
                     }
+                }
+                16 if w & 1 == 0 => {
+                    let bo = (w >> 21) & 31;
+                    let bi = (w >> 16) & 31;
+                    if ![4, 5, 6, 7, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21].contains(&bo) {
+                        return Err(error(pc, w));
+                    }
+                    let target = control::branch_target(pc, w);
+                    let edge = if layout.is_code(target) {
+                        layout.jump(pc, target)
+                    } else if options.allow_untranslated_edges {
+                        format!("return Err(Fault::UntranslatedCode(0x{target:08x}));")
+                    } else {
+                        return Err(format!("conditional target outside function at {pc:08x}"));
+                    };
+                    format!("if m.branch_condition({bo},{bi})? {{ {edge} }}")
                 }
                 19 if w == 0x4e80_0020 => {
                     terminated = true;
-                    "m.check_return_to(expected_return)".into()
+                    "return m.check_return_to(expected_return);".into()
+                }
+                19 if xo == 16 && w & 0xe001 == 0 && [4, 5, 6, 7, 12, 13, 14, 15].contains(&d) => {
+                    format!(
+                        "if m.branch_condition({d},{a})? {{ return m.check_return_to(expected_return); }}"
+                    )
                 }
                 19 if w == 0x4e80_0420 => {
                     terminated = true;
-                    "m.check_return_to(expected_return)?; dispatch(m,(m.ctx.ctr as u32) & !3)"
+                    "m.check_return_to(expected_return)?; return dispatch_with_services(m,(m.ctx.ctr as u32) & !3,services);"
                         .into()
                 }
+                19 if w == 0x4e80_0421 => format!(
+                    "let target = (m.ctx.ctr as u32) & !3; m.ctx.lr = 0x{:08x}; dispatch_with_services(m,target,services)?;",
+                    pc.wrapping_add(4)
+                ),
                 4 if w & 0x7ff == 780 && b == 0 => {
                     let simm = ((a as i8) << 3) >> 3;
                     format!("m.ctx.vr[{d}] = [{simm}_i8 as u8;16];")
@@ -170,12 +437,22 @@ pub fn emit(image: &[u8], base: u32, functions: &[Function]) -> Result<String, S
                 _ => return Err(error(pc, w)),
             };
             writeln!(output, " {line}").unwrap();
+            layout.after(pc, &mut output);
         }
-        if !terminated {
+        layout.finish(&mut output);
+        if !terminated && !options.allow_untranslated_edges {
             return Err(format!(
                 "function {:08x} has no terminal return/tail call",
                 f.address
             ));
+        }
+        if options.allow_untranslated_edges {
+            writeln!(
+                output,
+                " Err(Fault::UntranslatedCode(0x{:08x}))",
+                f.address.wrapping_add(length as u32)
+            )
+            .unwrap();
         }
         output.push_str("}\n");
     }

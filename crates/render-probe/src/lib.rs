@@ -1,6 +1,12 @@
 //! Read-only asset inspection and measurement checks. No guest GPU emulation.
 #![forbid(unsafe_code)]
 
+pub mod ui_actions;
+pub mod ui_assets;
+#[cfg(feature = "gpu")]
+pub mod ui_gpu;
+pub mod ui_text;
+
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};

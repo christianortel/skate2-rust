@@ -1,8 +1,43 @@
-# Renderer experiment: measured recovery, unproven rendering
+# Renderer experiment: native UI asset pass, game parity unproven
 
-Updated 2026-10-13. Renderer milestone D is **not achieved**. The implemented Rust tool recovers original shader assets and checks candidate workload evidence. It does not open a graphics device, execute a game render pass, or measure a renderer. The dedicated renderer performance hypothesis remains untested. There is no temporary Xenos/C++ renderer in the Rust application.
+Updated 2026-10-13. Renderer milestone D is **not achieved**. The Rust tool now decodes original UI geometry, textures and authored placement and renders a bounded asset pass through native Vulkan and Direct3D 12. It has not reproduced an original full frame, booted the game, or measured sustained renderer performance. There is no temporary Xenos/C++ renderer in the Rust application.
+
+## Executed native UI asset pass
+
+The locally supplied `screens.big` contains the matching `pressstart_legal.apt`, `.const`, `.geo` and `.rx2` bundle. The new Rust `ui_assets` module reads the APT character/frame/display-list structure, composes its placement matrices and multiplicative color transforms, reads the real GEO triangle lists and UV matrices, resolves GEO bitmap character IDs to named RX2 textures, and decodes the tiled Xbox base mip. Counts, byte ranges, finite floats, graph recursion, duplicate IDs, format kinds and total resource budgets are checked. Unsupported primitive kinds, clipping/filter operations, additive color transforms and formats fail explicitly.
+
+For authored root frame **2**, the bundle gives a 1280×720 stage and 16 ms authored frame interval. Recovery produces **5 draws / 10 triangles / 3 textures**. These are the original EA/HD marks, separators and their original placement data; no substitute triangle or screenshot texture was authored. Three dynamic text characters and two ActionScript controls remain unresolved and are recorded in every output report. Selecting an authored frame does not prove that the live game selected this state.
+
+On 2026-10-13, `render-ui` executed this same asset description on the **NVIDIA GeForce RTX 3060 Laptop GPU** through Vulkan (driver 617.42) and Direct3D 12 (driver 32.0.16.1742). Both outputs were byte-identical: RGBA SHA-256 `6fa1aa3fb81975df38d68a2e5af0cc68a8da88c207accf2b386bce498c4017f7`, PNG SHA-256 `b451bf6861a908372c831f7c4b2409e1739cd8ca06733f05a15c951dbe2a7b93`; 1,098 pixels differ from the authored stage background. This establishes backend agreement for this implemented asset pass, not original-game parity. All three Rust-decoded textures also match the separately executed pinned Python research decoder byte for byte.
+
+The generic WGSL shader and alpha/sampling pipeline are experimental. They have not been tied to the original APT draw shader, captured blend state, gamma convention, viewport/scissor or framebuffer composition. The recovered `font` material is not automatically the APT material. No visual or performance gate is relaxed because these APIs agree. Dynamic localization/text, ActionScript state, a live submission hook and a matching original reference image remain necessary for a complete bounded original pass.
+
+Private evidence is under `private/renderer/draw-recovery/`: input bundle, `native-scene-frame2.json`, `texture-decoder-comparison.json`, native output PNGs and backend reports. Reports include actual adapter/vendor/device/backend/driver, source hashes, per-draw geometry/provenance hashes and APT/GEO offsets, omitted controls, texture hashes, output hashes and explicit timing scope. One-shot wall time includes initialization/compilation/upload/readback/PNG encoding and is **not a frame-time benchmark**. `private/renderer/ui-repro/` repeats the process from the imported archive via the tracked script.
+
+```powershell
+. ./scripts/Enter-RustEnvironment.ps1
+cargo build -p render-probe --features gpu --offline
+./scripts/Recover-UiPass.ps1 -ScreensBig private/game/data/fe/screens.big -OutputDirectory private/renderer/ui-pass
+```
+
+Use a fresh private output directory; original archive bytes are never changed. The Rust commands run on Linux too: `recover-ui APT CONST GEO RX2 private/SCENE.json FRAME`, then `render-ui SCENE.json private/OUTPUT.png vulkan private/REPORT.json`. The PowerShell helper is development convenience, not a game runtime dependency. All output commands require the workspace root and confine derived artifacts to its ignored `private` subtree, rejecting path redirects/traversal. Default builds remain CPU-only; `gpu` explicitly enables wgpu 30.0.0, pollster 0.4.0 and png 0.18.0.
+
+Format layout and decoder research comes from the original MIT-licensed UI toolkit in [SK8-Engine-sleepen at 29c9c7c](https://github.com/sleepenskates/SK8-Engine-sleepen/tree/29c9c7caf8692eaa2ce20689f9e1de535bd7145c/tools/skate3_ui_extract). Adapted algorithms are attributed in source and `licenses/SK8-Engine-UI-MIT.txt`. This toolkit's Skate 3-specific menu behavior is not used; the runtime inputs here are exclusively the user's Skate 2 bundle. The earlier `sk8-view` lead at `e72f5102e0a55c9c312f8ea13e5396960e946ab4` contained only graphics boilerplate and supplied no working asset decoder.
 
 ## What was actually recovered
+
+The next Windows UI checkpoint now has native metadata tooling: `inspect-language LABELS VALUES private/OUTPUT.json` matches the original 32-bit keys and validates bounds/key sets, while `inspect-font BMPFONT RX2 private/OUTPUT.json` checks the font's glyph/character records and atlas rectangles. Actual recovery succeeded for 10,591 global and 33 front-end labels, plus the exact `Helvetica LT Std` family with 376 glyph records, 376 character records and a 512×512 atlas. The repeated 0xffff noncharacter slots are preserved as metadata and never used as guessed fallback glyphs. The reference toolkit's assumption about string-pool counts fails on the supplied Skate 2 front-end language table, so its positional pairing was not adopted.
+
+`inspect-actions APT CONST OFFSET private/OUTPUT.json` performs bounded, big-endian structural inspection of the observed APT action subset, resolves constant dictionaries, preserves function parameters/flags and rejects unknown operations or branches into operand bytes. It does **not** execute actions. Primary opcode research is [LibreSAGE/AptTools at 7b6d499](https://github.com/LibreSAGE/AptTools/tree/7b6d499340181d15e484b58c0fc78b14215a5455); its SAGE little-endian implementation is not linked or copied into this runtime. This public project's Cargo metadata declares MIT, but no standalone license notice was found, so it remains a research reference.
+
+The legal-screen constants identify `Game.IsHighDef`, `PALMode`, visibility, screen registration and text replacement. Its constructor uses `ID_ESRB_LEGAL`, whereas the APT text node initially says `ID_ESRB_TEXT`; filling initial text directly would display the wrong content. Native text composition therefore remains gated on original constructor/state semantics, exact font selection/scaling/wrapping, and a matching reference. Private metadata and action evidence are under `private/renderer/text-recovery/`. No localized game text, font atlas or action output is committed.
+
+Actual native action inspection completed for root action offset `0x1650`, initializer `0x1688`, and settled-frame action `0x17c0`. The recovered constructor body occupies `0x16c0..0x1739`, stops its screen, registers it, sets the HD component visibility from `Game.IsHighDef`, and selects the ESRB legal label only when PAL mode is false; the other branch hides that text. The initializer also defines registration and destruction callbacks. These are static recovered operations, not observed calls or an implemented APT VM. Next integration requires the screen manager/native-method contract and execution of those operations against live display objects; passing guessed booleans must remain a stated research configuration.
+
+```powershell
+./scripts/Recover-UiText.ps1 -MiscbootBig private/game/data/big/miscboot.big -OutputDirectory private/renderer/ui-text
+./target/debug/render-probe.exe inspect-actions private/renderer/ui-pass/pressstart_legal.apt private/renderer/ui-pass/pressstart_legal.const 0x1688 private/renderer/ui-text/initializer.json
+```
 
 `render-probe` implements checked BIG4 directory parsing, the observed `10 FB` RefPack variant, SHA-256 inventories, individual asset extraction, a workload bundle integrity check, and frame-record statistics. It is safe Rust with `forbid(unsafe_code)`. It checks directory/payload bounds, duplicate names, overlap, decompression output size, stop codes, trailing data, and overlapping back-references. Unsupported BIG/RefPack variants are not claimed. Reading an unknown payload as stored bytes does not establish its format.
 
@@ -32,7 +67,7 @@ Private evidence:
 - `private/renderer/repro-clean/`: successful repeat from the independently imported local `render.big`, including all 900 entries, 124 material header/binding checks and 386 shader entrypoint/source checks.
 - `private/renderer/submission-leads.json`: bounded static branch/import evidence, not executed render hooks.
 
-Six Rust tests passed on Windows: BIG4 bounds/name rejection; all three RefPack pointer forms and overlapping copies; malformed/truncated stream rejection; separation of repeated presentation from render and simulation cadence; counter regression rejection; and bundle hash/traversal checks. Synthetic fixtures test the tooling, not game fidelity. The full actual archive passes provide the separate real-data evidence.
+The original six Rust tests cover BIG4 bounds/name rejection, RefPack pointer forms/overlapping copies, malformed streams, presentation/render/simulation cadence, counter regression and bundle hash/traversal checks. Six added UI tests cover binary bounds/nonfinite values, BC/endian conversion, placement composition, keyed language lookup, font counts and action branch/opcode rejection. All 12 library tests pass on Windows; GPU-enabled clippy passes with warnings denied. Synthetic fixtures test the tooling, not game fidelity. Actual archive/asset runs provide separate real-data evidence.
 
 ## Concrete requirements from recovered materials
 
@@ -44,7 +79,7 @@ Six Rust tests passed on Windows: BIG4 bounds/name rejection; all three RefPack 
 | Other material states include alpha tests, depth bias, blend factors, and front/back/none culling | Alpha tests need explicit shader behavior. Depth bias units, viewport origin and winding require measured cross-API mapping. |
 | Sampler metadata includes anisotropy, filtering and Xbox-specific trilinear threshold | Map ordinary filtering explicitly; the threshold has no presumed one-to-one portable equivalent. Compare output before accepting an approximation. |
 
-Static references alone do not prove which pass is active in a faulty frame. No verified Skate 2 game-level submission hook, camera layout, mesh layout, texture decoder, skinning palette, or draw-time constant capture has yet been produced by this renderer work. The parallel executable-analysis work must identify addresses before adopting any hook.
+Static references alone do not prove which pass is active in a faulty frame. UI GEO/RX2 layout and texture decoding now work for the bounded bundle above. No verified Skate 2 game-level submission hook, gameplay camera/mesh layout, skinning palette or draw-time constant capture has yet been produced by this renderer work. The parallel executable-analysis work must identify addresses before adopting any hook.
 
 The first capture candidate is the **final `font` material**, with XML SHA-256 `63d20b9d257e658e2ebbe42fa3b1aedac3dcc74eb7370022dbe50ea53fd33a6a`, vertex program `font_FontVS.vpo` (580 decoded bytes), and the `font_FontPS.fpo` or `font_Font8PS.fpo` pixel program (356 bytes each). Choose a real menu's observed technique, then preserve the original vertex/index bytes, glyph texture/mips, transform/constants, viewport/scissor, depth attachment and blend state. Capture every draw in that bounded UI pass, not an invented quad/triangle. Identify actual texture format and sampler from draw-time state; do not infer them from the material filename. This pass can prove a narrow native renderer integration, not gameplay speed or scene coverage.
 
@@ -52,23 +87,23 @@ Two exact **static leads** have been checked against the imported mapped image (
 
 The standalone game remains Skate 2 throughout. Skate 3 is a source-research reference only; this design does not load Skate 2 into another game's engine or share its game execution path.
 
-## Native Linux first, backend choice still experimental
+## Windows first, backend choice still experimental
 
 Use a shared game-level frame description: explicit guest-derived data is resolved into owned meshes, textures, material identities, constants and ordered passes before native rendering. This replaces Xenos command interpretation and EDRAM compatibility work, while simulation and remaining guest layouts stay in the Rust CPU/runtime track. Guest addresses remain 32-bit offsets; no host pointer is serialized into the description.
 
-Vulkan on native Linux is the first rendering lane. Windows should exercise Vulkan as well as any later D3D12 adapter; Android uses the same Vulkan semantics with device-specific limits. A Rust CPU tool running on Linux is not a Linux renderer result.
+The user's latest priority is a working native Rust game on Windows first; Linux, Android and multiplayer follow later. Windows now exercises Vulkan and D3D12 for the bounded asset pass. The Vulkan implementation keeps later Linux/Android work possible, with device-specific limits and platform validation still required. A Rust CPU tool running on Linux is not a Linux renderer result.
 
 | Candidate | Why it fits the observed work | Decision gate |
 | --- | --- | --- |
 | wgpu | Rust API with native Vulkan and D3D12 backends; ordinary sampled textures, explicit material pipelines, blending and stencil are plausible for the recovered passes | Verify actual formats, sampler behavior, limits, timestamp queries, shader precision and resource usage. Measure conversion, submission and synchronization overhead against equivalent inputs. |
 | ash / direct Vulkan | Rust Vulkan bindings allow explicit device features, memory, barriers, queues and timestamp scopes; suits native Linux/Android and later Windows Vulkan | Adds substantial unsafe FFI and resource/synchronization responsibility. Use only if a captured required feature or measured wgpu restriction justifies that cost. |
 
-Neither library is selected as a proven game renderer. Begin the first recovered pass in wgpu **only after** the workload bundle is complete; keep the workload description backend-independent. Escalate to ash when a specific verified format/feature or measured overhead requires it. Library support matrices alone do not establish game support. No Android minimum device/API requirement is inferred from this desktop asset work. Vulkan format/feature checks, surface lifecycle, memory pressure and actual Adreno/Mali runs remain required.
+wgpu is now the experimental asset-pass backend, not a proven game renderer. The incomplete authored UI asset pass remains separate from the accepted original-pass workload gate. Keep the description backend-independent. Escalate to direct Vulkan when a specific verified format/feature or measured overhead requires it. Library support matrices alone do not establish game support. No Android minimum device/API requirement is inferred from this desktop asset work. Vulkan format/feature checks, surface lifecycle, memory pressure and actual Adreno/Mali runs remain required.
 
 Pinned primary research, consulted rather than copied into runtime:
 
-- [wgpu source](https://github.com/gfx-rs/wgpu/tree/c686a357d4921b6dddd313c709072bea4c1640b1), observed HEAD `c686a357d4921b6dddd313c709072bea4c1640b1`; v30.0.0 tag `10239959d28d4283d89fd2fb0b04475881ba3f4f`. MIT/Apache-2.0 project. No wgpu runtime dependency has been added yet.
-- [ash source](https://github.com/ash-rs/ash/tree/f4c2ca3e4f6b998d5254ad101a32f024d87cdec2), observed HEAD `f4c2ca3e4f6b998d5254ad101a32f024d87cdec2`. No ash dependency or code copied.
+- [wgpu source](https://github.com/gfx-rs/wgpu/tree/c686a357d4921b6dddd313c709072bea4c1640b1), observed HEAD `c686a357d4921b6dddd313c709072bea4c1640b1`; v30.0.0 tag `10239959d28d4283d89fd2fb0b04475881ba3f4f`. MIT/Apache-2.0. Optional runtime dependency pinned to 30.0.0; lockfile also pins wgpu core/HAL/types and naga 30.0.1. Official crate source API/MSRV (Rust 1.87) checked against our Rust 1.99 toolchain. Selected features: std, parking_lot, Vulkan, DX12, WGSL.
+- [ash source](https://github.com/ash-rs/ash/tree/f4c2ca3e4f6b998d5254ad101a32f024d87cdec2), observed HEAD `f4c2ca3e4f6b998d5254ad101a32f024d87cdec2`. No separately implemented direct-ash backend; wgpu's Vulkan backend now brings in ash 0.38.0+1.3.281 transitively.
 - [Android's native Vulkan engine guidance](https://developer.android.com/games/develop/vulkan/native-engine-support), read 2026-10-12: query device capabilities and choose supported devices; an Android version alone is insufficient. This web document is dated by access, not an immutable revision.
 - [RefPack format documentation](https://docs.rs/refpack/5.0.4/refpack/), version 5.0.4, consulted for format context. The bounded parser here is independently authored; the `refpack` crate is not linked and its source was not copied.
 
@@ -82,7 +117,7 @@ The project's README reports large performance gains, but no equivalent Skate 2 
 
 ## Workload and performance gate
 
-The bounded experiment currently stops at **asset recovery**. Searches of the existing project's reports/releases found no `.rdc`, `.xtr`, `.pix3`, `.trace`, `.gsnap`, `buffers.bin` or `draws.bin` workload. Final-output screenshots and shader-cache data cannot supply missing draw history. The existing C++ source review describes final-image readback and optional external capture integration; it does not establish an available replayable frame. The existing project and saves were left unchanged, and it was not launched from this renderer task.
+The bounded experiment now reaches an **experimental native UI asset pass**. It still lacks a complete original-pass reference. Searches of the existing project's reports/releases found no `.rdc`, `.xtr`, `.pix3`, `.trace`, `.gsnap`, `buffers.bin` or `draws.bin` workload. Final-output screenshots and shader-cache data cannot supply missing draw history. The existing C++ source review describes final-image readback and optional external capture integration; it does not establish an available replayable frame. The existing project and saves were left unchanged, and it was not launched from this renderer task.
 
 Next distinguishing experiment:
 
@@ -92,7 +127,7 @@ Next distinguishing experiment:
 4. Record CPU submission and conversion/copy time, GPU timestamps where supported, synchronization waits, draw/pass counts, pipeline compilation, uploads, resident bytes and unique frame/simulation events. Unsupported GPU timestamps remain missing, never zero.
 5. Repeat cold and warmed runs on named hardware, with predeclared image tolerances. Report median, p95/p99, frame-budget misses and end-of-session behavior. Only scale reconstruction after an equal-quality gain or a specific measured route to one.
 
-Predicted bottleneck: compatibility format conversion, emulated render-target work and synchronization may be costly. Measured bottleneck: **unknown**. Implemented renderer change: **none**. Image fidelity: **not measured**. Repeated frame-time result: **not measured**. A source-language change alone does not support a performance claim.
+Predicted bottleneck: compatibility format conversion, emulated render-target work and synchronization may be costly. Measured bottleneck: **unknown**. Implemented renderer change: **experimental authored UI asset pass**. Original-game image fidelity: **not measured**. Repeated frame-time result: **not measured**. A source-language change alone does not support a performance claim.
 
 ## Running the tooling
 

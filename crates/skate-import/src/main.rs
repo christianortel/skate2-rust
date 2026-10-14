@@ -22,8 +22,13 @@ fn run() -> Result<()> {
         Some("import") if args.len()==4 => serde_json::to_value(import(Path::new(&args[2]),Path::new(&args[3]))?)?,
         Some("resume-import") if args.len()==4 => serde_json::to_value(resume_import(Path::new(&args[2]),Path::new(&args[3]))?)?,
         Some("inspect-image") if args.len()==3 => serde_json::to_value(inspect_mapped_image(&fs::read(&args[2])?)?)?,
+        Some("loader-info") if args.len()==3 => {
+            let xex = fs::read(&args[2])?;
+            let (image, _) = skate_import::xex_image::extract_image(&xex)?;
+            serde_json::to_value(skate_import::loader::inspect_loader(&xex, &image)?)?
+        },
         Some("extract-image") if args.len()==4 => extract_file(Path::new(&args[2]),Path::new(&args[3]))?,
-        _ => return Err("usage: skate-import verify-xex <default.xex> | inventory <extracted-folder> | import <extracted-folder> <new-folder> | resume-import <extracted-folder> <new-folder> | inspect-image <mapped-image> | extract-image <default.xex> <private/new-image.bin>".into()),
+        _ => return Err("usage: skate-import verify-xex <default.xex> | inventory <extracted-folder> | import <extracted-folder> <new-folder> | resume-import <extracted-folder> <new-folder> | inspect-image <mapped-image> | loader-info <default.xex> | extract-image <default.xex> <private/new-image.bin>".into()),
     };
     println!("{}", serde_json::to_string_pretty(&report)?);
     Ok(())

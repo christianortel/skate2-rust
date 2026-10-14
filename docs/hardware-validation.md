@@ -1,12 +1,12 @@
 # Hardware and regression coverage
 
-Updated 2026-10-13. No device has run a playable Rust build or a dedicated Rust game render pass. The local metadata snapshot is evidence of the machine, not performance or gameplay support. Native Linux/Vulkan is the first rendering validation lane; Windows and Android remain explicit targets.
+Updated 2026-10-13. The local Windows RTX 3060 has executed a bounded native Rust UI asset pass through Vulkan and Direct3D 12 with identical output pixels. This is incomplete authored UI content, not original-frame parity or a playable Rust build. The metadata snapshot and one-shot pass are not sustained performance evidence. The user's latest priority is Windows native Rust gameplay first; Linux, Android and multiplayer follow later.
 
 ## Device matrix
 
 | Device | Known evidence | Unverified work / initial goal |
 | --- | --- | --- |
-| ASUS ROG Strix G513QM, Ryzen 9 5900HX, RTX 3060 Laptop GPU | Read-only local queries on 2026-10-12: 8 cores/16 threads, 16,558,153,728 physical-memory bytes, Windows 11 Home 10.0.26300, NVIDIA driver 617.42, 6,144 MiB dedicated VRAM from nvidia-smi. Radeon driver 31.0.21923.11000 drives a reported 1920×1080/144 Hz display. | Sustained 1080p60 is a goal. No GPU capability/format enumeration or Vulkan render execution, quality baseline, input latency or performance comparison yet. |
+| ASUS ROG Strix G513QM, Ryzen 9 5900HX, RTX 3060 Laptop GPU | Read-only local queries on 2026-10-12: 8 cores/16 threads, 16,558,153,728 physical-memory bytes, Windows 11 Home 10.0.26300, NVIDIA driver 617.42, 6,144 MiB dedicated VRAM. Radeon driver 31.0.21923.11000 drives the reported 1920×1080/144 Hz display. 2026-10-13: native Vulkan and DX12 executed 5 recovered legal UI draws /10 triangles at1280×720 with identical RGBA output. | Sustained 1080p60 is a goal. Full original-pass/image fidelity, game boot, gameplay, input latency, sustained power/temperature and performance comparison remain unverified. |
 | Native Linux x64 desktop | Platform lane required; no renderer/device execution by this probe | Identify actual GPU/driver/kernel/display/power and run recovered Vulkan passes before claiming support. |
 | Core i7-8565U / Intel UHD 620 / 32 GB system RAM | Reported configuration in the implementation brief, not locally verified. 32 GB is system RAM, not dedicated graphics memory. | Investigate correct 720p30 first. Hardware access/opt-in remote test results are missing; no support claim. |
 | ROG Ally X | Reported existing Windows release slowdown at 1× Performance while overlay FPS appears high; screenshot text/settings incomplete | Collect full model/driver/power/refresh, fixed route, useful frames and simulation cadence. First establish sustained 30, then assess 40/60. |

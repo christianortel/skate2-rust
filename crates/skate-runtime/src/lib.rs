@@ -1,0 +1,385 @@
+//! Native Rust startup state and implemented guest service boundaries.
+//! No host instruction interpreter or compatibility runtime is used.
+#![forbid(unsafe_code)]
+
+mod synchronization;
+mod tls;
+mod virtual_memory;
+
+use ppc_runtime::{Fault, GuestAddr, Machine, Services};
+use serde::Serialize;
+use skate_import::{
+    loader::{LoaderInfo, inspect_loader},
+    verify_xex,
+    xex_image::extract_image,
+};
+use std::collections::BTreeMap;
+
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct BootLayout {
+    pub stack_base: u32,
+    pub module: u32,
+    pub module_export_cell: u32,
+    pub xex_header: u32,
+    pub tls: u32,
+    pub processor_control: u32,
+    pub initial_thread: u32,
+}
+impl Default for BootLayout {
+    fn default() -> Self {
+        Self {
+            stack_base: 0x70000000,
+            module: 0x71000000,
+            module_export_cell: 0x71001000,
+            xex_header: 0x71100000,
+            tls: 0x71200000,
+            processor_control: 0x71300000,
+            initial_thread: 0x71400000,
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct ServiceCall {
+    pub library: String,
+    pub ordinal: u16,
+    pub target: u32,
+    pub arguments: [u32; 5],
+    pub result: Option<u64>,
+    pub completed: bool,
+}
+
+pub struct NativeKernel {
+    imports: BTreeMap<u32, (String, u16)>,
+    header_address: u32,
+    header_size: u32,
+    virtual_memory: virtual_memory::NativeVirtualMemory,
+    tls: tls::NativeTls,
+    pub calls: Vec<ServiceCall>,
+}
+
+pub struct BootState {
+    pub machine: Machine,
+    pub kernel: NativeKernel,
+    pub loader: LoaderInfo,
+    pub layout: BootLayout,
+}
+
+impl BootState {
+    /// Builds the supported executable's real initial image and TLS template.
+    /// Only the known module-header field is mapped: other descriptor fields
+    /// fault instead of being invented by zero-filling an unknown structure.
+    pub fn from_xex(xex: &[u8]) -> Result<Self> {
+        let identity = verify_xex(xex)?;
+        let (image, _) = extract_image(xex)?;
+        let loader = inspect_loader(xex, &image)?;
+        let layout = BootLayout::default();
+        let tls_offset = loader
+            .tls
+            .raw_data_address
+            .checked_sub(loader.image_base)
+            .ok_or("TLS source below image")? as usize;
+        let mut tls = vec![0; (loader.tls.data_size + loader.tls.slot_count * 4) as usize];
+        let raw = loader.tls.raw_data_size as usize;
+        tls[..raw].copy_from_slice(
+            image
+                .get(tls_offset..tls_offset + raw)
+                .ok_or("TLS source outside image")?,
+        );
+        let mut machine = Machine::default();
+        machine.memory.map(GuestAddr(loader.image_base), image)?;
+        machine.memory.map(
+            GuestAddr(layout.stack_base),
+            vec![0; loader.default_stack_size as usize],
+        )?;
+        machine.memory.map(
+            GuestAddr(layout.xex_header),
+            xex[..identity.payload_offset as usize].to_vec(),
+        )?;
+        machine.memory.map(
+            GuestAddr(layout.module + 0x58),
+            layout.xex_header.to_be_bytes().to_vec(),
+        )?;
+        machine.memory.map(
+            GuestAddr(layout.module_export_cell),
+            layout.module.to_be_bytes().to_vec(),
+        )?;
+        if !tls.is_empty() {
+            machine.memory.map(GuestAddr(layout.tls), tls)?;
+        }
+        // Establish the reached fields for one initial, non-DPC title thread.
+        // Other processor/thread fields remain unmapped until implemented.
+        machine.memory.map_regions_atomic(vec![
+            (
+                GuestAddr(layout.processor_control),
+                layout.tls.to_be_bytes().to_vec(),
+            ),
+            (
+                GuestAddr(layout.processor_control + 0x100),
+                layout.initial_thread.to_be_bytes().to_vec(),
+            ),
+            (GuestAddr(layout.processor_control + 0x150), vec![0; 4]),
+            (GuestAddr(layout.initial_thread + 0x73), vec![1]),
+            (
+                GuestAddr(layout.initial_thread + 0x68),
+                (layout.tls + loader.tls.data_size).to_be_bytes().to_vec(),
+            ),
+        ])?;
+        machine.ctx.gpr[13] = u64::from(layout.processor_control);
+        let module_import = loader
+            .libraries
+            .iter()
+            .filter(|l| l.name == "xboxkrnl.exe")
+            .flat_map(|l| &l.imports)
+            .find(|i| i.ordinal == 403 && i.thunk_address.is_none())
+            .ok_or("supported executable module-handle import missing")?;
+        machine.memory.store_u32(
+            GuestAddr(module_import.value_address),
+            layout.module_export_cell,
+        )?;
+        machine.ctx.gpr[1] = u64::from(layout.stack_base + loader.default_stack_size - 256);
+        machine.ctx.lr = 0xffff_fffc;
+        let imports = loader
+            .libraries
+            .iter()
+            .flat_map(|library| {
+                library.imports.iter().filter_map(|entry| {
+                    entry
+                        .thunk_address
+                        .map(|address| (address, (library.name.clone(), entry.ordinal)))
+                })
+            })
+            .collect();
+        let kernel = NativeKernel {
+            imports,
+            header_address: layout.xex_header,
+            header_size: identity.payload_offset,
+            virtual_memory: Default::default(),
+            tls: tls::NativeTls::new(
+                loader.tls.slot_count,
+                layout.initial_thread,
+                layout.tls + loader.tls.data_size,
+            )?,
+            calls: Vec::new(),
+        };
+        Ok(Self {
+            machine,
+            kernel,
+            loader,
+            layout,
+        })
+    }
+}
+
+impl NativeKernel {
+    /// Actual XEX optional-header semantics. Absence is a genuine NULL result;
+    /// malformed or foreign headers fail rather than fabricating metadata.
+    fn image_header_field(
+        &self,
+        machine: &Machine,
+        address: u32,
+        key: u32,
+        target: u32,
+    ) -> std::result::Result<u32, Fault> {
+        if address != self.header_address {
+            return Err(Fault::ServiceUnavailable { target });
+        }
+        if machine.memory.load_u32(GuestAddr(address))? != u32::from_be_bytes(*b"XEX2") {
+            return Err(Fault::ServiceUnavailable { target });
+        }
+        let count = machine.memory.load_u32(GuestAddr(address + 20))?;
+        if count > 4096 || 24_u64 + u64::from(count) * 8 > u64::from(self.header_size) {
+            return Err(Fault::ServiceUnavailable { target });
+        }
+        for i in 0..count {
+            let entry = address + 24 + i * 8;
+            if machine.memory.load_u32(GuestAddr(entry))? != key {
+                continue;
+            }
+            let value = machine.memory.load_u32(GuestAddr(entry + 4))?;
+            return match key & 0xff {
+                0 => Ok(value),
+                1 => Ok(entry + 4),
+                words => {
+                    let size = if words == 0xff {
+                        if value > self.header_size.saturating_sub(4) {
+                            return Err(Fault::ServiceUnavailable { target });
+                        }
+                        machine.memory.load_u32(GuestAddr(address + value))?
+                    } else {
+                        words * 4
+                    };
+                    if size == 0 || u64::from(value) + u64::from(size) > u64::from(self.header_size)
+                    {
+                        Err(Fault::ServiceUnavailable { target })
+                    } else {
+                        Ok(address + value)
+                    }
+                }
+            };
+        }
+        Ok(0)
+    }
+}
+
+impl Services for NativeKernel {
+    fn call(&mut self, machine: &mut Machine, target: u32) -> std::result::Result<(), Fault> {
+        let (library, ordinal) = self
+            .imports
+            .get(&target)
+            .cloned()
+            .ok_or(Fault::ServiceUnavailable { target })?;
+        let arguments = std::array::from_fn(|i| machine.ctx.gpr[3 + i] as u32);
+        self.calls.push(ServiceCall {
+            library: library.clone(),
+            ordinal,
+            target,
+            arguments,
+            result: None,
+            completed: false,
+        });
+        let result = match (library.as_str(), ordinal) {
+            ("xboxkrnl.exe", 338) => Some(self.tls.allocate(machine, target)?),
+            ("xboxkrnl.exe", 339) => Some(self.tls.free(machine, arguments[0], target)?),
+            ("xboxkrnl.exe", 340) => Some(self.tls.get(machine, arguments[0], target)?),
+            ("xboxkrnl.exe", 341) => {
+                Some(self.tls.set(machine, arguments[0], arguments[1], target)?)
+            }
+            ("xboxkrnl.exe", 404) => {
+                let mask = 1_u32
+                    .checked_shl(arguments[0])
+                    .ok_or(Fault::ServiceUnavailable { target })?;
+                let flags =
+                    self.image_header_field(machine, self.header_address, 0x00030000, target)?;
+                Some(u32::from(flags & mask != 0))
+            }
+            ("xboxkrnl.exe", 102) => Some(synchronization::current_process_type(machine, target)?),
+            ("xboxkrnl.exe", 204) => {
+                Some(self.virtual_memory.allocate(machine, arguments, target)?)
+            }
+            ("xboxkrnl.exe", 293) => {
+                synchronization::enter_critical_section(machine, arguments[0], target)?;
+                None
+            }
+            ("xboxkrnl.exe", 299) => {
+                Some(self.image_header_field(machine, arguments[0], arguments[1], target)?)
+            }
+            ("xboxkrnl.exe", 302) => {
+                synchronization::initialize_critical_section(machine, arguments[0])?;
+                None
+            }
+            ("xboxkrnl.exe", 304) => {
+                synchronization::leave_critical_section(machine, arguments[0], target)?;
+                None
+            }
+            _ => return Err(Fault::ServiceUnavailable { target }),
+        };
+        if let Some(result) = result {
+            machine.ctx.gpr[3] = u64::from(result);
+        }
+        let call = self.calls.last_mut().expect("call recorded");
+        call.result = result.map(u64::from);
+        call.completed = true;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn fixture() -> (Machine, NativeKernel) {
+        let mut header = vec![0; 128];
+        for (offset, word) in [
+            (0, u32::from_be_bytes(*b"XEX2")),
+            (20, 4),
+            (24, 0x100),
+            (28, 9),
+            (32, 0x201),
+            (36, 42),
+            (40, 0x302),
+            (44, 64),
+            (48, 0x30000),
+            (52, 0x2200),
+        ] {
+            header[offset..offset + 4].copy_from_slice(&word.to_be_bytes());
+        }
+        let mut machine = Machine::default();
+        machine.memory.map(GuestAddr(0x1000), header).unwrap();
+        let kernel = NativeKernel {
+            imports: BTreeMap::from([
+                (0x2000, ("xboxkrnl.exe".into(), 299)),
+                (0x2010, ("xboxkrnl.exe".into(), 204)),
+                (0x2020, ("xboxkrnl.exe".into(), 302)),
+                (0x2030, ("xboxkrnl.exe".into(), 404)),
+            ]),
+            header_address: 0x1000,
+            header_size: 128,
+            virtual_memory: Default::default(),
+            tls: tls::NativeTls::new(64, 0x4000, 0x5000).unwrap(),
+            calls: Vec::new(),
+        };
+        (machine, kernel)
+    }
+    #[test]
+    fn native_header_lookup_distinguishes_values_pointers_offsets_and_absence() {
+        let (mut machine, mut kernel) = fixture();
+        for (key, expected) in [(0x100, 9), (0x201, 0x1024), (0x302, 0x1040), (0x404, 0)] {
+            machine.ctx.gpr[3] = 0x1000;
+            machine.ctx.gpr[4] = key;
+            kernel.call(&mut machine, 0x2000).unwrap();
+            assert_eq!(machine.ctx.gpr[3], expected);
+        }
+        assert_eq!(kernel.calls.len(), 4);
+        assert_eq!(kernel.calls[3].result, Some(0));
+    }
+    #[test]
+    fn missing_services_and_corrupt_headers_do_not_succeed() {
+        let (mut machine, mut kernel) = fixture();
+        machine.ctx.gpr[3] = 0x1234;
+        assert!(kernel.call(&mut machine, 0x2010).is_err());
+        assert_eq!(machine.ctx.gpr[3], 0x1234);
+        assert_eq!(kernel.calls[0].result, None);
+        assert!(!kernel.calls[0].completed);
+        machine.ctx.gpr[3] = 0x1000;
+        machine.ctx.gpr[4] = 0x302;
+        machine.memory.store_u32(GuestAddr(0x102c), 124).unwrap();
+        assert!(kernel.call(&mut machine, 0x2000).is_err());
+        assert_eq!(machine.ctx.gpr[3], 0x1000);
+    }
+    #[test]
+    fn void_initialization_completes_without_overwriting_the_argument_register() {
+        let (mut machine, mut kernel) = fixture();
+        machine
+            .memory
+            .map(GuestAddr(0x3000), vec![0x5a; 28])
+            .unwrap();
+        machine.ctx.gpr[3] = 0x3000;
+        kernel.call(&mut machine, 0x2020).unwrap();
+        assert_eq!(machine.ctx.gpr[3], 0x3000);
+        assert_eq!(
+            machine.memory.load_u32(GuestAddr(0x3010)).unwrap(),
+            u32::MAX
+        );
+        assert!(kernel.calls[0].completed);
+        assert_eq!(kernel.calls[0].result, None);
+    }
+    #[test]
+    fn privileges_come_from_the_original_header_and_reject_unknown_indices() {
+        let (mut machine, mut kernel) = fixture();
+        for (index, expected) in [(9, 1), (10, 0), (13, 1), (31, 0)] {
+            machine.ctx.gpr[3] = index;
+            kernel.call(&mut machine, 0x2030).unwrap();
+            assert_eq!(machine.ctx.gpr[3], expected);
+        }
+        machine.memory.store_u32(GuestAddr(0x1034), 0x400).unwrap();
+        machine.ctx.gpr[3] = 10;
+        kernel.call(&mut machine, 0x2030).unwrap();
+        assert_eq!(machine.ctx.gpr[3], 1);
+        machine.ctx.gpr[3] = 32;
+        assert!(kernel.call(&mut machine, 0x2030).is_err());
+        assert_eq!(machine.ctx.gpr[3], 32);
+        assert!(!kernel.calls.last().unwrap().completed);
+    }
+}

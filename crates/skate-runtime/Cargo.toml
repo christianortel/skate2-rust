@@ -1,0 +1,10 @@
+[package]
+name = "skate-runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ppc-runtime = { path = "../ppc-runtime" }
+skate-import = { path = "../skate-import" }
+serde.workspace = true

@@ -1,6 +1,10 @@
 # Platform validation
 
-Status: 2026-10-13. This is a standalone Skate 2 research project. The native Rust Linux path is a first-class target. There is no cross-game integration requirement. The binaries below execute or compile only the bounded translation test; none is a playable game, launcher, SteamOS package or Android APK.
+Current development priority is the native Windows game. Linux, Android and multiplayer work is deferred until that path is established. Earlier platform results below remain evidence for their recorded source snapshots, not current game support claims.
+
+Two optional GPU builds were already running when that priority changed. The Android ARM64 `render-probe --features gpu` binary linked successfully with NDK r30 at provisional API 26; it was not executed and no APK was created. The Linux musl GPU build failed to link because its self-contained linker environment could not find `-ldl`. The isolated Alpine WSL environment exposed `/dev/dxg`, but the inspected paths had no native Vulkan loader. No Linux GPU pass was executed, and no portability repair was attempted after the priority change. Exact Cargo output and artifact hashes are preserved in `private/evidence/gpu-cross-builds-20261014.json` and its referenced logs.
+
+Snapshot status: 2026-10-13. This is a standalone Skate 2 research project with Linux and Android as later targets. There is no cross-game integration requirement. The binaries below execute or compile only the bounded translation test; none is a playable game, launcher, SteamOS package or Android APK.
 
 ## Checked results
 

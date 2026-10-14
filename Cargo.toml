@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/skate-import", "crates/ppc-runtime", "crates/ppc-aot", "crates/render-probe"]
+members = ["crates/skate-import", "crates/ppc-runtime", "crates/ppc-aot", "crates/render-probe", "crates/skate-runtime"]
 resolver = "3"
 
 [workspace.package]

@@ -1,10 +1,12 @@
 # Skate 2 Rust research
 
-An isolated effort to rebuild the supported Xbox 360 Skate 2 revision as a native Rust application, with **Linux as the lead platform**, plus Windows x64 and Android ARM64. This is a standalone Skate 2 project.
+An isolated effort to rebuild the supported Xbox 360 Skate 2 revision as a native Rust application. **Windows x64 comes first**, following the user's latest priority; Linux x64, Android ARM64 and multiplayer follow the working Windows game. This is a standalone Skate 2 project.
 
-**The game is not playable in this repository yet.** There is no game launcher, dedicated renderer, campaign, audio, save system, or multiplayer implementation. The current executables are engineering tools and a privately generated CPU test slice. They do not start the existing C++ game or a PowerPC emulator.
+**The game is not playable in this repository yet.** Native Rust startup now executes original code through initial heap and thread services. An independent native GPU probe renders recovered legal-screen shapes and textures. These are separate partial results: startup does not reach a usable game window, and the graphics probe is not a completed startup screen. Campaign, audio, saves and multiplayer remain ahead.
 
 The first implemented result is a small machine-word-to-Rust AOT translator, checked big-endian guest memory, a direct Rust XEX extractor/importer, and recovery tools for actual game shader assets. **The normal import-to-AOT path requires no emulator or ReXGlue/Xenia binary or library.** See [current evidence and milestones](docs/project-status.md), [CPU experiment](docs/cpu-slice.md), [direct loader](docs/direct-loader.md), [renderer experiment](docs/renderer-experiment.md), and [platform checks](docs/platform-validation.md).
+
+The active goal is the full native game. The immediate sequence is Windows startup, game-connected rendering, controls and playable Free Skate, then the remaining game systems. See [startup translation](docs/boot-translation.md) and [native services](docs/boot-path.md) for reached behavior and explicit missing dependencies.
 
 ## Build the engineering tools
 
@@ -24,6 +26,17 @@ cargo build --workspace --release --locked
 ```
 
 Offline builds require the locked dependencies to have been fetched first. These are developer commands, not a player installation workflow. Portable tool setup and cross-platform checks are documented under `scripts/` and `docs/`.
+
+With the supported inputs imported and extracted, reproduce the Windows startup probe:
+
+```powershell
+scripts/Generate-BootSlice.ps1
+scripts/Verify-NativeBoot.ps1 -Platform Windows
+cargo build -p render-probe --features gpu --locked --offline
+scripts/Recover-UiPass.ps1 -ScreensBig private/game/data/fe/screens.big -OutputDirectory private/renderer/new-ui-pass
+```
+
+Startup reports preserve the exact next fault instead of claiming a successful boot. The UI probe uses optional `render-probe/gpu` dependencies and saves private offscreen captures; it does not launch the game.
 
 ## Local inputs
 

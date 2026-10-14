@@ -1,10 +1,57 @@
 #![forbid(unsafe_code)]
 use render_probe::*;
 use std::path::Path;
+#[path = "../../private_output.rs"]
+mod private_output;
 
 fn run() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
+        Some("add-ui-text") if args.len()==7 => {
+            let inputs:Vec<_>=args[1..6].iter().map(|p|read_bounded(Path::new(p),MAX_DECODED)).collect::<Result<_>>()?;
+            let mut scene:ui_assets::UiScene=serde_json::from_slice(&inputs[0]).map_err(|e|e.to_string())?;
+            ui_text::add_initial_text(&mut scene,&inputs[1],&inputs[2],&inputs[3],&inputs[4])?;
+            let output=private_output::prepare(&std::env::current_dir().map_err(|e|e.to_string())?,Path::new(&args[6]),"json").map_err(|e|e.to_string())?;
+            private_output::replace_atomically(&output,&serde_json::to_vec_pretty(&scene).map_err(|e|e.to_string())?).map_err(|e|e.to_string())?;
+            println!("{}",serde_json::json!({"status":"independent-initial-text-asset-pass","fields":scene.text_layout.len(),"draws":scene.draws.len(),"runtime_submission":false}));
+        }
+        Some("inspect-actions") if args.len()==5 => {
+            let apt=read_bounded(Path::new(&args[1]),MAX_DECODED)?;
+            let constants=read_bounded(Path::new(&args[2]),MAX_DECODED)?;
+            let start=if let Some(hex)=args[3].strip_prefix("0x"){usize::from_str_radix(hex,16)}else{args[3].parse()}.map_err(|_|"invalid action offset")?;
+            let report=ui_actions::inspect_actions(&apt,&constants,start)?;
+            let output=private_output::prepare(&std::env::current_dir().map_err(|e|e.to_string())?,Path::new(&args[4]),"json").map_err(|e|e.to_string())?;
+            private_output::replace_atomically(&output,&serde_json::to_vec_pretty(&report).map_err(|e|e.to_string())?).map_err(|e|e.to_string())?;
+            println!("{}",serde_json::json!({"status":"private-action-inspection-only","executed":false}));
+        }
+        Some(command @ ("inspect-language"|"inspect-font")) if args.len()==4 => {
+            let a=read_bounded(Path::new(&args[1]),MAX_DECODED)?;
+            let b=read_bounded(Path::new(&args[2]),MAX_DECODED)?;
+            let report=if command=="inspect-language" {ui_text::inspect_language(&a,&b)?}else{ui_text::inspect_font(&a,&b)?};
+            let output=private_output::prepare(&std::env::current_dir().map_err(|e|e.to_string())?,Path::new(&args[3]),"json").map_err(|e|e.to_string())?;
+            private_output::replace_atomically(&output,&serde_json::to_vec_pretty(&report).map_err(|e|e.to_string())?).map_err(|e|e.to_string())?;
+            println!("{}",serde_json::json!({"status":"private-text-metadata-only","format":report["format"],"runtime_text_behavior_proven":false}));
+        }
+        Some("recover-ui") if args.len() == 7 => {
+            let inputs: Vec<_> = args[1..5].iter().map(|p|read_bounded(Path::new(p),MAX_DECODED)).collect::<Result<_>>()?;
+            let scene=ui_assets::recover_ui(&inputs[0],&inputs[1],&inputs[2],&inputs[3],args[6].parse().map_err(|_|"invalid frame")?)?;
+            let output=private_output::prepare(&std::env::current_dir().map_err(|e|e.to_string())?,Path::new(&args[5]),"json").map_err(|e|e.to_string())?;
+            private_output::replace_atomically(&output,&serde_json::to_vec_pretty(&scene).map_err(|e|e.to_string())?).map_err(|e|e.to_string())?;
+            println!("{}",serde_json::json!({"status":"authored-ui-asset-pass-only","draws":scene.draws.len(),"textures":scene.textures.len(),"unresolved":scene.unresolved,"original_frame_parity":false}));
+        }
+        #[cfg(feature="gpu")]
+        Some("render-ui") if args.len() == 4 || args.len() == 5 => {
+            let input=read_bounded(Path::new(&args[1]),MAX_DECODED)?;
+            let scene:ui_assets::UiScene=serde_json::from_slice(&input).map_err(|e|e.to_string())?;
+            let output=private_output::prepare(&std::env::current_dir().map_err(|e|e.to_string())?,Path::new(&args[2]),"png").map_err(|e|e.to_string())?;
+            let (png,report)=ui_gpu::render(&scene,&args[3])?;
+            private_output::replace_atomically(&output,&png).map_err(|e|e.to_string())?;
+            if args.len()==5 {
+                let report_path=private_output::prepare(&std::env::current_dir().map_err(|e|e.to_string())?,Path::new(&args[4]),"json").map_err(|e|e.to_string())?;
+                private_output::replace_atomically(&report_path,&serde_json::to_vec_pretty(&report).map_err(|e|e.to_string())?).map_err(|e|e.to_string())?;
+            }
+            println!("{}",serde_json::to_string_pretty(&report).map_err(|e|e.to_string())?);
+        }
         Some("inspect-big") if args.len() == 2 => {
             let report = inspect_big4(&read_bounded(Path::new(&args[1]), MAX_ARCHIVE)?)?;
             println!("{}",serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?);
@@ -15,7 +62,10 @@ fn run() -> Result<()> {
             let entries = big4_entries(&bytes)?;
             let entry = entries.iter().find(|e| e.name == args[2]).ok_or("entry not found")?;
             let decoded = payload(&bytes[entry.offset..entry.offset + entry.stored_bytes])?;
-            let mut output = std::fs::OpenOptions::new().write(true).create_new(true).open(&args[3]).map_err(|e| e.to_string())?;
+            let requested=Path::new(&args[3]);
+            let extension=requested.extension().and_then(|s|s.to_str()).ok_or("asset output requires an extension")?;
+            let target=private_output::prepare(&std::env::current_dir().map_err(|e|e.to_string())?,requested,extension).map_err(|e|e.to_string())?;
+            let mut output = std::fs::OpenOptions::new().write(true).create_new(true).open(target).map_err(|e| e.to_string())?;
             output.write_all(&decoded).map_err(|e| e.to_string())?;
             output.sync_all().map_err(|e| e.to_string())?;
             println!("{}",serde_json::json!({"status":"private-asset-extraction-only","bytes":decoded.len(),"sha256":sha256(&decoded)}));
@@ -35,7 +85,7 @@ fn run() -> Result<()> {
             let frames: Vec<FrameSample> = serde_json::from_slice(&read_bounded(Path::new(&args[1]),64*1024*1024)?).map_err(|e| e.to_string())?;
             println!("{}",serde_json::to_string_pretty(&summarize_timing(&frames)?).map_err(|e| e.to_string())?);
         }
-        _ => return Err("usage: render-probe inspect-big ARCHIVE | extract-big ARCHIVE ENTRY OUTPUT | validate-workload MANIFEST.json | accept-workload MANIFEST.json | summarize-timing SAMPLES.json".into()),
+        _ => return Err("usage: render-probe inspect-actions APT CONST OFFSET private/REPORT.json | inspect-language LABELS VALUES private/REPORT.json | inspect-font BMPFONT RX2 private/REPORT.json | inspect-big ARCHIVE | extract-big ARCHIVE ENTRY OUTPUT | recover-ui APT CONST GEO RX2 private/SCENE.json FRAME | render-ui SCENE.json private/OUTPUT.png vulkan|dx12 (gpu feature) | validate-workload MANIFEST.json | accept-workload MANIFEST.json | summarize-timing SAMPLES.json".into()),
     }
     Ok(())
 }

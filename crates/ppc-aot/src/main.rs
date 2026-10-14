@@ -1,4 +1,4 @@
-use ppc_aot::{Function, emit};
+use ppc_aot::{EmitOptions, Function, emit_with_options};
 use std::path::Path;
 #[path = "../../private_output.rs"]
 mod private_output;
@@ -7,9 +7,26 @@ fn hex(value: &str) -> Result<u32, Box<dyn std::error::Error>> {
 }
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args().collect();
-    if args.len() != 5 {
-        return Err("usage: ppc-aot MAPPED_IMAGE BASE_HEX FUNCTION_SPEC PRIVATE_OUTPUT.rs\nSpec lines: ADDRESS_HEX INSTRUCTION_COUNT; # comments allowed".into());
+    if args.len() < 5 {
+        return Err("usage: ppc-aot MAPPED_IMAGE BASE_HEX FUNCTION_SPEC PRIVATE_OUTPUT.rs [--bounded] [--extern=ADDRESS_HEX]\nSpec lines: ADDRESS_HEX INSTRUCTION_COUNT; # comments allowed".into());
     }
+    let mut options = EmitOptions::default();
+    let mut external = Vec::new();
+    let mut excluded = Vec::new();
+    for arg in &args[5..] {
+        if arg == "--bounded" {
+            options.allow_untranslated_edges = true;
+        } else if let Some(value) = arg.strip_prefix("--extern=") {
+            external.push(hex(value)?);
+        } else if let Some(value) = arg.strip_prefix("--exclude=") {
+            let (a, b) = value.split_once(':').ok_or("exclude must be START:END")?;
+            excluded.push((hex(a)?, hex(b)?));
+        } else {
+            return Err(format!("unknown option {arg}").into());
+        }
+    }
+    options.external_targets = &external;
+    options.excluded_ranges = &excluded;
     let output = private_output::prepare(&std::env::current_dir()?, Path::new(&args[4]), "rs")?;
     let image = std::fs::read(&args[1])?;
     let base = hex(&args[2])?;
@@ -28,7 +45,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             instructions: fields[1].parse()?,
         });
     }
-    let source = emit(&image, base, &functions)?;
+    let source = emit_with_options(&image, base, &functions, &options)?;
     private_output::replace_atomically(&output, source.as_bytes())?;
     println!(
         "Emitted {} bounded functions; compile generated source separately. No game execution performed.",

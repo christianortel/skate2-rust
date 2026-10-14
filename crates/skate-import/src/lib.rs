@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 //! Read-only revision inspection and verified, separate game-data import.
 //! Direct extraction supports only the SHA-256-pinned retail executable.
+pub mod loader;
 pub mod xex_image;
 use serde::Serialize;
 use sha2::{Digest, Sha256};

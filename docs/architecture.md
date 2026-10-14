@@ -1,6 +1,6 @@
-# Architecture decision: native Linux first
+# Architecture decision: native Windows first
 
-Decision date: 2026-10-13. The requested product is a standalone Skate 2 port. Linux x64 is the lead target; Windows x64 and Android ARM64 share the Rust core. No cross-game integration is in scope. These are architecture decisions with the implementation status stated below, not supported-platform claims.
+Decision date: 2026-10-13. The requested product is a standalone Skate 2 port. The latest user instruction puts a working native Windows x64 Rust game first, superseding the original Linux-first order. Linux x64, Android ARM64 and multiplayer remain later requirements sharing the Rust core. No cross-game integration is in scope. These are implementation priorities, not supported-platform claims.
 
 ## Evidence supporting the current direction
 
@@ -16,14 +16,14 @@ Use a mixed strategy: preserve understood original control flow through ahead-of
 | --- | --- | --- |
 | `ppc-aot` | Decode verified instruction ranges and generate Rust before player execution | Small strict emitter; unsupported words/targets are errors |
 | `ppc-runtime` | Guest register/layout semantics and explicit checked 32-bit memory | Sparse memory and bounded scalar/FP/vector/call slice |
-| Game module | Translated/recovered Skate 2 gameplay, physics, animation, campaign and replay | Six private test functions; no game boot path |
+| Game module | Translated/recovered Skate 2 gameplay, physics, animation, campaign and replay | Private bounded startup and earlier six-function regression slice; no completed boot |
 | Importer | Revision checks, read-only source, validated copies, useful errors | Rust XEX verifier, direct AES/LZX extractor, inventory, staged importer, mapped-image inspector |
-| Platform services | Narrow time/thread/file/input/audio/config/save/lifecycle adapters | Not implemented; no success-returning stubs |
-| Renderer | Owned game-level meshes/materials/textures/constants and ordered native passes | Asset recovery and evidence checks only |
+| Platform services | Narrow time/thread/file/input/audio/config/save/lifecycle adapters | Reached header/privilege, reservation/commit, thread-query, TLS and uncontended critical-section behavior; unsupported forms fault |
+| Renderer | Owned game-level meshes/materials/textures/constants and ordered native passes | Partial original UI asset pass on Windows Vulkan/DX12; not connected to game startup |
 | Launcher / game settings | Controller-friendly setup, import, display/input/audio settings, errors | Planned; no launcher masquerading as a game |
 | Networking | Private host/join, transport, replication, authority, version compatibility | Investigation and acceptance plan only |
 
-Render packets must describe verified game content instead of forwarding an Xbox command stream and calling that a native renderer. Vulkan on Linux is the first graphics lane; Windows Vulkan and Android exercise the same assumptions. wgpu is a candidate after a complete workload exists; ash is an alternative for a demonstrated missing feature or measured cost. Neither is currently a runtime dependency.
+Render packets must describe verified game content. Windows Vulkan is the first graphics lane, with DX12 also exercised by the current probe. Optional wgpu 30.0 provides native GPU access for the recovered UI workload. Linux/Android graphics validation follows the working Windows game. Broader renderer selection remains subject to fidelity and measured cost; no performance advantage has been established.
 
 Platform adapters must not expose host pointers to persistent or guest data. Use fixed-width serialization with specified byte order; reject out-of-range offsets. Simulation updates, rendered frames and presentations need distinct counters. Do not alter physics or trick timing as a quality setting. Settings for internal resolution, shadows, reflections, post-processing, AA and residency need separately measured costs.
 

@@ -14,6 +14,11 @@ pub enum Fault {
     UnsupportedReturn { expected: u32, actual: u32 },
     UnsupportedFloatingPoint,
     CallBudgetExhausted,
+    ExecutionBudgetExhausted,
+    UntranslatedCode(u32),
+    ServiceUnavailable { target: u32 },
+    UnsupportedBranchState,
+    UnsupportedIntegerState,
 }
 
 impl std::fmt::Display for Fault {
@@ -37,6 +42,60 @@ pub struct GuestMemory {
 }
 
 impl GuestMemory {
+    /// Immutable regions in insertion order. Evidence writers should sort by
+    /// guest address when canonicalizing independently constructed mappings.
+    pub fn regions(&self) -> impl Iterator<Item = (GuestAddr, &[u8])> {
+        self.regions
+            .iter()
+            .map(|r| (GuestAddr(r.base), r.bytes.as_slice()))
+    }
+    pub fn validate_range(
+        &self,
+        address: GuestAddr,
+        length: usize,
+        alignment: u32,
+    ) -> Result<(), Fault> {
+        if length == 0 || !alignment.is_power_of_two() {
+            return Err(Fault::InvalidMapping);
+        }
+        self.locate(address, length, alignment).map(|_| ())
+    }
+    pub fn range_is_unmapped(&self, address: GuestAddr, length: usize) -> bool {
+        let Some(end) = u64::from(address.0).checked_add(length as u64) else {
+            return false;
+        };
+        length != 0
+            && end <= 1_u64 << 32
+            && !self.regions.iter().any(|r| {
+                u64::from(address.0) < u64::from(r.base) + r.bytes.len() as u64
+                    && end > u64::from(r.base)
+            })
+    }
+    /// Validate every mapping and reserve metadata capacity before mutating.
+    /// Rejected input leaves the entire existing guest memory map unchanged.
+    pub fn map_regions_atomic(&mut self, regions: Vec<(GuestAddr, Vec<u8>)>) -> Result<(), Fault> {
+        for (i, (address, bytes)) in regions.iter().enumerate() {
+            if !self.range_is_unmapped(*address, bytes.len()) {
+                return Err(Fault::InvalidMapping);
+            }
+            let end = u64::from(address.0) + bytes.len() as u64;
+            if regions[..i].iter().any(|(other, data)| {
+                u64::from(address.0) < u64::from(other.0) + data.len() as u64
+                    && end > u64::from(other.0)
+            }) {
+                return Err(Fault::InvalidMapping);
+            }
+        }
+        self.regions
+            .try_reserve(regions.len())
+            .map_err(|_| Fault::InvalidMapping)?;
+        self.regions
+            .extend(regions.into_iter().map(|(address, bytes)| Region {
+                base: address.0,
+                bytes,
+            }));
+        Ok(())
+    }
     pub fn map(&mut self, base: GuestAddr, bytes: Vec<u8>) -> Result<(), Fault> {
         let end = u64::from(base.0)
             .checked_add(bytes.len() as u64)
@@ -156,6 +215,8 @@ pub struct Machine {
     pub memory: GuestMemory,
     pub calls: Vec<u32>,
     pub call_budget: usize,
+    pub instruction_budget: usize,
+    pub last_pc: Option<u32>,
 }
 impl Default for Machine {
     fn default() -> Self {
@@ -164,10 +225,100 @@ impl Default for Machine {
             memory: GuestMemory::default(),
             calls: Vec::new(),
             call_budget: 64,
+            instruction_budget: 1_000_000,
+            last_pc: None,
         }
     }
 }
 impl Machine {
+    /// The emitted native statement sequence calls this for bounded execution
+    /// and fault attribution. No guest word is fetched or decoded here.
+    pub fn step(&mut self, pc: u32) -> Result<(), Fault> {
+        self.last_pc = Some(pc);
+        if self.instruction_budget == 0 {
+            return Err(Fault::ExecutionBudgetExhausted);
+        }
+        self.instruction_budget -= 1;
+        Ok(())
+    }
+    pub fn compare_word(&mut self, field: usize, a: u32, b: u32, signed: bool) {
+        let order = if signed {
+            (a as i32).cmp(&(b as i32))
+        } else {
+            a.cmp(&b)
+        };
+        let value = match order {
+            std::cmp::Ordering::Less => 8,
+            std::cmp::Ordering::Greater => 4,
+            std::cmp::Ordering::Equal => 2,
+        } | ((self.ctx.xer >> 31) & 1);
+        let shift = 28 - 4 * field;
+        self.ctx.cr = (self.ctx.cr & !(15 << shift)) | (value << shift);
+    }
+    /// Record only when 32- and 64-bit mode CR0 classifications agree.
+    pub fn record_result(&mut self, value: u64) -> Result<(), Fault> {
+        if (value as i64).cmp(&0) != (value as i32).cmp(&0) {
+            return Err(Fault::UnsupportedIntegerState);
+        }
+        self.compare_word(0, value as u32, 0, true);
+        Ok(())
+    }
+    /// Bounded SUBFIC: reject inputs whose carry depends on guest MSR width.
+    pub fn subfic(&mut self, value: u64, immediate: i16) -> Result<u64, Fault> {
+        let operand = immediate as i64 as u64;
+        let carry = operand >= value;
+        if carry != (operand as u32 >= value as u32) {
+            return Err(Fault::UnsupportedIntegerState);
+        }
+        self.ctx.xer = (self.ctx.xer & !(1 << 29)) | ((carry as u32) << 29);
+        Ok(operand.wrapping_sub(value))
+    }
+    pub fn addic(&mut self, value: u64, immediate: i16, record: bool) -> Result<u64, Fault> {
+        let operand = immediate as i64 as u64;
+        let (result, carry) = value.overflowing_add(operand);
+        if carry != (value as u32).overflowing_add(operand as u32).1 {
+            return Err(Fault::UnsupportedIntegerState);
+        }
+        if record {
+            self.record_result(result)?;
+        }
+        self.ctx.xer = (self.ctx.xer & !(1 << 29)) | ((carry as u32) << 29);
+        Ok(result)
+    }
+    pub fn shift_right_word(&mut self, value: u64, shift: u32, record: bool) -> Result<u64, Fault> {
+        if shift > 31 {
+            return Err(Fault::UnsupportedIntegerState);
+        }
+        let word = value as i32;
+        let result = (word >> shift) as i64 as u64;
+        let carry = word < 0 && (value as u32 & ((1_u32 << shift) - 1)) != 0;
+        if record {
+            self.record_result(result)?;
+        }
+        self.ctx.xer = (self.ctx.xer & !(1 << 29)) | ((carry as u32) << 29);
+        Ok(result)
+    }
+    pub fn add_zero_extended(&mut self, value: u64, record: bool) -> Result<u64, Fault> {
+        self.addic(value, ((self.ctx.xer >> 29) & 1) as i16, record)
+    }
+    /// PPC branch options use architectural bit numbering. Callers have
+    /// already checked the supported BO form at translation time.
+    pub fn branch_condition(&mut self, bo: u8, bi: u8) -> Result<bool, Fault> {
+        let ctr_ok = if bo & 4 != 0 {
+            true
+        } else {
+            // This bounded subset agrees in either 32- or 64-bit CTR mode.
+            // Underflow and nonzero upper bits need a verified guest MSR mode.
+            if self.ctx.ctr == 0 || self.ctx.ctr > u64::from(u32::MAX) {
+                return Err(Fault::UnsupportedBranchState);
+            }
+            self.ctx.ctr = self.ctx.ctr.wrapping_sub(1);
+            (self.ctx.ctr != 0) ^ (bo & 2 != 0)
+        };
+        let cr_bit = (self.ctx.cr >> (31 - bi)) & 1 != 0;
+        let condition_ok = bo & 16 != 0 || cr_bit == (bo & 8 != 0);
+        Ok(ctr_ok && condition_ok)
+    }
     /// Native calls model only returns to the function's entry LR. Other
     /// computed LR transfers require a control-flow implementation we lack.
     pub fn check_return_to(&self, expected: u32) -> Result<(), Fault> {
@@ -193,6 +344,18 @@ impl Machine {
     }
     pub fn indexed_ea(&self, ra: usize, rb: usize) -> GuestAddr {
         self.ea(ra, self.ctx.gpr[rb] as i64)
+    }
+}
+
+/// Platform services are supplied by a separate native host implementation.
+/// Missing services must return a fault; the CPU has no success stubs.
+pub trait Services {
+    fn call(&mut self, machine: &mut Machine, target: u32) -> Result<(), Fault>;
+}
+pub struct RejectServices;
+impl Services for RejectServices {
+    fn call(&mut self, _machine: &mut Machine, target: u32) -> Result<(), Fault> {
+        Err(Fault::ServiceUnavailable { target })
     }
 }
 
@@ -314,5 +477,51 @@ mod tests {
         m.enter(0x1234).unwrap();
         assert_eq!(m.enter(0x1234), Err(Fault::CallBudgetExhausted));
         assert_eq!(m.calls, [0x1234]);
+    }
+    #[test]
+    fn atomic_mapping_rejects_all_changes_for_overlap_overflow_and_conflict() {
+        let mut memory = GuestMemory::default();
+        memory.map(GuestAddr(0x2000), vec![0xab; 16]).unwrap();
+        for batch in [
+            vec![
+                (GuestAddr(0x1000), vec![1; 16]),
+                (GuestAddr(0x2000), vec![2; 16]),
+            ],
+            vec![
+                (GuestAddr(0x1000), vec![1; 16]),
+                (GuestAddr(0x1008), vec![2; 16]),
+            ],
+            vec![
+                (GuestAddr(0x1000), vec![1; 16]),
+                (GuestAddr(u32::MAX), vec![2; 2]),
+            ],
+            vec![
+                (GuestAddr(0x1000), vec![1; 16]),
+                (GuestAddr(0x3000), vec![]),
+            ],
+        ] {
+            assert_eq!(memory.map_regions_atomic(batch), Err(Fault::InvalidMapping));
+            assert!(memory.range_is_unmapped(GuestAddr(0x1000), 16));
+            assert_eq!(memory.read::<16>(GuestAddr(0x2000), 1).unwrap(), [0xab; 16]);
+        }
+        memory
+            .map_regions_atomic(vec![
+                (GuestAddr(0x1000), vec![1; 16]),
+                (GuestAddr(0x3000), vec![2; 16]),
+            ])
+            .unwrap();
+        assert_eq!(memory.validate_range(GuestAddr(0x1000), 16, 8), Ok(()));
+        assert!(memory.validate_range(GuestAddr(0x1000), 17, 8).is_err());
+        assert!(memory.validate_range(GuestAddr(0x1000), 0, 8).is_err());
+        assert!(memory.validate_range(GuestAddr(0x1000), 4, 0).is_err());
+        assert!(!memory.range_is_unmapped(GuestAddr(u32::MAX), 2));
+        assert!(!memory.range_is_unmapped(GuestAddr(0x1000), 4));
+        assert_eq!(memory.load_u32(GuestAddr(0x3000)).unwrap(), 0x02020202);
+        let regions: Vec<_> = memory.regions().collect();
+        assert_eq!(
+            regions.iter().map(|r| r.0.0).collect::<Vec<_>>(),
+            [0x2000, 0x1000, 0x3000]
+        );
+        assert_eq!(regions[0].1, [0xab; 16]);
     }
 }
