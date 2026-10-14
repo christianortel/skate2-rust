@@ -66,29 +66,44 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         None
     };
     let report = serde_json::json!({
-        "schema_version": 2,
-        "scope": "Native Rust AOT startup attempt; unresolved execution is a fault, not a successful game boot",
+        "schema_version": 3,
+        "scope": "Native Rust AOT startup with explicitly recorded native block reconstruction; unresolved execution is a fault, not a successful game boot",
         "input_sha256": skate_import::digest(&input),
         "compiled_generated_source_sha256": skate_import::digest(include_bytes!("../generated.rs")),
+        "compiled_harness_source_sha256": skate_import::digest(include_bytes!("main.rs")),
+        "compiled_lockfile_sha256": skate_import::digest(include_bytes!("../Cargo.lock")),
+        "compiled_private_output_sha256": skate_import::digest(include_bytes!("../../../crates/private_output.rs")),
         "runtime_source_sha256": {
             "ppc-runtime/lib.rs": skate_import::digest(include_bytes!("../../../crates/ppc-runtime/src/lib.rs")),
             "skate-runtime/lib.rs": skate_import::digest(include_bytes!("../../../crates/skate-runtime/src/lib.rs")),
             "skate-runtime/virtual_memory.rs": skate_import::digest(include_bytes!("../../../crates/skate-runtime/src/virtual_memory.rs")),
             "skate-runtime/synchronization.rs": skate_import::digest(include_bytes!("../../../crates/skate-runtime/src/synchronization.rs")),
             "skate-runtime/tls.rs": skate_import::digest(include_bytes!("../../../crates/skate-runtime/src/tls.rs")),
+            "skate-runtime/time.rs": skate_import::digest(include_bytes!("../../../crates/skate-runtime/src/time.rs")),
+            "skate-import/lib.rs": skate_import::digest(include_bytes!("../../../crates/skate-import/src/lib.rs")),
+            "skate-import/loader.rs": skate_import::digest(include_bytes!("../../../crates/skate-import/src/loader.rs")),
+            "skate-import/xex_image.rs": skate_import::digest(include_bytes!("../../../crates/skate-import/src/xex_image.rs")),
         },
         "host_os": std::env::consts::OS,
         "host_arch": std::env::consts::ARCH,
         "native_executable_sha256": skate_import::file_digest(&std::env::current_exe()?)?,
         "native_execution": true,
+        "system_time_policy": "actual host UTC wall clock, 100 ns ticks since 1601; exact writes recorded in service outputs; not a simulation or monotonic clock",
         "emulator_runtime": false,
         "gameplay_boot_complete": false,
         "outcome": match &outcome { Ok(())=>"returned".to_owned(), Err(error)=>format!("{error}") },
         "last_pc": boot.machine.last_pc,
         "instructions_executed": 100000 - boot.machine.instruction_budget,
+        "instruction_count_policy": "Entered individually translated original statements, including a faulting attempt if present; reconstructed blocks are recorded separately and do not add original instruction counts",
+        "exclusive_single_thread": boot.machine.exclusive_single_thread,
+        "reconstructed_blocks": boot.machine.reconstructed_blocks.iter().map(|block| serde_json::json!({
+            "pc": block.pc, "kind": block.kind, "address": block.address.0,
+            "previous": block.previous, "result": block.result
+        })).collect::<Vec<_>>(),
         "calls": boot.machine.calls,
         "services": boot.kernel.calls,
-        "gpr": boot.machine.ctx.gpr.to_vec(),
+        "gpr": (0..32).map(|i| boot.machine.gpr_known(i).then_some(boot.machine.ctx.gpr[i])).collect::<Vec<_>>(),
+        "gpr_unknown_origins": (0..32).map(|i| boot.machine.gpr_unknown_origin(i)).collect::<Vec<_>>(),
         "fpr_bits": boot.machine.ctx.fpr.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
         "vr": boot.machine.ctx.vr.to_vec(),
         "fpscr": boot.machine.ctx.fpscr,
@@ -112,6 +127,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         serde_json::to_string_pretty(&serde_json::json!({
             "outcome": report["outcome"], "last_pc": report["last_pc"],
             "instructions_executed": report["instructions_executed"],
+            "reconstructed_blocks": report["reconstructed_blocks"].as_array().map(Vec::len),
             "services_reached": report["services"].as_array().map(Vec::len),
             "gameplay_boot_complete": false
         }))?

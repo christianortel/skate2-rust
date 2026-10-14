@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 mod synchronization;
+mod time;
 mod tls;
 mod virtual_memory;
 
@@ -48,9 +49,17 @@ pub struct ServiceCall {
     pub library: String,
     pub ordinal: u16,
     pub target: u32,
-    pub arguments: [u32; 5],
+    pub arguments: [Option<u32>; 5],
     pub result: Option<u64>,
     pub completed: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub outputs: Vec<ServiceOutput>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(tag = "kind")]
+pub enum ServiceOutput {
+    GuestU64 { address: u32, value: u64 },
 }
 
 pub struct NativeKernel {
@@ -91,6 +100,10 @@ impl BootState {
                 .ok_or("TLS source outside image")?,
         );
         let mut machine = Machine::default();
+        // This boot runner owns one thread and does not schedule guest work or
+        // callbacks concurrently. Native reconstructed atomic blocks require
+        // this explicit execution contract; the general Machine defaults off.
+        machine.exclusive_single_thread = true;
         machine.memory.map(GuestAddr(loader.image_base), image)?;
         machine.memory.map(
             GuestAddr(layout.stack_base),
@@ -239,16 +252,44 @@ impl Services for NativeKernel {
             .get(&target)
             .cloned()
             .ok_or(Fault::ServiceUnavailable { target })?;
-        let arguments = std::array::from_fn(|i| machine.ctx.gpr[3 + i] as u32);
+        let observed_arguments = std::array::from_fn(|i| {
+            machine
+                .gpr_known(3 + i)
+                .then_some(machine.ctx.gpr[3 + i] as u32)
+        });
         self.calls.push(ServiceCall {
             library: library.clone(),
             ordinal,
             target,
-            arguments,
+            arguments: observed_arguments,
             result: None,
             completed: false,
+            outputs: Vec::new(),
         });
+        // Validate only actual inputs. Volatile registers outside a service's
+        // contract may remain unknown without fabricating values in evidence.
+        let required = match (library.as_str(), ordinal) {
+            ("xboxkrnl.exe", 132 | 302 | 404) => 1 << 3,
+            ("xboxkrnl.exe", 299) => (1 << 3) | (1 << 4),
+            ("xboxkrnl.exe", 204) => 0b1_1111 << 3,
+            ("xboxkrnl.exe", 102 | 338) => 1 << 13,
+            ("xboxkrnl.exe", 293 | 304 | 339 | 340) => (1 << 3) | (1 << 13),
+            ("xboxkrnl.exe", 341) => (1 << 3) | (1 << 4) | (1 << 13),
+            _ => return Err(Fault::ServiceUnavailable { target }),
+        };
+        machine.require_known_gprs(required)?;
+        let arguments = std::array::from_fn(|i| machine.ctx.gpr[3 + i] as u32);
         let result = match (library.as_str(), ordinal) {
+            ("xboxkrnl.exe", 132) => {
+                let value = time::query_system_time(machine, arguments[0], target)?;
+                self.calls.last_mut().expect("call recorded").outputs.push(
+                    ServiceOutput::GuestU64 {
+                        address: arguments[0],
+                        value,
+                    },
+                );
+                None
+            }
             ("xboxkrnl.exe", 338) => Some(self.tls.allocate(machine, target)?),
             ("xboxkrnl.exe", 339) => Some(self.tls.free(machine, arguments[0], target)?),
             ("xboxkrnl.exe", 340) => Some(self.tls.get(machine, arguments[0], target)?),
@@ -286,6 +327,7 @@ impl Services for NativeKernel {
         };
         if let Some(result) = result {
             machine.ctx.gpr[3] = u64::from(result);
+            machine.mark_gprs_known(1 << 3);
         }
         let call = self.calls.last_mut().expect("call recorded");
         call.result = result.map(u64::from);
@@ -321,6 +363,7 @@ mod tests {
                 (0x2010, ("xboxkrnl.exe".into(), 204)),
                 (0x2020, ("xboxkrnl.exe".into(), 302)),
                 (0x2030, ("xboxkrnl.exe".into(), 404)),
+                (0x2040, ("xboxkrnl.exe".into(), 132)),
             ]),
             header_address: 0x1000,
             header_size: 128,
@@ -389,5 +432,96 @@ mod tests {
         assert!(kernel.call(&mut machine, 0x2030).is_err());
         assert_eq!(machine.ctx.gpr[3], 32);
         assert!(!kernel.calls.last().unwrap().completed);
+    }
+
+    #[test]
+    fn system_time_records_output_without_a_fabricated_return_value() {
+        let (mut machine, mut kernel) = fixture();
+        machine.memory.map(GuestAddr(0x3000), vec![0; 8]).unwrap();
+        machine.ctx.gpr[3] = 0x3000;
+        kernel.call(&mut machine, 0x2040).unwrap();
+        assert_eq!(machine.ctx.gpr[3], 0x3000);
+        let call = &kernel.calls[0];
+        assert!(call.completed);
+        assert_eq!(call.result, None);
+        let [ServiceOutput::GuestU64 { address, value }] = call.outputs.as_slice() else {
+            panic!("missing exact service output");
+        };
+        assert_eq!(*address, 0x3000);
+        assert_eq!(
+            machine.memory.load_u64(GuestAddr(*address)).unwrap(),
+            *value
+        );
+        machine.ctx.gpr[3] = 0x3008;
+        assert!(kernel.call(&mut machine, 0x2040).is_err());
+        assert!(!kernel.calls[1].completed);
+        assert!(kernel.calls[1].outputs.is_empty());
+    }
+
+    #[test]
+    fn unknown_service_inputs_fault_before_mutation_and_remain_unknown_in_evidence() {
+        let (mut machine, mut kernel) = fixture();
+        machine
+            .memory
+            .map(GuestAddr(0x3000), vec![0x5a; 28])
+            .unwrap();
+        machine.ctx.gpr[3] = 0x3000;
+        machine.invalidate_gpr(3, 0x9000);
+        assert!(matches!(
+            kernel.call(&mut machine, 0x2020),
+            Err(Fault::UnknownGpr {
+                register: 3,
+                provenance_pc: 0x9000
+            })
+        ));
+        assert_eq!(
+            machine.memory.read::<28>(GuestAddr(0x3000), 4).unwrap(),
+            [0x5a; 28]
+        );
+        assert_eq!(kernel.calls[0].arguments[0], None);
+        assert!(!kernel.calls[0].completed);
+        assert!(!machine.gpr_known(3));
+
+        // A service must not require or concretize unrelated volatile values.
+        machine.mark_gprs_known(1 << 3);
+        machine.invalidate_gpr(4, 0x9004);
+        machine.invalidate_gpr(9, 0x9008);
+        kernel.call(&mut machine, 0x2020).unwrap();
+        assert!(kernel.calls[1].completed);
+        assert_eq!(kernel.calls[1].arguments[1], None);
+        assert!(!machine.gpr_known(4));
+        assert!(!machine.gpr_known(9));
+        assert_eq!(machine.ctx.gpr[3], 0x3000);
+    }
+
+    #[test]
+    fn services_check_implicit_thread_input_and_mark_only_actual_results_known() {
+        let (mut machine, mut kernel) = fixture();
+        kernel.imports.insert(0x2050, ("xboxkrnl.exe".into(), 102));
+        machine.invalidate_gpr(13, 0x9010);
+        assert!(matches!(
+            kernel.call(&mut machine, 0x2050),
+            Err(Fault::UnknownGpr {
+                register: 13,
+                provenance_pc: 0x9010
+            })
+        ));
+        assert!(!kernel.calls[0].completed);
+
+        // Process-type output is a real value even if incoming r3 is unknown.
+        machine.mark_gprs_known(1 << 13);
+        machine.ctx.gpr[13] = 0x6000;
+        machine
+            .memory
+            .map(GuestAddr(0x6100), 0x4000_u32.to_be_bytes().to_vec())
+            .unwrap();
+        machine.memory.map(GuestAddr(0x6150), vec![0; 4]).unwrap();
+        machine.memory.map(GuestAddr(0x4073), vec![1]).unwrap();
+        machine.invalidate_gpr(3, 0x9014);
+        kernel.call(&mut machine, 0x2050).unwrap();
+        assert!(machine.gpr_known(3));
+        assert_eq!(machine.ctx.gpr[3], 1);
+        assert_eq!(kernel.calls[1].arguments[0], None);
+        assert_eq!(kernel.calls[1].result, Some(1));
     }
 }

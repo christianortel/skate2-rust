@@ -1,0 +1,44 @@
+//! GPR inputs/outputs for every supported instruction. Called only after the
+//! strict opcode matcher accepts an instruction; missing metadata is an error.
+//! Guards precede effects, and knowledge is restored only after success.
+pub fn gprs(word: u32) -> Option<(u32, u32)> {
+    let d = (word >> 21) & 31;
+    let a = (word >> 16) & 31;
+    let b = (word >> 11) & 31;
+    let rd = 1 << d;
+    let ra = 1 << a;
+    let rb = 1 << b;
+    let ea = if a == 0 { 0 } else { ra };
+    Some(match word >> 26 {
+        3 | 10 | 11 => (ra, 0),
+        8 | 12 | 13 => (ra, rd),
+        14 | 15 => (ea, rd),
+        20 => (rd | ra, ra),
+        21 | 24..=26 | 28 => (rd, ra),
+        30 if word & 0xffff == 0x20 || word & 0x1d == 4 => (rd, ra),
+        32 | 34 | 40 => (ea, rd),
+        35 => (ra, rd | ra),
+        36 | 38 | 44 => (ea | rd, 0),
+        37 | 39 => (ra | rd, ra),
+        48 | 52 => (ea, 0),
+        58 => (ea, rd | if word & 3 == 1 { ra } else { 0 }),
+        62 => (ea | rd, if word & 3 == 1 { ra } else { 0 }),
+        16 | 18 | 19 | 59 => (0, 0),
+        4 if word & 3 == 3 && (word >> 4) & 127 == 28 => (ea | rb, 0),
+        4 if (word & 0x7ff == 780 && b == 0) || word & 0x7ff == 1024 => (0, 0),
+        31 => match (word >> 1) & 1023 {
+            235 | 459 | 266 | 40 => (ra | rb, rd),
+            954 | 824 | 26 => (rd, ra),
+            23 => (ea | rb, rd),
+            24 | 28 | 60 | 316 | 444 => (rd | rb, ra),
+            202 | 104 => (ra, rd),
+            151 => (ea | rb | rd, 0),
+            278 | 246 | 6 => (ea | rb, 0),
+            0 | 32 => (ra | rb, 0),
+            339 => (0, rd),
+            467 => (rd, 0),
+            _ => return None,
+        },
+        _ => return None,
+    })
+}

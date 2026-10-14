@@ -1,9 +1,11 @@
 //! Strict, intentionally small, ahead-of-time PowerPC -> Rust source emitter.
 //! Input is a mapped big-endian guest image, never pseudocode or generated C++.
 #![forbid(unsafe_code)]
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 mod control;
+mod effects;
+mod native_block;
 
 #[derive(Default)]
 pub struct EmitOptions<'a> {
@@ -14,6 +16,9 @@ pub struct EmitOptions<'a> {
     /// Missing statically known code produces an explicit execution fault.
     /// This is only for reviewable, deliberately bounded boot inventories.
     pub allow_untranslated_edges: bool,
+    /// Explicit starts of exact seven-word native atomic-increment blocks.
+    /// Generic MSR/reservation opcodes remain unsupported.
+    pub native_atomic_blocks: &'a [u32],
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -87,6 +92,87 @@ pub fn emit_with_options(
         }
         intervals.push((u64::from(f.address), end));
     }
+    let mut native_blocks = BTreeMap::new();
+    for &pc in options.native_atomic_blocks {
+        let end = u64::from(pc) + native_block::WORDS as u64 * 4;
+        if !options.allow_untranslated_edges
+            || pc % 4 != 0
+            || end > 1_u64 << 32
+            || intervals
+                .iter()
+                .filter(|&&(a, b)| u64::from(pc) >= a && end <= b)
+                .count()
+                != 1
+            || options
+                .excluded_ranges
+                .iter()
+                .any(|&(a, b)| u64::from(pc) < u64::from(b) && end > u64::from(a))
+            || native_blocks
+                .keys()
+                .any(|&a| u64::from(pc) < u64::from(a) + 28 && end > u64::from(a))
+        {
+            return Err(format!("invalid native block inventory at {pc:08x}"));
+        }
+        let offset = pc
+            .checked_sub(base)
+            .ok_or("native block below mapped base")? as usize;
+        let bytes = image
+            .get(
+                offset
+                    ..offset
+                        .checked_add(28)
+                        .ok_or("native block range overflow")?,
+            )
+            .ok_or("native block outside mapped image")?;
+        let words: Vec<_> = bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| u32::from_be_bytes(*b))
+            .collect();
+        let block = native_block::atomic_increment(&words)
+            .ok_or_else(|| format!("native atomic pattern mismatch at {pc:08x}"))?;
+        native_blocks.insert(pc, block);
+    }
+    let interior = |pc: u32| {
+        native_blocks
+            .keys()
+            .any(|&a| pc > a && u64::from(pc) < u64::from(a) + 28)
+    };
+    if starts.iter().chain(&external).any(|&pc| interior(pc)) {
+        return Err("declared target inside native reconstruction".into());
+    }
+    // No direct edge may enter the middle of an indivisible native operation.
+    for f in functions {
+        let offset = f
+            .address
+            .checked_sub(base)
+            .ok_or("function below mapped base")? as usize;
+        let bytes = image
+            .get(
+                offset
+                    ..offset
+                        .checked_add(f.instructions * 4)
+                        .ok_or("image range overflow")?,
+            )
+            .ok_or("function outside mapped image")?;
+        for (i, word) in bytes.as_chunks::<4>().0.iter().enumerate() {
+            let pc = f.address + i as u32 * 4;
+            if options
+                .excluded_ranges
+                .iter()
+                .any(|&(a, b)| pc >= a && pc < b)
+            {
+                continue;
+            }
+            let word = u32::from_be_bytes(*word);
+            if matches!(word >> 26, 16 | 18) && interior(control::branch_target(pc, word)) {
+                return Err(format!(
+                    "direct edge enters native reconstruction at {pc:08x}"
+                ));
+            }
+        }
+    }
     let restoring: BTreeSet<_> = functions
         .iter()
         .filter_map(|f| {
@@ -141,10 +227,20 @@ pub fn emit_with_options(
             .copied()
             .filter(|&(a, b)| u64::from(a) < u64::from(f.address) + length as u64 && b > f.address)
             .collect();
+        // Treat the verified operation as one fallthrough native block while
+        // constructing control flow. Original words are retained for evidence.
+        let mut layout_words = words.clone();
+        for &pc in native_blocks
+            .keys()
+            .filter(|&&pc| pc >= f.address && u64::from(pc) < u64::from(f.address) + length as u64)
+        {
+            let i = ((pc - f.address) / 4) as usize;
+            layout_words[i..i + native_block::WORDS].fill(0x60000000);
+        }
         let layout = if options.allow_untranslated_edges {
-            control::Layout::bounded(f.address, &words, &relevant)?
+            control::Layout::bounded(f.address, &layout_words, &relevant)?
         } else {
-            control::Layout::new(f.address, &words)?
+            control::Layout::new(f.address, &layout_words)?
         };
         layout.open_root(&mut output);
         let mut terminated = false;
@@ -153,12 +249,29 @@ pub fn emit_with_options(
             if !layout.is_code(pc) {
                 continue;
             }
+            if interior(pc) {
+                continue;
+            }
             let w = u32::from_be_bytes(*bytes);
             if terminated && !layout.is_target(pc) {
                 return Err(format!("instructions after terminator at {pc:08x}"));
             }
             terminated = false;
             layout.before(pc, &mut output);
+            if let Some(block) = native_blocks.get(&pc) {
+                writeln!(output, " // Audited native reconstruction at {pc:08x}: seven original words; no original-instruction steps.").unwrap();
+                for (j, word) in words[i..i + native_block::WORDS].iter().enumerate() {
+                    writeln!(output, " // {:08x}: {word:08x}", pc + j as u32 * 4).unwrap();
+                }
+                writeln!(
+                    output,
+                    " m.reconstruct_atomic_increment(0x{pc:08x},{},{},{},{})?;",
+                    block.address, block.result, block.saved, block.disable
+                )
+                .unwrap();
+                layout.after(pc + 24, &mut output);
+                continue;
+            }
             let d = ((w >> 21) & 31) as usize;
             let a = ((w >> 16) & 31) as usize;
             let b = ((w >> 11) & 31) as usize;
@@ -177,6 +290,16 @@ pub fn emit_with_options(
                 31 if xo == 459 && w & 1 == 0 => format!(
                     "m.ctx.gpr[{d}] = u64::from((m.ctx.gpr[{a}] as u32).checked_div(m.ctx.gpr[{b}] as u32).ok_or(Fault::UnsupportedIntegerState)?);"
                 ),
+                31 if xo == 104 && b == 0 => {
+                    let record = if w & 1 != 0 {
+                        "m.record_result(value)?;"
+                    } else {
+                        ""
+                    };
+                    format!(
+                        "let value = m.ctx.gpr[{a}].wrapping_neg(); {record} m.ctx.gpr[{d}] = value;"
+                    )
+                }
                 31 if xo == 954 && b == 0 => {
                     let record = if w & 1 != 0 {
                         "m.record_result(value)?;"
@@ -389,6 +512,20 @@ pub fn emit_with_options(
                 30 if (w & 0x0000_ffff) == 0x20 => {
                     format!("m.ctx.gpr[{a}] = m.ctx.gpr[{d}] & 0xffff_ffff;")
                 }
+                // MD-form RLDICR, Rc=0. SH/ME each have a separately encoded
+                // high bit; all arithmetic here is explicitly 64-bit.
+                30 if w & 0x1d == 4 => {
+                    let shift = ((w >> 11) & 31) | ((w & 2) << 4);
+                    let end = ((w >> 6) & 31) | (w & 32);
+                    let mask = u64::MAX << (63 - end);
+                    if mask == u64::MAX {
+                        format!("m.ctx.gpr[{a}] = m.ctx.gpr[{d}].rotate_left({shift});")
+                    } else {
+                        format!(
+                            "m.ctx.gpr[{a}] = m.ctx.gpr[{d}].rotate_left({shift}) & 0x{mask:016x}_u64;"
+                        )
+                    }
+                }
                 18 => {
                     let disp = (((w & 0x03ff_fffc) as i32) << 6) >> 6;
                     let target = if w & 2 != 0 {
@@ -491,7 +628,15 @@ pub fn emit_with_options(
                 }
                 _ => return Err(error(pc, w)),
             };
+            let (reads, writes) =
+                effects::gprs(w).ok_or_else(|| format!("missing GPR effects at {pc:08x}"))?;
+            if reads != 0 {
+                writeln!(output, " m.require_known_gprs(0x{reads:08x})?;").unwrap();
+            }
             writeln!(output, " {line}").unwrap();
+            if writes != 0 {
+                writeln!(output, " m.mark_gprs_known(0x{writes:08x});").unwrap();
+            }
             layout.after(pc, &mut output);
         }
         layout.finish(&mut output);
@@ -570,6 +715,32 @@ mod tests {
             .unwrap_err()
             .contains("unresolved")
         );
+    }
+    #[test]
+    fn unsupported_processor_state_reservations_and_record_rotate_remain_rejected() {
+        // Synthetic single-instruction inputs, not game function bodies.
+        for word in [
+            0x7c6000a6_u32, // mfmsr r3
+            0x7c610164,     // mtmsrd r3,1
+            0x7c602028,     // lwarx r3,0,r4
+            0x7c60212d,     // stwcx. r3,0,r4
+            0x78640005,     // rldicr. r4,r3,0,0
+        ] {
+            let error = emit_with_options(
+                &word.to_be_bytes(),
+                0,
+                &[Function {
+                    address: 0,
+                    instructions: 1,
+                }],
+                &EmitOptions {
+                    allow_untranslated_edges: true,
+                    ..EmitOptions::default()
+                },
+            )
+            .unwrap_err();
+            assert!(error.contains("unsupported instruction"), "{error}");
+        }
     }
     #[test]
     fn reject_duplicate_overlapping_and_truncated_inventory() {

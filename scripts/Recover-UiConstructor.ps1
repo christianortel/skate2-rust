@@ -42,7 +42,11 @@ try {
     & $probePath execute-screenmanager $manager (Join-Path $OutputDirectory 'screenmanager.const') $managerReportPath
     if ($LASTEXITCODE -ne 1) { throw 'Expected a strict screen-manager initializer stop.' }
     $managerReport = Get-Content -LiteralPath $managerReportPath -Raw | ConvertFrom-Json -AsHashtable
-    if ($managerReport.status -ne 'blocked' -or $managerReport.constructor_complete -or $managerReport.renderer_submission -or $managerReport.instructions_attempted -ne 272 -or $managerReport.instructions_completed -ne 271 -or $managerReport.fault.offset -ne 5741 -or $managerReport.fault.message -ne 'APT operand stack underflow') { throw 'The helper initializer boundary changed; inspect the original bytes and stack convention before updating this checkpoint.' }
+    if ($managerReport.status -ne 'blocked' -or $managerReport.constructor_complete -or $managerReport.renderer_submission -or $managerReport.instructions_attempted -ne 287 -or $managerReport.instructions_completed -ne 285 -or $managerReport.fault.offset -ne 384 -or $managerReport.fault.message -ne 'unresolved NewObject class Array; original instance allocation is not implemented') { throw 'The helper constructor boundary changed; inspect the original bytes and host contract before updating this checkpoint.' }
+    $emptyPop = @($managerReport.events | Where-Object {$_.event -eq 'discard-stack-value' -and $_.offset -eq 5741 -and $_.removed -eq $false})
+    if ($emptyPop.Count -ne 1) { throw 'Missing original stack-floor Pop evidence.' }
+    $parentCall = @($managerReport.events | Where-Object {$_.event -eq 'native-call' -and $_.offset -eq 376 -and $_.name -eq 'MovieClip.constructor'})
+    if ($parentCall.Count -ne 1 -or $parentCall[0].arguments.Count -ne 0 -or $parentCall[0].this.name -ne 'inherited-prototype@0x4a6') { throw 'Missing original parent-constructor receiver evidence.' }
     Write-Host 'Verified four explicit display/region inputs stop at the original registration callback. No constructor completion or live renderer submission is claimed.'
-    Write-Host 'Verified the separate original helper stops at an empty-stack Pop in its second initializer; its root constructor and native registration are not reached.'
+    Write-Host 'Verified original zero-depth Pop and MovieClip parent-constructor rules. The helper stops at unimplemented Array instance allocation; native registration is not reached.'
 } finally { Pop-Location }

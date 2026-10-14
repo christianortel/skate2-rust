@@ -7,6 +7,14 @@ mod fixture {
 mod bounded {
     include!(concat!(env!("OUT_DIR"), "/bounded_aot.rs"));
 }
+#[allow(unused_imports, unused_variables)]
+mod native_blocks {
+    include!(concat!(env!("OUT_DIR"), "/native_blocks.rs"));
+}
+#[allow(unused_imports, unused_variables)]
+mod guards {
+    include!(concat!(env!("OUT_DIR"), "/guard_aot.rs"));
+}
 fn machine() -> Machine {
     let mut m = Machine::default();
     m.ctx.lr = 0x8003;
@@ -544,4 +552,206 @@ fn compiled_ctr_prediction_hints_and_combined_cr_conditions_preserve_branch_sema
         bounded::dispatch(&mut m, 0x1780),
         Err(Fault::UnsupportedBranchState)
     );
+}
+
+#[test]
+fn compiled_doubleword_rotate_decodes_split_shift_and_mask_fields_without_word_truncation() {
+    let mut m = machine();
+    m.ctx.gpr[3] = 0x01234567_89abcdef;
+    m.ctx.cr = 0x12345678;
+    m.ctx.xer = 0xa0000000;
+    bounded::dispatch(&mut m, 0x17d0).unwrap();
+    assert_eq!(m.ctx.gpr[3], 0x89abcdef_01234567);
+    assert_eq!((m.ctx.cr, m.ctx.xer), (0x12345678, 0xa0000000));
+    bounded::dispatch(&mut m, 0x17e0).unwrap();
+    assert_eq!(m.ctx.gpr[4], 0x80000000_00000000);
+    m.ctx.gpr[3] = 0x01234567_89abcdef;
+    bounded::dispatch(&mut m, 0x17f0).unwrap();
+    assert_eq!(m.ctx.gpr[4], 0x8091a2b3_00000000);
+}
+
+#[test]
+fn every_supported_gpr_operand_family_rejects_unknown_inputs_before_mutation() {
+    for &(entry, expected_reads) in guards::GUARDS {
+        for register in 0..32 {
+            let mut m = machine();
+            m.ctx.gpr.fill(0x2000);
+            m.invalidate_gpr(register, 0xdead0000);
+            let before = m.ctx.gpr;
+            let memory = m.memory.read::<16>(GuestAddr(0x2000), 1).unwrap();
+            let result = guards::dispatch(&mut m, entry);
+            let unknown = Fault::UnknownGpr {
+                register,
+                provenance_pc: 0xdead0000,
+            };
+            if expected_reads & (1 << register) != 0 {
+                assert_eq!(result, Err(unknown), "entry {entry:x}, r{register}");
+                assert_eq!(m.ctx.gpr, before);
+                assert_eq!(m.memory.read::<16>(GuestAddr(0x2000), 1).unwrap(), memory);
+                assert_eq!((m.ctx.cr, m.ctx.xer), (0, 0));
+                assert!(!m.gpr_known(register));
+            } else {
+                assert_ne!(
+                    result,
+                    Err(unknown),
+                    "unexpected read: entry {entry:x}, r{register}"
+                );
+            }
+        }
+    }
+}
+
+fn atomic_machine(value: u32) -> Machine {
+    let mut m = machine();
+    m.exclusive_single_thread = true;
+    m.ctx.gpr[5] = 0x2004;
+    m.ctx.gpr[7] = 0xfeedface; // Deliberately not an assumed MSR.
+    m.ctx.gpr[13] = 0x70090000;
+    m.ctx.cr = 0x12345678;
+    m.ctx.xer = 0xa0000000;
+    m.memory.store_u32(GuestAddr(0x2004), value).unwrap();
+    m
+}
+
+#[test]
+fn native_atomic_block_is_opt_in_indivisible_and_accounts_separately() {
+    for previous in [0, 1, 0x7fffffff, u32::MAX] {
+        let mut m = atomic_machine(previous);
+        native_blocks::dispatch(&mut m, 0x2000).unwrap();
+        let result = u64::from(previous) + 1;
+        assert_eq!((m.ctx.gpr[6], m.ctx.gpr[8]), (result, result));
+        assert_eq!(m.memory.load_u32(GuestAddr(0x2004)).unwrap(), result as u32);
+        assert_eq!(m.memory.load_u32(GuestAddr(0x2000)).unwrap(), 0);
+        assert_eq!(m.memory.load_u64(GuestAddr(0x2008)).unwrap(), 0);
+        assert_eq!((m.ctx.cr, m.ctx.xer), (0x32345678, 0xa0000000));
+        assert_eq!(m.gpr_unknown_origin(7), Some(0x2000));
+        assert_eq!(
+            m.ctx.gpr[7], 0xfeedface,
+            "unknown storage must not invent an MSR value"
+        );
+        assert_eq!(
+            m.instruction_budget,
+            1_000_000 - 2,
+            "only MR and BLR are instruction steps"
+        );
+        assert_eq!(m.native_block_budget, 100_000 - 1);
+        assert_eq!(m.reconstructed_blocks.len(), 1);
+        let record = &m.reconstructed_blocks[0];
+        assert_eq!(
+            (record.pc, record.address, record.previous, record.result),
+            (0x2000, GuestAddr(0x2004), previous, result)
+        );
+    }
+}
+
+#[test]
+fn unknown_saved_state_faults_when_used_and_known_overwrite_recovers_it() {
+    let mut m = atomic_machine(u32::MAX);
+    assert_eq!(
+        native_blocks::dispatch(&mut m, 0x2040),
+        Err(Fault::UnknownGpr {
+            register: 7,
+            provenance_pc: 0x2040
+        })
+    );
+    assert_eq!(m.memory.load_u32(GuestAddr(0x2004)).unwrap(), 0);
+    assert_eq!(m.ctx.gpr[8], 0);
+    assert_eq!(m.last_pc, Some(0x205c));
+    let mut m = atomic_machine(u32::MAX);
+    native_blocks::dispatch(&mut m, 0x2080).unwrap();
+    assert_eq!((m.ctx.gpr[7], m.ctx.gpr[8]), (42, 43));
+    assert!(m.gpr_known(7));
+    assert_eq!(m.gpr_unknown_origin(7), None);
+}
+
+#[test]
+fn native_block_rejections_leave_memory_registers_and_knowledge_unchanged() {
+    for variant in 0..6 {
+        let mut m = atomic_machine(0x12345678);
+        match variant {
+            0 => m.exclusive_single_thread = false,
+            1 => m.native_block_budget = 0,
+            2 => m.invalidate_gpr(5, 0x1110),
+            3 => m.invalidate_gpr(13, 0x1114),
+            4 => m.ctx.gpr[5] = 0x2001,
+            5 => m.ctx.gpr[5] = 0x3000,
+            _ => unreachable!(),
+        }
+        let registers = m.ctx.gpr;
+        let knowledge: Vec<_> = (0..32).map(|r| m.gpr_unknown_origin(r)).collect();
+        assert!(native_blocks::dispatch(&mut m, 0x2000).is_err());
+        assert_eq!(m.ctx.gpr, registers);
+        assert_eq!(
+            (0..32).map(|r| m.gpr_unknown_origin(r)).collect::<Vec<_>>(),
+            knowledge
+        );
+        assert_eq!(m.memory.load_u32(GuestAddr(0x2004)).unwrap(), 0x12345678);
+        assert_eq!((m.ctx.cr, m.ctx.xer), (0x12345678, 0xa0000000));
+        assert_eq!(m.instruction_budget, 1_000_000);
+        assert!(m.reconstructed_blocks.is_empty());
+    }
+}
+
+#[test]
+fn failed_output_instructions_do_not_turn_unknown_registers_known() {
+    // LDU r4,8(r3) requires a full eight-byte range before updating either register.
+    let mut m = machine();
+    m.ctx.gpr[3] = 0x2008;
+    m.invalidate_gpr(4, 0x9000);
+    assert_eq!(
+        native_blocks::dispatch(&mut m, 0x20c0),
+        Err(Fault::Unmapped {
+            address: GuestAddr(0x2010),
+            length: 8
+        })
+    );
+    assert_eq!(m.gpr_unknown_origin(4), Some(0x9000));
+    assert_eq!(m.ctx.gpr[3], 0x2008);
+    m.ctx.gpr[3] = 0x2000;
+    native_blocks::dispatch(&mut m, 0x20c0).unwrap();
+    assert!(m.gpr_known(4));
+    assert_eq!(m.ctx.gpr[3], 0x2008);
+}
+
+#[test]
+fn native_block_fallthrough_preserves_surrounding_translated_loop() {
+    let mut m = atomic_machine(u32::MAX);
+    native_blocks::dispatch(&mut m, 0x2200).unwrap();
+    assert_eq!(m.memory.load_u32(GuestAddr(0x2004)).unwrap(), 1);
+    assert_eq!(m.ctx.gpr[6], 1);
+    assert_eq!(m.reconstructed_blocks.len(), 2);
+    assert_eq!(m.ctx.ctr, 0);
+    assert_eq!(m.instruction_budget, 1_000_000 - 5); // li,mtctr,bdnz twice,blr
+    assert_eq!(m.gpr_unknown_origin(7), Some(0x2208));
+}
+
+#[test]
+fn compiled_negation_preserves_full_width_and_guards_ambiguous_record_result() {
+    for (input, expected) in [
+        (0, 0),
+        (1, u64::MAX),
+        (u64::MAX, 1),
+        (0x12345678_00000000, 0xedcba988_00000000),
+        (1_u64 << 63, 1_u64 << 63),
+    ] {
+        let mut m = machine();
+        m.ctx.gpr[3] = input;
+        m.ctx.cr = 0x12345678;
+        native_blocks::dispatch(&mut m, 0x20d0).unwrap();
+        assert_eq!(m.ctx.gpr[4], expected);
+        assert_eq!(m.ctx.cr, 0x12345678);
+    }
+    let mut m = machine();
+    m.ctx.gpr[3] = 1;
+    m.ctx.cr = 0x12345678;
+    m.ctx.xer = 0x80000000;
+    native_blocks::dispatch(&mut m, 0x20e0).unwrap();
+    assert_eq!((m.ctx.gpr[4], m.ctx.cr), (u64::MAX, 0x92345678));
+    m.ctx.gpr[3] = 1_u64 << 63;
+    m.invalidate_gpr(4, 0x9000);
+    assert_eq!(
+        native_blocks::dispatch(&mut m, 0x20e0),
+        Err(Fault::UnsupportedIntegerState)
+    );
+    assert!(!m.gpr_known(4));
 }

@@ -9,9 +9,21 @@ fn x_form(d: u32, a: u32, b: u32, xo: u32, record: bool) -> u32 {
 fn rotate(op: u32, source: u32, target: u32, shift: u32, begin: u32, end: u32) -> u32 {
     (op << 26) | (source << 21) | (target << 16) | (shift << 11) | (begin << 6) | (end << 1)
 }
+fn rotate_doubleword(source: u32, target: u32, shift: u32, end: u32) -> u32 {
+    (30 << 26)
+        | (source << 21)
+        | (target << 16)
+        | ((shift & 31) << 11)
+        | ((end & 31) << 6)
+        | (end & 32)
+        | 4
+        | ((shift & 32) >> 4)
+}
 fn main() {
     println!("cargo:rerun-if-changed=src/lib.rs");
     println!("cargo:rerun-if-changed=src/control.rs");
+    println!("cargo:rerun-if-changed=src/effects.rs");
+    println!("cargo:rerun-if-changed=src/native_block.rs");
     println!("cargo:rerun-if-changed=build.rs");
     let programs: &[(u32, &[u32])] = &[
         (0x1000, &[0x7c6803a6, 0x4e800020]), // mtlr r3; blr
@@ -69,6 +81,7 @@ fn main() {
             external_targets: &[0x1200],
             excluded_ranges: &[],
             allow_untranslated_edges: false,
+            native_atomic_blocks: &[],
         },
     )
     .expect("synthetic test instructions must translate");
@@ -76,6 +89,9 @@ fn main() {
         std::path::PathBuf::from(std::env::var_os("OUT_DIR").expect("Cargo output directory"));
     std::fs::write(out.join("synthetic_aot.rs"), source).expect("write synthetic AOT fixture");
     let bounded: &[(u32, &[u32])] = &[
+        (0x17d0, &[rotate_doubleword(3, 3, 32, 63), 0x4e800020]),
+        (0x17e0, &[rotate_doubleword(3, 4, 0, 0), 0x4e800020]),
+        (0x17f0, &[rotate_doubleword(3, 4, 63, 31), 0x4e800020]),
         (0x17c0, &[rotate(20, 4, 4, 8, 16, 23), 0x4e800020]),
         (0x16a0, &[x_form(5, 3, 4, 459, false), 0x4e800020]),
         (0x16b0, &[x_form(5, 3, 4, 235, true), 0x4e800020]),
@@ -169,8 +185,168 @@ fn main() {
             external_targets: &[],
             excluded_ranges: &[(0x1508, 0x1510), (0x1528, 0x1530), (0x1544, 0x1548)],
             allow_untranslated_edges: true,
+            native_atomic_blocks: &[],
         },
     )
     .expect("bounded synthetic control flow must translate");
     std::fs::write(out.join("bounded_aot.rs"), source).expect("write bounded AOT fixture");
+    let atomic = [
+        x_form(7, 0, 0, 83, false),   // mfmsr r7
+        x_form(13, 1, 0, 178, false), // mtmsrd r13,1
+        x_form(6, 0, 5, 20, false),   // lwarx r6,0,r5
+        (14 << 26) | (6 << 21) | (6 << 16) | 1,
+        x_form(6, 0, 5, 150, true), // stwcx. r6,0,r5
+        x_form(7, 1, 0, 178, false),
+        0x4082ffe8,
+    ];
+    let mut image = vec![0; 0x240];
+    let mut functions = Vec::new();
+    for (address, tail) in [
+        (0x2000, vec![x_form(6, 8, 6, 444, false), 0x4e800020]),
+        (
+            0x2040,
+            vec![(14 << 26) | (8 << 21) | (7 << 16) | 1, 0x4e800020],
+        ),
+        (
+            0x2080,
+            vec![
+                (14 << 26) | (7 << 21) | 42,
+                (14 << 26) | (8 << 21) | (7 << 16) | 1,
+                0x4e800020,
+            ],
+        ),
+    ] {
+        let words: Vec<_> = atomic.iter().copied().chain(tail).collect();
+        for (i, word) in words.iter().enumerate() {
+            let offset = (address - 0x2000) as usize + i * 4;
+            image[offset..offset + 4].copy_from_slice(&word.to_be_bytes());
+        }
+        functions.push(emitter::Function {
+            address,
+            instructions: words.len(),
+        });
+    }
+    image[0xc0..0xc4].copy_from_slice(&0xe8830009_u32.to_be_bytes()); // ldu r4,8(r3)
+    image[0xc4..0xc8].copy_from_slice(&0x4e800020_u32.to_be_bytes());
+    functions.push(emitter::Function {
+        address: 0x20c0,
+        instructions: 2,
+    });
+    for (offset, word) in [
+        (0xd0, x_form(4, 3, 0, 104, false)),
+        (0xd4, 0x4e800020),
+        (0xe0, x_form(4, 3, 0, 104, true)),
+        (0xe4, 0x4e800020),
+    ] {
+        image[offset..offset + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    for address in [0x20d0, 0x20e0] {
+        functions.push(emitter::Function {
+            address,
+            instructions: 2,
+        });
+    }
+    let loop_words: Vec<_> = [0x38800002, 0x7c8903a6]
+        .into_iter()
+        .chain(atomic)
+        .chain([0x4200ffe4, 0x4e800020])
+        .collect();
+    for (i, word) in loop_words.iter().enumerate() {
+        image[0x200 + i * 4..0x204 + i * 4].copy_from_slice(&word.to_be_bytes());
+    }
+    functions.push(emitter::Function {
+        address: 0x2200,
+        instructions: loop_words.len(),
+    });
+    let source = emitter::emit_with_options(
+        &image,
+        0x2000,
+        &functions,
+        &emitter::EmitOptions {
+            allow_untranslated_edges: true,
+            native_atomic_blocks: &[0x2000, 0x2040, 0x2080, 0x2208],
+            ..emitter::EmitOptions::default()
+        },
+    )
+    .expect("verified synthetic native blocks must translate");
+    std::fs::write(out.join("native_blocks.rs"), source).expect("write native block fixture");
+
+    // Independent operand expectations for every accepted GPR-producing or
+    // GPR-consuming opcode family, including zero-base effective addresses.
+    let rd = 1 << 9;
+    let ra = 1 << 5;
+    let rb = 1 << 7;
+    let d_form = |op: u32, d: u32, a: u32| (op << 26) | (d << 21) | (a << 16);
+    let mut guards = Vec::<(u32, u32)>::new();
+    for op in [3, 10, 11] {
+        guards.push((d_form(op, 0, 5), ra));
+    }
+    for op in [8, 12, 13, 14, 15] {
+        guards.push((d_form(op, 9, 5), ra));
+    }
+    guards.push((rotate(20, 9, 5, 1, 8, 20), rd | ra));
+    guards.push((rotate(21, 9, 5, 1, 8, 20), rd));
+    for op in [24, 25, 26, 28] {
+        guards.push((d_form(op, 9, 5) | 1, rd));
+    }
+    guards.push((rotate_doubleword(9, 5, 32, 63), rd));
+    for op in [32, 34, 35, 40, 48, 52] {
+        guards.push((d_form(op, 9, 5), ra));
+    }
+    for op in [36, 37, 38, 39, 44] {
+        guards.push((d_form(op, 9, 5), ra | rd));
+    }
+    for low in [0, 1] {
+        guards.push((d_form(58, 9, 5) | low, ra));
+        guards.push((d_form(62, 9, 5) | low, ra | rd));
+    }
+    for xo in [235, 459, 266, 40] {
+        guards.push((x_form(9, 5, 7, xo, false), ra | rb));
+    }
+    for xo in [954, 26] {
+        guards.push((x_form(9, 5, 0, xo, false), rd));
+    }
+    guards.push((x_form(9, 5, 7, 824, false), rd));
+    guards.push((x_form(9, 5, 7, 23, false), ra | rb));
+    for xo in [24, 28, 60, 316, 444] {
+        guards.push((x_form(9, 5, 7, xo, false), rd | rb));
+    }
+    guards.push((x_form(9, 5, 0, 202, false), ra));
+    guards.push((x_form(9, 5, 0, 104, false), ra));
+    guards.push((x_form(9, 5, 7, 151, false), rd | ra | rb));
+    for xo in [278, 246, 6] {
+        guards.push((x_form(0, 5, 7, xo, false), ra | rb));
+    }
+    for xo in [0, 32] {
+        guards.push((x_form(0, 5, 7, xo, false), ra | rb));
+    }
+    for spr in [8, 9] {
+        guards.push((x_form(9, spr, 0, 467, false), rd));
+    }
+    guards.push((
+        (4 << 26) | (9 << 21) | (5 << 16) | (7 << 11) | (28 << 4) | 3,
+        ra | rb,
+    ));
+    // RA=0 ignores r0; RB=0 is an actual register input.
+    guards.push((x_form(9, 0, 7, 23, false), rb));
+    guards.push((x_form(9, 5, 0, 23, false), ra | 1));
+    guards.push((d_form(32, 9, 0), 0));
+    let mut image = vec![0; guards.len() * 16];
+    let mut functions = Vec::new();
+    let mut expectations = String::from("pub const GUARDS:&[(u32,u32)] = &[\n");
+    for (i, (word, reads)) in guards.iter().enumerate() {
+        let address = 0x3000 + i as u32 * 16;
+        image[i * 16..i * 16 + 4].copy_from_slice(&word.to_be_bytes());
+        image[i * 16 + 4..i * 16 + 8].copy_from_slice(&0x4e800020_u32.to_be_bytes());
+        functions.push(emitter::Function {
+            address,
+            instructions: 2,
+        });
+        expectations.push_str(&format!("(0x{address:x},0x{reads:x}),\n"));
+    }
+    expectations.push_str("];\n");
+    let mut source =
+        emitter::emit(&image, 0x3000, &functions).expect("operand guard fixtures must translate");
+    source.push_str(&expectations);
+    std::fs::write(out.join("guard_aot.rs"), source).expect("write operand guard fixture");
 }

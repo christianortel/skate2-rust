@@ -20,6 +20,8 @@ pub enum Fault {
     UnsupportedBranchState,
     UnsupportedIntegerState,
     GuestTrap { pc: u32, word: u32 },
+    UnknownGpr { register: usize, provenance_pc: u32 },
+    NativeReconstructionUnavailable { pc: u32 },
 }
 
 impl std::fmt::Display for Fault {
@@ -211,6 +213,16 @@ impl Default for Context {
     }
 }
 
+/// Audited native operation, distinct from execution of original instructions.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReconstructedBlock {
+    pub pc: u32,
+    pub kind: &'static str,
+    pub address: GuestAddr,
+    pub previous: u32,
+    pub result: u64,
+}
+
 pub struct Machine {
     pub ctx: Context,
     pub memory: GuestMemory,
@@ -218,6 +230,12 @@ pub struct Machine {
     pub call_budget: usize,
     pub instruction_budget: usize,
     pub last_pc: Option<u32>,
+    /// Explicit contract: no concurrent guest thread, interrupt callback, or
+    /// device can observe or mutate this Machine during a native operation.
+    pub exclusive_single_thread: bool,
+    pub native_block_budget: usize,
+    pub reconstructed_blocks: Vec<ReconstructedBlock>,
+    unknown_gprs: [Option<u32>; 32],
 }
 impl Default for Machine {
     fn default() -> Self {
@@ -228,10 +246,98 @@ impl Default for Machine {
             call_budget: 64,
             instruction_budget: 1_000_000,
             last_pc: None,
+            exclusive_single_thread: false,
+            native_block_budget: 100_000,
+            reconstructed_blocks: Vec::new(),
+            unknown_gprs: [None; 32],
         }
     }
 }
 impl Machine {
+    pub fn gpr_known(&self, index: usize) -> bool {
+        self.unknown_gprs[index].is_none()
+    }
+    pub fn gpr_unknown_origin(&self, index: usize) -> Option<u32> {
+        self.unknown_gprs[index]
+    }
+    /// The underlying numeric slot is retained only as inaccessible storage;
+    /// neither generated code nor evidence writers may treat it as a value.
+    pub fn invalidate_gpr(&mut self, index: usize, provenance_pc: u32) {
+        self.unknown_gprs[index] = Some(provenance_pc);
+    }
+    pub fn require_known_gprs(&self, mask: u32) -> Result<(), Fault> {
+        for register in 0..32 {
+            if mask & (1 << register) != 0
+                && let Some(provenance_pc) = self.unknown_gprs[register]
+            {
+                return Err(Fault::UnknownGpr {
+                    register,
+                    provenance_pc,
+                });
+            }
+        }
+        Ok(())
+    }
+    /// Call only after the instruction/service successfully writes a known value.
+    pub fn mark_gprs_known(&mut self, mask: u32) {
+        for register in 0..32 {
+            if mask & (1 << register) != 0 {
+                self.unknown_gprs[register] = None;
+            }
+        }
+    }
+    /// Reconstruct only the emitter-verified seven-word atomic increment idiom.
+    /// This does not implement MSR, interrupts, reservations, or conditional
+    /// stores. Exclusive ownership makes the checked BE read/update indivisible
+    /// in this explicit single-thread contract. The saved MSR remains unknown.
+    pub fn reconstruct_atomic_increment(
+        &mut self,
+        pc: u32,
+        address_register: usize,
+        result_register: usize,
+        saved_state_register: usize,
+        disable_register: usize,
+    ) -> Result<(), Fault> {
+        self.last_pc = Some(pc);
+        let registers = [
+            address_register,
+            result_register,
+            saved_state_register,
+            disable_register,
+        ];
+        if !self.exclusive_single_thread
+            || self.native_block_budget == 0
+            || result_register == 0
+            || registers.iter().any(|&r| r >= 32)
+            || registers
+                .iter()
+                .enumerate()
+                .any(|(i, r)| registers[..i].contains(r))
+        {
+            return Err(Fault::NativeReconstructionUnavailable { pc });
+        }
+        self.require_known_gprs((1 << address_register) | (1 << disable_register))?;
+        let address = GuestAddr(self.ctx.gpr[address_register] as u32);
+        let previous = self.memory.load_u32(address)?;
+        let result = u64::from(previous) + 1;
+        self.reconstructed_blocks
+            .try_reserve(1)
+            .map_err(|_| Fault::InvalidMapping)?;
+        self.memory.store_u32(address, result as u32)?;
+        self.ctx.gpr[result_register] = result;
+        self.mark_gprs_known(1 << result_register);
+        self.invalidate_gpr(saved_state_register, pc);
+        self.ctx.cr = (self.ctx.cr & 0x0fff_ffff) | (2 | ((self.ctx.xer >> 31) & 1)) << 28;
+        self.native_block_budget -= 1;
+        self.reconstructed_blocks.push(ReconstructedBlock {
+            pc,
+            kind: "exclusive_word_increment",
+            address,
+            previous,
+            result,
+        });
+        Ok(())
+    }
     /// The emitted native statement sequence calls this for bounded execution
     /// and fault attribution. No guest word is fetched or decoded here.
     pub fn step(&mut self, pc: u32) -> Result<(), Fault> {
@@ -448,6 +554,23 @@ pub fn exact_fadds(a: f64, b: f64, fpscr: u32) -> Result<f64, Fault> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn reconstruction_rejects_zero_result_register_even_when_called_directly() {
+        let mut m = Machine {
+            exclusive_single_thread: true,
+            ..Machine::default()
+        };
+        m.ctx.gpr[5] = 0x2000;
+        m.memory
+            .map(GuestAddr(0x2000), 8_u32.to_be_bytes().to_vec())
+            .unwrap();
+        assert_eq!(
+            m.reconstruct_atomic_increment(0x3000, 5, 0, 7, 13),
+            Err(Fault::NativeReconstructionUnavailable { pc: 0x3000 })
+        );
+        assert_eq!(m.memory.load_u32(GuestAddr(0x2000)).unwrap(), 8);
+        assert!(m.reconstructed_blocks.is_empty());
+    }
     #[test]
     fn trap_options_compare_signed_and_unsigned_words_with_sign_extended_immediate() {
         let m = Machine::default();

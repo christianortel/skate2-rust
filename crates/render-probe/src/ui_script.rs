@@ -56,6 +56,9 @@ struct Object {
     function_target: Option<usize>,
     super_constructor: Option<usize>,
     external_callable: Option<String>,
+    native_callable: Option<&'static str>,
+    constructing: bool,
+    apt_prototype: bool,
 }
 struct Frame {
     this: Value,
@@ -107,6 +110,9 @@ impl Machine {
             function_target: None,
             super_constructor: None,
             external_callable: None,
+            native_callable: None,
+            constructing: false,
+            apt_prototype: false,
         });
         Ok(id)
     }
@@ -176,6 +182,22 @@ impl Machine {
     fn native(&mut self, name: &str, this: Value, args: Vec<Value>) -> Result<Value> {
         self.events.push(json!({"offset":self.offset,"event":"native-call","name":name,"this":self.describe(&this),"arguments":args.iter().map(|v|self.describe(v)).collect::<Vec<_>>() }));
         match name {
+            "MovieClip.constructor" if args.is_empty() => {
+                let prototype = this.object()?;
+                if !self.objects[prototype].apt_prototype {
+                    return Err("MovieClip parent receiver is not a recovered AptPrototype".into());
+                }
+                let constructor = self.objects[prototype]
+                    .super_constructor
+                    .ok_or("MovieClip parent call requires its recovered prototype receiver")?;
+                if self.objects[constructor].native_callable != Some("MovieClip.constructor") {
+                    return Err("MovieClip parent receiver has a different superclass".into());
+                }
+                // Original callback 0x824FDF00 only loads [0x82D9BD48], the
+                // same type-3 singleton used by PushUndefined (0x8281C088).
+                // Instance allocation belongs to NewObject, not this callback.
+                Ok(Value::Undefined)
+            }
             "MovieClip.stop" if args.is_empty() && self.objects[this.object()?].movie => {
                 self.set(&this, "__playing".into(), Value::Bool(false))?;
                 Ok(Value::Undefined)
@@ -220,6 +242,9 @@ impl Machine {
                 ))
             }
             Value::Object(id) => {
+                if let Some(name) = self.objects[id].native_callable {
+                    return self.native(name, this, args);
+                }
                 if let Some(name) = self.objects[id].external_callable.clone() {
                     return self.invoke(Value::External(name), this, args, target, depth);
                 }
@@ -263,11 +288,24 @@ impl Machine {
                     let superclass = self.objects[id]
                         .super_constructor
                         .ok_or("preloaded super has no recovered inheritance")?;
+                    let prototype = self.get(&Value::Object(id), "prototype")?.object()?;
+                    let instance = frame.this.object()?;
+                    if !self.objects[instance].constructing
+                        || self.objects[instance].prototype != Some(prototype)
+                        || self.objects[prototype].super_constructor != Some(superclass)
+                        || !self.objects[prototype].apt_prototype
+                    {
+                        return Err(
+                            "super preload outside verified NewObject constructor scope".into()
+                        );
+                    }
+                    // Original super lookup returns the child AptPrototype;
+                    // CallMethod resolves its +28 superclass constructor.
                     *frame
                         .registers
                         .get_mut(register)
                         .ok_or("super preload register outside function")? =
-                        Value::Object(superclass);
+                        Value::Object(prototype);
                     register += 1;
                 }
                 if flags & 0x100 != 0 {
@@ -394,7 +432,19 @@ impl Machine {
                         .ok_or("write register outside function")? = value;
                 }
                 "Pop" => {
-                    frame.pop()?;
+                    // Original dispatch 82813E90 records the entry stack depth
+                    // at +100; opcode 17's handler 828157D0 only pops above it.
+                    // The isolated initializer starts at absolute depth zero.
+                    // Nested entry depths (and depth-one deferred releases)
+                    // need original caller state before tolerating an empty Pop.
+                    if frame.stack.is_empty() && depth != 0 {
+                        return Err(
+                            "empty Pop in nested frame requires original absolute stack depth"
+                                .into(),
+                        );
+                    }
+                    let removed = frame.stack.pop().is_some();
+                    self.events.push(json!({"offset":self.offset,"event":"discard-stack-value","removed":removed,"local_stack_floor":0,"original_handler":"0x828157D0"}));
                 }
                 "Not" => {
                     let value = frame.pop()?;
@@ -463,7 +513,23 @@ impl Machine {
                     let direct = matches!(&name, Value::Undefined)
                         || matches!(&name,Value::String(v) if v.is_empty());
                     let (function, receiver) = if direct {
-                        (this, frame.this.clone())
+                        if let Value::Object(id) = &this
+                            && self.objects[*id].apt_prototype
+                            && let Some(parent) = self.objects[*id].super_constructor
+                        {
+                            // Original undefined-name/type-20 CallMethod uses
+                            // the prototype operand as the native receiver.
+                            if self.objects[parent].native_callable != Some("MovieClip.constructor")
+                                && self.objects[parent].external_callable.is_none()
+                            {
+                                return Err(
+                                    "script superclass receiver binding is unresolved".into()
+                                );
+                            }
+                            (Value::Object(parent), this)
+                        } else {
+                            (this, frame.this.clone())
+                        }
                     } else {
                         (self.get(&this, &name.name()?)?, this)
                     };
@@ -494,10 +560,17 @@ impl Machine {
                     let name = frame.pop()?.name()?;
                     let args = frame.arguments()?;
                     let function = self.variable(frame, &name)?;
+                    if !matches!(function, Value::Object(_)) {
+                        return Err(format!(
+                            "unresolved NewObject class {name}; original instance allocation is not implemented"
+                        ));
+                    }
                     let prototype = self.get(&function, "prototype")?.object()?;
                     let id = self.alloc(format!("instance:{name}"), false)?;
                     self.objects[id].prototype = Some(prototype);
+                    self.objects[id].constructing = true;
                     self.invoke(function, Value::Object(id), args, frame.target, depth)?;
+                    self.objects[id].constructing = false;
                     frame.stack.push(Value::Object(id));
                 }
                 "Extends" => {
@@ -512,6 +585,8 @@ impl Machine {
                     let prototype =
                         self.alloc(format!("inherited-prototype@{:#x}", self.offset), false)?;
                     self.objects[prototype].prototype = Some(inherited);
+                    self.objects[prototype].apt_prototype = true;
+                    self.objects[prototype].super_constructor = Some(superclass);
                     self.objects[prototype]
                         .fields
                         .insert("__constructor__".into(), Value::Object(superclass));
@@ -707,7 +782,7 @@ fn execute_movie(
         let constructor = machine.alloc("MovieClip".into(), false)?;
         let prototype = machine.alloc("MovieClip.prototype".into(), false)?;
         machine.objects[prototype].strict_missing = true;
-        machine.objects[constructor].external_callable = Some("MovieClip.constructor".into());
+        machine.objects[constructor].native_callable = Some("MovieClip.constructor");
         machine.objects[constructor]
             .fields
             .insert("prototype".into(), Value::Object(prototype));
@@ -802,6 +877,31 @@ mod tests {
         assert_eq!(m.variable(&frame(target), "x").unwrap(), Value::Bool(true));
     }
     #[test]
+    fn original_pop_stops_at_action_floor_without_inventing_values() {
+        let mut m = machine();
+        let mut f = frame(0);
+        let body = json!({"end_offset":4,"instructions":[{"offset":0,"operation":"Pop"},{"offset":1,"operation":"PushTrue"},{"offset":2,"operation":"Pop"},{"offset":3,"operation":"Pop"}]});
+        assert_eq!(m.execute(&body, &mut f, 0).unwrap(), Value::Undefined);
+        assert!(f.stack.is_empty());
+        assert_eq!(m.completed, 4);
+        assert_eq!(
+            m.events
+                .iter()
+                .map(|v| v["removed"].as_bool().unwrap())
+                .collect::<Vec<_>>(),
+            vec![false, true, false]
+        );
+        assert!(
+            f.pop().is_err(),
+            "operand-consuming operations remain strict"
+        );
+        assert!(
+            m.execute(&body, &mut f, 1)
+                .unwrap_err()
+                .contains("original absolute stack depth")
+        );
+    }
+    #[test]
     fn skipped_dictionary_and_function_capture_fail_closed() {
         let mut m = machine();
         let body = json!({"initial_dictionary_indices":[0],"end_offset":4,"instructions":[
@@ -874,13 +974,87 @@ mod tests {
             .unwrap();
         assert_eq!(m.objects[proto].prototype, Some(base_proto));
         assert_eq!(m.objects[child].super_constructor, Some(base));
+        let instance = m.alloc("instance:derived".into(), false).unwrap();
+        m.objects[instance].prototype = Some(proto);
         assert!(
-            m.invoke(Value::Object(child), Value::Object(child), vec![], 0, 0)
+            m.invoke(Value::Object(child), Value::Object(instance), vec![], 0, 0)
+                .unwrap_err()
+                .contains("outside verified NewObject constructor scope")
+        );
+        m.objects[instance].constructing = true;
+        assert!(
+            m.invoke(Value::Object(child), Value::Object(instance), vec![], 0, 0)
                 .unwrap_err()
                 .contains("MovieClip.constructor")
         );
         assert_eq!(m.offset, 14);
         assert_eq!(m.events.last().unwrap()["continued"], false);
+        assert_eq!(m.events.last().unwrap()["this"]["object"], proto);
+
+        m.objects[base].external_callable = None;
+        m.objects[base].native_callable = Some("MovieClip.constructor");
+        m.call_stack.clear();
+        m.objects[0]
+            .fields
+            .insert("derived".into(), Value::Object(child));
+        let objects_before = m.objects.len();
+        let mut f = frame(0);
+        f.stack = vec![Value::Number(0.), Value::String("derived".into())];
+        m.execute(
+            &json!({"end_offset":21,"instructions":[{"offset":20,"operation":"NewObject"}]}),
+            &mut f,
+            0,
+        )
+        .unwrap();
+        let result = f.pop().unwrap().object().unwrap();
+        assert_eq!(m.objects.len(), objects_before + 1);
+        assert!(!m.objects[result].constructing);
+        assert!(!m.objects[result].movie);
+        assert_eq!(m.objects[result].prototype, Some(proto));
+        let parent = m
+            .events
+            .iter()
+            .rev()
+            .find(|event| event["name"] == "MovieClip.constructor")
+            .unwrap();
+        assert_eq!(parent["this"]["object"], proto);
+        assert_eq!(parent["arguments"], json!([]));
+    }
+    #[test]
+    fn movieclip_parent_contract_rejects_unverified_receivers_and_arguments() {
+        let mut m = machine();
+        let receiver = m.alloc("ordinary object".into(), false).unwrap();
+        assert!(
+            m.native("MovieClip.constructor", Value::Object(receiver), vec![])
+                .is_err()
+        );
+        let constructor = m.alloc("other class".into(), false).unwrap();
+        m.objects[receiver].super_constructor = Some(constructor);
+        assert!(
+            m.native("MovieClip.constructor", Value::Object(receiver), vec![])
+                .is_err()
+        );
+        m.objects[constructor].native_callable = Some("MovieClip.constructor");
+        assert!(
+            m.native("MovieClip.constructor", Value::Object(receiver), vec![])
+                .is_err()
+        );
+        m.objects[receiver].apt_prototype = true;
+        assert!(
+            m.native(
+                "MovieClip.constructor",
+                Value::Object(receiver),
+                vec![Value::Null]
+            )
+            .is_err()
+        );
+        assert_eq!(
+            m.native("MovieClip.constructor", Value::Object(receiver), vec![])
+                .unwrap(),
+            Value::Undefined
+        );
+        assert!(m.objects[receiver].fields.is_empty());
+        assert_eq!(m.objects.len(), 2);
     }
     #[test]
     fn unsupported_coercions_and_scope_writes_fail_closed() {

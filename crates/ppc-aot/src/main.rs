@@ -13,6 +13,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut options = EmitOptions::default();
     let mut external = Vec::new();
     let mut excluded = Vec::new();
+    let mut native_atomic = Vec::new();
     for arg in &args[5..] {
         if arg == "--bounded" {
             options.allow_untranslated_edges = true;
@@ -21,12 +22,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         } else if let Some(value) = arg.strip_prefix("--exclude=") {
             let (a, b) = value.split_once(':').ok_or("exclude must be START:END")?;
             excluded.push((hex(a)?, hex(b)?));
+        } else if let Some(value) = arg.strip_prefix("--native-atomic=") {
+            native_atomic.push(hex(value)?);
         } else {
             return Err(format!("unknown option {arg}").into());
         }
     }
     options.external_targets = &external;
     options.excluded_ranges = &excluded;
+    options.native_atomic_blocks = &native_atomic;
     let output = private_output::prepare(&std::env::current_dir()?, Path::new(&args[4]), "rs")?;
     let image = std::fs::read(&args[1])?;
     let base = hex(&args[2])?;
