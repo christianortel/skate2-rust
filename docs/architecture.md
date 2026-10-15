@@ -18,7 +18,7 @@ Use a mixed strategy: preserve understood original control flow through ahead-of
 | `ppc-runtime` | Guest register/layout semantics and explicit checked 32-bit memory | Sparse memory and bounded scalar/FP/vector/call slice |
 | Game module | Translated/recovered Skate 2 gameplay, physics, animation, campaign and replay | Private bounded startup and earlier six-function regression slice; no completed boot |
 | Importer | Revision checks, read-only source, validated copies, useful errors | Rust XEX verifier, direct AES/LZX extractor, inventory, staged importer, mapped-image inspector |
-| Platform services | Narrow time/thread/file/input/audio/config/save/lifecycle adapters | Reached header/privilege, reservation/commit, thread-query, TLS and uncontended critical-section behavior; unsupported forms fault |
+| Platform services | Narrow time/thread/file/input/audio/config/save/lifecycle adapters | Reached header/privilege, reservation/commit, thread-query, TLS, clock, counted strings, critical sections and title-owned synchronization objects; unsupported forms fault |
 | Renderer | Owned game-level meshes/materials/textures/constants and ordered native passes | Partial original UI asset pass on Windows Vulkan/DX12; not connected to game startup |
 | Launcher / game settings | Controller-friendly setup, import, display/input/audio settings, errors | Planned; no launcher masquerading as a game |
 | Networking | Private host/join, transport, replication, authority, version compatibility | Investigation and acceptance plan only |
@@ -26,6 +26,12 @@ Use a mixed strategy: preserve understood original control flow through ahead-of
 Render packets must describe verified game content. Windows Vulkan is the first graphics lane, with DX12 also exercised by the current probe. Optional wgpu 30.0 provides native GPU access for the recovered UI workload. Linux/Android graphics validation follows the working Windows game. Broader renderer selection remains subject to fidelity and measured cost; no performance advantage has been established.
 
 Platform adapters must not expose host pointers to persistent or guest data. Use fixed-width serialization with specified byte order; reject out-of-range offsets. Simulation updates, rendered frames and presentations need distinct counters. Do not alter physics or trick timing as a quality setting. Settings for internal resolution, shadows, reflections, post-processing, AA and residency need separately measured costs.
+
+The startup synchronization adapter owns Rust mutex/semaphore state and opaque title handles. It records creation, reopening, recursive acquisition, release and handle destruction. These are native runtime objects in the title's namespace, not borrowed emulator objects or host-pointer values. This stage requires exclusive execution of one title thread. Contention, APC delivery, scheduled waits, other object namespaces and last-handle closure of an owned mutex still stop explicitly. Their future implementation needs actual scheduling and object-lifetime work; successful immediate acquisition cannot establish that coverage.
+
+The counted ANSI boundary writes the console's eight-byte, big-endian descriptor while retaining the source pointer. The normal length and source-aliasing contract is corroborated by Microsoft's [RtlInitAnsiString documentation](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-rtlinitansistring); the console layout comes from the pinned reference and original caller. It supports terminated lengths through 65,534 bytes; oversized strings fault because desktop and reference console implementations disagree on overflow behavior. Critical sections retain the reached 28-byte console layout, including the packed spin count. The sparse thread last-error word is written by translated game code before the first read on the reached constructor path. Original-console differential validation remains outstanding.
+
+Schema 4 startup evidence records native object identities, live handles, counts/ownership and the completed transition history alongside guest memory and source hashes. The report comparator requires equal schema versions and compares this state, including objects already closed. Older frozen reports remain unchanged.
 
 ## Application state and player workflow
 

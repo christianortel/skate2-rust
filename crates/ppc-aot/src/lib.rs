@@ -19,6 +19,8 @@ pub struct EmitOptions<'a> {
     /// Explicit starts of exact seven-word native atomic-increment blocks.
     /// Generic MSR/reservation opcodes remain unsupported.
     pub native_atomic_blocks: &'a [u32],
+    /// Separate exact six-word exchange idiom; never selected by increment opt-in.
+    pub native_exchange_blocks: &'a [u32],
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -92,9 +94,19 @@ pub fn emit_with_options(
         }
         intervals.push((u64::from(f.address), end));
     }
-    let mut native_blocks = BTreeMap::new();
-    for &pc in options.native_atomic_blocks {
-        let end = u64::from(pc) + native_block::WORDS as u64 * 4;
+    let mut native_blocks: BTreeMap<u32, native_block::Operation> = BTreeMap::new();
+    for (pc, exchange) in options
+        .native_atomic_blocks
+        .iter()
+        .map(|&pc| (pc, false))
+        .chain(options.native_exchange_blocks.iter().map(|&pc| (pc, true)))
+    {
+        let size = if exchange {
+            native_block::EXCHANGE_WORDS
+        } else {
+            native_block::WORDS
+        } * 4;
+        let end = u64::from(pc) + size as u64;
         if !options.allow_untranslated_edges
             || pc % 4 != 0
             || end > 1_u64 << 32
@@ -107,9 +119,9 @@ pub fn emit_with_options(
                 .excluded_ranges
                 .iter()
                 .any(|&(a, b)| u64::from(pc) < u64::from(b) && end > u64::from(a))
-            || native_blocks
-                .keys()
-                .any(|&a| u64::from(pc) < u64::from(a) + 28 && end > u64::from(a))
+            || native_blocks.iter().any(|(&a, block)| {
+                u64::from(pc) < u64::from(a) + block.words() as u64 * 4 && end > u64::from(a)
+            })
         {
             return Err(format!("invalid native block inventory at {pc:08x}"));
         }
@@ -120,7 +132,7 @@ pub fn emit_with_options(
             .get(
                 offset
                     ..offset
-                        .checked_add(28)
+                        .checked_add(size)
                         .ok_or("native block range overflow")?,
             )
             .ok_or("native block outside mapped image")?;
@@ -130,14 +142,18 @@ pub fn emit_with_options(
             .iter()
             .map(|b| u32::from_be_bytes(*b))
             .collect();
-        let block = native_block::atomic_increment(&words)
-            .ok_or_else(|| format!("native atomic pattern mismatch at {pc:08x}"))?;
+        let block = if exchange {
+            native_block::atomic_exchange(&words).map(native_block::Operation::Exchange)
+        } else {
+            native_block::atomic_increment(&words).map(native_block::Operation::Increment)
+        }
+        .ok_or_else(|| format!("native atomic pattern mismatch at {pc:08x}"))?;
         native_blocks.insert(pc, block);
     }
     let interior = |pc: u32| {
         native_blocks
-            .keys()
-            .any(|&a| pc > a && u64::from(pc) < u64::from(a) + 28)
+            .iter()
+            .any(|(&a, block)| pc > a && u64::from(pc) < u64::from(a) + block.words() as u64 * 4)
     };
     if starts.iter().chain(&external).any(|&pc| interior(pc)) {
         return Err("declared target inside native reconstruction".into());
@@ -230,12 +246,11 @@ pub fn emit_with_options(
         // Treat the verified operation as one fallthrough native block while
         // constructing control flow. Original words are retained for evidence.
         let mut layout_words = words.clone();
-        for &pc in native_blocks
-            .keys()
-            .filter(|&&pc| pc >= f.address && u64::from(pc) < u64::from(f.address) + length as u64)
-        {
+        for (&pc, block) in native_blocks.iter().filter(|&(&pc, _)| {
+            pc >= f.address && u64::from(pc) < u64::from(f.address) + length as u64
+        }) {
             let i = ((pc - f.address) / 4) as usize;
-            layout_words[i..i + native_block::WORDS].fill(0x60000000);
+            layout_words[i..i + block.words()].fill(0x60000000);
         }
         let layout = if options.allow_untranslated_edges {
             control::Layout::bounded(f.address, &layout_words, &relevant)?
@@ -259,17 +274,12 @@ pub fn emit_with_options(
             terminated = false;
             layout.before(pc, &mut output);
             if let Some(block) = native_blocks.get(&pc) {
-                writeln!(output, " // Audited native reconstruction at {pc:08x}: seven original words; no original-instruction steps.").unwrap();
-                for (j, word) in words[i..i + native_block::WORDS].iter().enumerate() {
+                writeln!(output, " // Audited native reconstruction at {pc:08x}: {} original words; no original-instruction steps.",block.words()).unwrap();
+                for (j, word) in words[i..i + block.words()].iter().enumerate() {
                     writeln!(output, " // {:08x}: {word:08x}", pc + j as u32 * 4).unwrap();
                 }
-                writeln!(
-                    output,
-                    " m.reconstruct_atomic_increment(0x{pc:08x},{},{},{},{})?;",
-                    block.address, block.result, block.saved, block.disable
-                )
-                .unwrap();
-                layout.after(pc + 24, &mut output);
+                writeln!(output, " {}", block.statement(pc)).unwrap();
+                layout.after(pc + (block.words() as u32 - 1) * 4, &mut output);
                 continue;
             }
             let d = ((w >> 21) & 31) as usize;

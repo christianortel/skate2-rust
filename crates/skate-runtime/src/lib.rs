@@ -2,11 +2,14 @@
 //! No host instruction interpreter or compatibility runtime is used.
 #![forbid(unsafe_code)]
 
+mod counted_strings;
+mod named_objects;
 mod synchronization;
 mod time;
 mod tls;
 mod virtual_memory;
 
+pub use named_objects::NamedObjectsSnapshot;
 use ppc_runtime::{Fault, GuestAddr, Machine, Services};
 use serde::Serialize;
 use skate_import::{
@@ -68,6 +71,7 @@ pub struct NativeKernel {
     header_size: u32,
     virtual_memory: virtual_memory::NativeVirtualMemory,
     tls: tls::NativeTls,
+    named_objects: named_objects::NativeNamedObjects,
     pub calls: Vec<ServiceCall>,
 }
 
@@ -137,6 +141,10 @@ impl BootState {
             ),
             (GuestAddr(layout.processor_control + 0x150), vec![0; 4]),
             (GuestAddr(layout.initial_thread + 0x73), vec![1]),
+            // Storage for the title thread's last-error word. On the reached
+            // path translated SetLastError writes this before GetLastError
+            // observes it; this allocation does not establish an initial API value.
+            (GuestAddr(layout.initial_thread + 0x160), vec![0; 4]),
             // The runtime owns one title-thread identity. It is an opaque
             // guest ID, independent of the object address and host thread ID.
             (
@@ -183,6 +191,7 @@ impl BootState {
                 layout.initial_thread,
                 layout.tls + loader.tls.data_size,
             )?,
+            named_objects: named_objects::NativeNamedObjects::new(layout.initial_thread),
             calls: Vec::new(),
         };
         Ok(Self {
@@ -195,6 +204,10 @@ impl BootState {
 }
 
 impl NativeKernel {
+    /// Owned native title objects and their completed transition audit.
+    pub fn named_objects_snapshot(&self) -> NamedObjectsSnapshot {
+        self.named_objects.snapshot()
+    }
     /// Actual XEX optional-header semantics. Absence is a genuine NULL result;
     /// malformed or foreign headers fail rather than fabricating metadata.
     fn image_header_field(
@@ -270,16 +283,26 @@ impl Services for NativeKernel {
         // contract may remain unknown without fabricating values in evidence.
         let required = match (library.as_str(), ordinal) {
             ("xboxkrnl.exe", 132 | 302 | 404) => 1 << 3,
-            ("xboxkrnl.exe", 299) => (1 << 3) | (1 << 4),
+            ("xboxkrnl.exe", 299 | 300 | 303) => (1 << 3) | (1 << 4),
             ("xboxkrnl.exe", 204) => 0b1_1111 << 3,
             ("xboxkrnl.exe", 102 | 338) => 1 << 13,
             ("xboxkrnl.exe", 293 | 304 | 339 | 340) => (1 << 3) | (1 << 13),
             ("xboxkrnl.exe", 341) => (1 << 3) | (1 << 4) | (1 << 13),
+            ("xboxkrnl.exe", 207) => 1 << 3,
+            ("xboxkrnl.exe", 212) => (0b111 << 3) | (1 << 13),
+            ("xboxkrnl.exe", 213) => 0b1111 << 3,
+            ("xboxkrnl.exe", 242) => (0b11 << 3) | (1 << 13),
+            ("xboxkrnl.exe", 243) => 0b111 << 3,
+            ("xboxkrnl.exe", 253) => (0b1111 << 3) | (1 << 13),
             _ => return Err(Fault::ServiceUnavailable { target }),
         };
         machine.require_known_gprs(required)?;
         let arguments = std::array::from_fn(|i| machine.ctx.gpr[3 + i] as u32);
         let result = match (library.as_str(), ordinal) {
+            ("xboxkrnl.exe", 207 | 212 | 213 | 242 | 243 | 253) => Some(
+                self.named_objects
+                    .service(machine, ordinal, arguments, target)?,
+            ),
             ("xboxkrnl.exe", 132) => {
                 let value = time::query_system_time(machine, arguments[0], target)?;
                 self.calls.last_mut().expect("call recorded").outputs.push(
@@ -315,10 +338,20 @@ impl Services for NativeKernel {
             ("xboxkrnl.exe", 299) => {
                 Some(self.image_header_field(machine, arguments[0], arguments[1], target)?)
             }
+            ("xboxkrnl.exe", 300) => {
+                counted_strings::initialize_ansi(machine, arguments[0], arguments[1], target)?;
+                None
+            }
             ("xboxkrnl.exe", 302) => {
                 synchronization::initialize_critical_section(machine, arguments[0])?;
                 None
             }
+            ("xboxkrnl.exe", 303) => Some(synchronization::initialize_critical_section_with_spin(
+                machine,
+                arguments[0],
+                arguments[1],
+                target,
+            )?),
             ("xboxkrnl.exe", 304) => {
                 synchronization::leave_critical_section(machine, arguments[0], target)?;
                 None
@@ -364,11 +397,13 @@ mod tests {
                 (0x2020, ("xboxkrnl.exe".into(), 302)),
                 (0x2030, ("xboxkrnl.exe".into(), 404)),
                 (0x2040, ("xboxkrnl.exe".into(), 132)),
+                (0x2050, ("xboxkrnl.exe".into(), 300)),
             ]),
             header_address: 0x1000,
             header_size: 128,
             virtual_memory: Default::default(),
             tls: tls::NativeTls::new(64, 0x4000, 0x5000).unwrap(),
+            named_objects: named_objects::NativeNamedObjects::new(0x4000),
             calls: Vec::new(),
         };
         (machine, kernel)
@@ -456,6 +491,122 @@ mod tests {
         assert!(kernel.call(&mut machine, 0x2040).is_err());
         assert!(!kernel.calls[1].completed);
         assert!(kernel.calls[1].outputs.is_empty());
+    }
+
+    #[test]
+    fn counted_ansi_service_is_void_and_requires_only_its_two_inputs() {
+        let (mut machine, mut kernel) = fixture();
+        machine.memory.map(GuestAddr(0x3000), vec![0; 8]).unwrap();
+        machine
+            .memory
+            .map(GuestAddr(0x4000), b"Name\0".to_vec())
+            .unwrap();
+        machine.ctx.gpr[3] = 0x3000;
+        machine.ctx.gpr[4] = 0x4000;
+        machine.invalidate_gpr(5, 0x9000);
+        kernel.call(&mut machine, 0x2050).unwrap();
+        assert_eq!(machine.ctx.gpr[3], 0x3000);
+        assert_eq!(kernel.calls[0].result, None);
+        assert!(kernel.calls[0].completed);
+        assert!(!machine.gpr_known(5));
+        assert_eq!(
+            machine.memory.read::<8>(GuestAddr(0x3000), 4).unwrap(),
+            [0, 4, 0, 5, 0, 0, 0x40, 0]
+        );
+        machine.invalidate_gpr(4, 0x9004);
+        assert!(matches!(
+            kernel.call(&mut machine, 0x2050),
+            Err(Fault::UnknownGpr {
+                register: 4,
+                provenance_pc: 0x9004
+            })
+        ));
+        assert!(!kernel.calls[1].completed);
+    }
+
+    #[test]
+    fn named_services_dispatch_real_count_transitions_and_reject_unknown_inputs() {
+        let (mut machine, mut kernel) = fixture();
+        machine.exclusive_single_thread = true;
+        machine
+            .memory
+            .map(GuestAddr(0x3000), vec![0xa5; 8])
+            .unwrap();
+        machine
+            .memory
+            .map(GuestAddr(0x6100), 0x4000_u32.to_be_bytes().to_vec())
+            .unwrap();
+        machine.memory.map(GuestAddr(0x6150), vec![0; 4]).unwrap();
+        machine.memory.map(GuestAddr(0x4073), vec![1]).unwrap();
+        machine.ctx.gpr[13] = 0x6000;
+        for (target, ordinal) in [(0x2060, 213), (0x2070, 243), (0x2080, 253), (0x2090, 207)] {
+            kernel
+                .imports
+                .insert(target, ("xboxkrnl.exe".into(), ordinal));
+        }
+        machine.ctx.gpr[3..7].copy_from_slice(&[0x3000, 0, 0, 10]);
+        machine.invalidate_gpr(6, 0x9000);
+        assert!(kernel.call(&mut machine, 0x2060).is_err());
+        assert!(kernel.named_objects_snapshot().objects.is_empty());
+        assert_eq!(
+            machine.memory.load_u32(GuestAddr(0x3000)).unwrap(),
+            0xa5a5_a5a5
+        );
+        assert!(!kernel.calls[0].completed);
+        machine.mark_gprs_known(1 << 6);
+        machine.invalidate_gpr(7, 0x9004);
+        kernel.call(&mut machine, 0x2060).unwrap();
+        let handle = machine.memory.load_u32(GuestAddr(0x3000)).unwrap();
+        assert_eq!(kernel.calls[1].result, Some(0));
+        machine.ctx.gpr[3..6].copy_from_slice(&[u64::from(handle), 3, 0x3004]);
+        machine.invalidate_gpr(6, 0x9008);
+        kernel.call(&mut machine, 0x2070).unwrap();
+        assert_eq!(machine.memory.load_u32(GuestAddr(0x3004)).unwrap(), 0);
+        assert!(!machine.gpr_known(6));
+        machine.ctx.gpr[3..7].copy_from_slice(&[u64::from(handle), 1, 0, 0]);
+        machine.mark_gprs_known(1 << 6);
+        kernel.call(&mut machine, 0x2080).unwrap();
+        assert_eq!(
+            kernel.named_objects_snapshot().objects[0].state,
+            named_objects::ObjectState::Semaphore {
+                count: 2,
+                maximum: 10
+            }
+        );
+        machine.ctx.gpr[3] = u64::from(handle);
+        kernel.call(&mut machine, 0x2090).unwrap();
+        let state = kernel.named_objects_snapshot();
+        assert!(state.objects.is_empty() && state.handles.is_empty());
+        assert_eq!(
+            state
+                .transitions
+                .iter()
+                .map(|t| t.operation)
+                .collect::<Vec<_>>(),
+            ["create", "release", "acquire", "close"]
+        );
+        assert!(state.transitions[3].destroyed);
+        assert!(!machine.gpr_known(7));
+        // The closed handle plus a previous-count output has unverified console
+        // failure effects. It must stop, without a fabricated completed result.
+        machine
+            .memory
+            .store_u32(GuestAddr(0x3004), 0xa5a5_a5a5)
+            .unwrap();
+        machine.ctx.gpr[3..6].copy_from_slice(&[u64::from(handle), 1, 0x3004]);
+        assert_eq!(
+            kernel.call(&mut machine, 0x2070),
+            Err(Fault::ServiceUnavailable { target: 0x2070 })
+        );
+        assert_eq!(kernel.named_objects_snapshot(), state);
+        assert_eq!(
+            machine.memory.load_u32(GuestAddr(0x3004)).unwrap(),
+            0xa5a5_a5a5
+        );
+        let failed = kernel.calls.last().unwrap();
+        assert!(!failed.completed);
+        assert_eq!(failed.result, None);
+        assert_eq!(machine.ctx.gpr[3], u64::from(handle));
     }
 
     #[test]

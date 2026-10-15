@@ -2,7 +2,7 @@
 //! Unknown operations and host services stop execution without a dummy result.
 use crate::{Result, sha256, ui_actions::inspect_actions, ui_assets::UiScene};
 use serde_json::{Value as Json, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Debug, PartialEq)]
 enum Value {
@@ -59,6 +59,12 @@ struct Object {
     native_callable: Option<&'static str>,
     constructing: bool,
     apt_prototype: bool,
+    array: Option<Vec<Value>>,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CallKind {
+    Method,
+    Constructor,
 }
 struct Frame {
     this: Value,
@@ -113,6 +119,7 @@ impl Machine {
             native_callable: None,
             constructing: false,
             apt_prototype: false,
+            array: None,
         });
         Ok(id)
     }
@@ -137,6 +144,14 @@ impl Machine {
         }
         let mut id = object.object()?;
         for _ in 0..64 {
+            if let Some(elements) = &self.objects[id].array {
+                return if name == "length" {
+                    // AptArray getter 827FE290, wordlist id 1: load +40.
+                    Ok(Some(Value::Number(elements.len() as f64)))
+                } else {
+                    Err(format!("unimplemented Array property {name}"))
+                };
+            }
             if let Some(value) = self.objects[id].fields.get(name) {
                 return Ok(Some(value.clone()));
             }
@@ -156,6 +171,9 @@ impl Machine {
     }
     fn set(&mut self, object: &Value, name: String, value: Value) -> Result<()> {
         let id = object.object()?;
+        if self.objects[id].array.is_some() {
+            return Err(format!("unimplemented Array property write {name}"));
+        }
         if self.objects[id].fields.len() >= 4096 && !self.objects[id].fields.contains_key(&name) {
             return Err("APT property budget exceeded".into());
         }
@@ -182,6 +200,13 @@ impl Machine {
     fn native(&mut self, name: &str, this: Value, args: Vec<Value>) -> Result<Value> {
         self.events.push(json!({"offset":self.offset,"event":"native-call","name":name,"this":self.describe(&this),"arguments":args.iter().map(|v|self.describe(v)).collect::<Vec<_>>() }));
         match name {
+            "Array.constructor"
+                if args.is_empty() && self.objects[this.object()?].array.is_some() =>
+            {
+                // Same pure type-3 singleton callback 824FDF00 as MovieClip.
+                // 82812E40 already allocated the type-14 instance separately.
+                Ok(Value::Undefined)
+            }
             "MovieClip.constructor" if args.is_empty() => {
                 let prototype = this.object()?;
                 if !self.objects[prototype].apt_prototype {
@@ -205,6 +230,9 @@ impl Machine {
             "Game.IsHighDef" if args.is_empty() => Ok(Value::Bool(self.high_def)),
             "ASSetPropFlags" if args.len() == 3 => {
                 let id = args[0].object()?;
+                if self.objects[id].array.is_some() {
+                    return Err("Array property flags are unresolved".into());
+                }
                 let Value::Number(set) = args[2] else {
                     return Err("unsupported ASSetPropFlags flags".into());
                 };
@@ -229,6 +257,7 @@ impl Machine {
         args: Vec<Value>,
         target: usize,
         depth: usize,
+        kind: CallKind,
     ) -> Result<Value> {
         if depth > 16 {
             return Err("APT call depth exceeded".into());
@@ -246,7 +275,7 @@ impl Machine {
                     return self.native(name, this, args);
                 }
                 if let Some(name) = self.objects[id].external_callable.clone() {
-                    return self.invoke(Value::External(name), this, args, target, depth);
+                    return self.invoke(Value::External(name), this, args, target, depth, kind);
                 }
                 if self.objects[id].function_target != Some(target) {
                     return Err("cross-movie function scope is unresolved".into());
@@ -290,7 +319,8 @@ impl Machine {
                         .ok_or("preloaded super has no recovered inheritance")?;
                     let prototype = self.get(&Value::Object(id), "prototype")?.object()?;
                     let instance = frame.this.object()?;
-                    if !self.objects[instance].constructing
+                    if kind != CallKind::Constructor
+                        || !self.objects[instance].constructing
                         || self.objects[instance].prototype != Some(prototype)
                         || self.objects[prototype].super_constructor != Some(superclass)
                         || !self.objects[prototype].apt_prototype
@@ -486,7 +516,8 @@ impl Machine {
                         return Err("function dictionary capture differs from executed pool".into());
                     }
                     if depth != 0 || !frame.locals.is_empty() {
-                        return Err("nested/lexical function capture is unresolved".into());
+                        verify_closed_wrapper(ins)?;
+                        self.events.push(json!({"offset":self.offset,"event":"verified-closed-wrapper","capture":"global-and-parameter-registers-only","body_executed":false}));
                     }
                     let id = self.alloc(format!("function@{:#x}", self.offset), false)?;
                     let prototype = self.alloc(format!("prototype@{:#x}", self.offset), false)?;
@@ -533,7 +564,14 @@ impl Machine {
                     } else {
                         (self.get(&this, &name.name()?)?, this)
                     };
-                    let result = self.invoke(function, receiver, args, frame.target, depth)?;
+                    let result = self.invoke(
+                        function,
+                        receiver,
+                        args,
+                        frame.target,
+                        depth,
+                        CallKind::Method,
+                    )?;
                     if op == "CallMethod" {
                         frame.stack.push(result);
                     }
@@ -551,6 +589,7 @@ impl Machine {
                         args,
                         frame.target,
                         depth,
+                        CallKind::Method,
                     )?;
                     if op == "CallFunction" {
                         frame.stack.push(result);
@@ -565,11 +604,35 @@ impl Machine {
                             "unresolved NewObject class {name}; original instance allocation is not implemented"
                         ));
                     }
+                    let class = function.object()?;
+                    let array = name == "Array";
+                    if array
+                        && (self.objects[class].native_callable != Some("Array.constructor")
+                            || !args.is_empty())
+                    {
+                        return Err(
+                            "only the recovered zero-argument Array binding is supported".into(),
+                        );
+                    }
+                    if !array && self.objects[class].native_callable == Some("Array.constructor") {
+                        return Err("aliased Array construction is unresolved".into());
+                    }
                     let prototype = self.get(&function, "prototype")?.object()?;
                     let id = self.alloc(format!("instance:{name}"), false)?;
                     self.objects[id].prototype = Some(prototype);
+                    if array {
+                        self.objects[id].array = Some(Vec::new());
+                        self.events.push(json!({"offset":self.offset,"event":"allocate-array","object":id,"apt_type":14,"length":0,"original_capacity":0,"original_buffer_null":true,"original_constructor":"0x827FDC00"}));
+                    }
                     self.objects[id].constructing = true;
-                    self.invoke(function, Value::Object(id), args, frame.target, depth)?;
+                    self.invoke(
+                        function,
+                        Value::Object(id),
+                        args,
+                        frame.target,
+                        depth,
+                        CallKind::Constructor,
+                    )?;
                     self.objects[id].constructing = false;
                     frame.stack.push(Value::Object(id));
                 }
@@ -616,6 +679,9 @@ impl Machine {
                 "Delete" => {
                     let name = frame.pop()?.name()?;
                     let target = frame.pop()?.object()?;
+                    if self.objects[target].array.is_some() {
+                        return Err("Array property deletion is unresolved".into());
+                    }
                     if self.objects[target].flags.get(&name).copied().unwrap_or(0) & 2 != 0 {
                         frame.stack.push(Value::Bool(false));
                     } else {
@@ -629,6 +695,103 @@ impl Machine {
         }
         Ok(Value::Undefined)
     }
+}
+/// Prove that a nested function cannot observe an omitted lexical environment.
+/// The recovered wrappers are straight-line, anonymous functions using only the
+/// preloaded global and explicit parameter registers. Named method calls require
+/// an explicit receiver; the undefined-name form can read implicit `this`.
+fn verify_closed_wrapper(function: &Json) -> Result<()> {
+    if string(function, "operation")? != "DefineFunction2"
+        || !string(function, "name")?.is_empty()
+        || number(function, "flags")? != 0x12a
+    {
+        return Err("nested function has unresolved lexical/preload scope".into());
+    }
+    let count = number(function, "register_count")?;
+    if !(1..=256).contains(&count) {
+        return Err("closed wrapper register count outside budget".into());
+    }
+    let mut registers = BTreeSet::from([1]);
+    for parameter in function["parameters"]
+        .as_array()
+        .ok_or("missing parameters")?
+    {
+        let register = number(parameter, "register")?;
+        if register < 2 || register > count || !registers.insert(register) {
+            return Err("closed wrapper parameter aliases a preload or another parameter".into());
+        }
+    }
+    let mut stack: Vec<Option<Value>> = vec![];
+    let pop = |stack: &mut Vec<Option<Value>>| {
+        stack
+            .pop()
+            .ok_or_else(|| "closed wrapper stack underflow".to_string())
+    };
+    let instructions = function["body"]["instructions"]
+        .as_array()
+        .ok_or("missing instructions")?;
+    for (index, ins) in instructions.iter().enumerate() {
+        let op = string(ins, "operation")?;
+        match op {
+            "PushRegister" => {
+                if !registers.contains(&number(ins, "value")?) {
+                    return Err("closed wrapper reads an unproven register".into());
+                }
+                stack.push(None);
+            }
+            "PushZero" => stack.push(Some(Value::Number(0.))),
+            "PushOne" => stack.push(Some(Value::Number(1.))),
+            "PushByte" | "PushWord" => {
+                stack.push(Some(Value::Number(number(ins, "value")? as f64)))
+            }
+            "DictionaryPush" => stack.push(Some(constant(&ins["value"])?)),
+            "Equals2" => {
+                pop(&mut stack)?;
+                pop(&mut stack)?;
+                stack.push(None);
+            }
+            "DictionaryGetMember" => {
+                constant(&ins["value"])?.name()?;
+                pop(&mut stack)?;
+                stack.push(None);
+            }
+            "CallMethod" | "DictionaryCallMethodPop" => {
+                let name = if op == "CallMethod" {
+                    pop(&mut stack)?.ok_or("closed wrapper method name is not statically known")?
+                } else {
+                    constant(&ins["value"])?
+                };
+                if !matches!(name, Value::String(ref value) if !value.is_empty()) {
+                    return Err("closed wrapper call could read implicit this".into());
+                }
+                pop(&mut stack)?; // Explicit receiver, independent of captured locals.
+                let Some(Value::Number(arguments)) = pop(&mut stack)? else {
+                    return Err("closed wrapper argument count is not statically known".into());
+                };
+                if !(0. ..=256.).contains(&arguments) || arguments.fract() != 0. {
+                    return Err("closed wrapper argument count outside budget".into());
+                }
+                for _ in 0..arguments as usize {
+                    pop(&mut stack)?;
+                }
+                if op == "CallMethod" {
+                    stack.push(None);
+                }
+            }
+            "Return" if index + 1 == instructions.len() => {
+                pop(&mut stack)?;
+            }
+            _ => {
+                return Err(format!(
+                    "nested function operation {op} has unproven capture independence"
+                ));
+            }
+        }
+    }
+    if !stack.is_empty() {
+        return Err("closed wrapper leaves unresolved operand state".into());
+    }
+    Ok(())
 }
 fn equals(lhs: &Value, rhs: &Value) -> Result<bool> {
     use Value::*;
@@ -789,6 +952,16 @@ fn execute_movie(
         machine.objects[global]
             .fields
             .insert("MovieClip".into(), Value::Object(constructor));
+        let constructor = machine.alloc("Array".into(), false)?;
+        let prototype = machine.alloc("Array.prototype".into(), false)?;
+        machine.objects[prototype].strict_missing = true;
+        machine.objects[constructor].native_callable = Some("Array.constructor");
+        machine.objects[constructor]
+            .fields
+            .insert("prototype".into(), Value::Object(prototype));
+        machine.objects[global]
+            .fields
+            .insert("Array".into(), Value::Object(constructor));
     }
     let root = machine.root;
     let mut frame = Frame {
@@ -831,7 +1004,7 @@ fn execute_movie(
             break;
         }
     }
-    let objects:Vec<_>=machine.objects.iter().enumerate().map(|(id,o)|json!({"id":id,"name":o.name,"prototype":o.prototype,"fields":o.fields.iter().map(|(k,v)|(k,machine.describe(v))).collect::<BTreeMap<_,_>>(),"flags":o.flags})).collect();
+    let objects:Vec<_>=machine.objects.iter().enumerate().map(|(id,o)|json!({"id":id,"name":o.name,"prototype":o.prototype,"fields":o.fields.iter().map(|(k,v)|(k,machine.describe(v))).collect::<BTreeMap<_,_>>(),"flags":o.flags,"array":o.array.as_ref().map(|elements|json!({"apt_type":14,"length":elements.len(),"elements":elements.iter().map(|value|machine.describe(value)).collect::<Vec<_>>() }))})).collect();
     Ok(
         json!({"format":"skate2-bounded-apt-execution-v1","profile":if display_inputs.is_some(){"legal-screen"}else{"screen-manager"},"status":if fault.is_some(){"blocked"}else{"completed-bounded-script"},"apt_sha256":sha256(apt),"const_sha256":sha256(constants),"inputs":display_inputs.map(|(hd,pal)|json!({"high_def":hd,"pal":pal})),"fault":fault,"source_blocks":source,"instructions_attempted":machine.steps,"instructions_completed":machine.completed,"trace":machine.trace,"events":machine.events,"objects":objects,"constructor_complete":fault.is_none(),"renderer_submission":false,"original_runtime_parity":false,"full_game_boot":false,"limitation":"APT game-script subset only. Original lifecycle/host state is unresolved; unsupported methods stop without a dummy result. No blocked state is sent to a renderer."}),
     )
@@ -862,6 +1035,167 @@ mod tests {
             registers: vec![],
             stack: vec![],
         }
+    }
+    #[test]
+    fn zero_argument_arrays_have_distinct_identity_and_strict_storage() {
+        let mut m = machine();
+        m.alloc("global".into(), false).unwrap();
+        let class = m.alloc("Array".into(), false).unwrap();
+        let prototype = m.alloc("Array.prototype".into(), false).unwrap();
+        m.objects[class].native_callable = Some("Array.constructor");
+        m.objects[class]
+            .fields
+            .insert("prototype".into(), Value::Object(prototype));
+        m.objects[0]
+            .fields
+            .insert("Array".into(), Value::Object(class));
+        let body = json!({"end_offset":1,"instructions":[{"offset":0,"operation":"NewObject"}]});
+        let mut ids = vec![];
+        for _ in 0..2 {
+            let mut f = frame(0);
+            f.stack = vec![Value::Number(0.), Value::String("Array".into())];
+            m.execute(&body, &mut f, 0).unwrap();
+            let value = f.pop().unwrap();
+            let id = value.object().unwrap();
+            ids.push(id);
+            assert_eq!(m.objects[id].array, Some(vec![]));
+            assert_eq!(m.objects[id].prototype, Some(prototype));
+            assert_eq!(m.get(&value, "length").unwrap(), Value::Number(0.));
+            for name in ["0", "push", "unknown"] {
+                assert!(m.get(&value, name).unwrap_err().contains("Array property"));
+            }
+            assert!(m.set(&value, "0".into(), Value::Bool(true)).is_err());
+            assert!(m.set(&value, "length".into(), Value::Number(1.)).is_err());
+            let mut delete_frame = frame(0);
+            delete_frame.stack = vec![value, Value::String("length".into())];
+            assert!(
+                m.execute(
+                    &json!({"instructions":[{"offset":1,"operation":"Delete"}]}),
+                    &mut delete_frame,
+                    0
+                )
+                .is_err()
+            );
+            assert!(m.objects[id].fields.is_empty());
+        }
+        assert_ne!(ids[0], ids[1]);
+        let before = m.objects.len();
+        let mut f = frame(0);
+        f.stack = vec![
+            Value::Number(3.),
+            Value::Number(1.),
+            Value::String("Array".into()),
+        ];
+        assert!(
+            m.execute(&body, &mut f, 0)
+                .unwrap_err()
+                .contains("zero-argument")
+        );
+        assert_eq!(m.objects.len(), before);
+        m.objects[0]
+            .fields
+            .insert("Alias".into(), Value::Object(class));
+        f.stack = vec![Value::Number(0.), Value::String("Alias".into())];
+        assert!(
+            m.execute(&body, &mut f, 0)
+                .unwrap_err()
+                .contains("aliased Array")
+        );
+        assert_eq!(m.objects.len(), before);
+    }
+    fn closed_wrapper() -> Json {
+        json!({"offset":10,"operation":"DefineFunction2","name":"","register_count":3,"flags":0x12a,"parameters":[{"name":"arg","register":2}],"body":{"initial_dictionary_indices":[0,1],"end_offset":18,"instructions":[
+            {"offset":11,"operation":"PushRegister","value":2},
+            {"offset":12,"operation":"PushOne"},
+            {"offset":13,"operation":"PushRegister","value":1},
+            {"offset":14,"operation":"DictionaryGetMember","dictionary_index":0,"constant_index":0,"value":"Service"},
+            {"offset":15,"operation":"DictionaryPush","dictionary_index":1,"constant_index":1,"value":"method"},
+            {"offset":16,"operation":"CallMethod"},
+            {"offset":17,"operation":"Return"}]}})
+    }
+    #[test]
+    fn closed_nested_wrapper_uses_only_explicit_registers_and_receiver() {
+        let wrapper = closed_wrapper();
+        verify_closed_wrapper(&wrapper).unwrap();
+        let mut m = machine();
+        m.alloc("global".into(), false).unwrap();
+        let service = m.alloc("service".into(), false).unwrap();
+        m.objects[service]
+            .fields
+            .insert("method".into(), Value::External("Service.method".into()));
+        m.objects[0]
+            .fields
+            .insert("Service".into(), Value::Object(service));
+        let mut f = frame(0);
+        f.locals.insert("capture".into(), Value::Bool(true));
+        m.execute(
+            &json!({"initial_dictionary_indices":[0,1],"instructions":[wrapper]}),
+            &mut f,
+            1,
+        )
+        .unwrap();
+        let function = f.pop().unwrap();
+        assert!(
+            m.invoke(
+                function,
+                Value::Null,
+                vec![Value::Number(7.)],
+                0,
+                0,
+                CallKind::Method
+            )
+            .unwrap_err()
+            .contains("Service.method")
+        );
+        let call = m.events.last().unwrap();
+        assert_eq!(call["arguments"], json!([7.]));
+        assert_eq!(call["this"]["object"], service);
+        assert_eq!(call["continued"], false);
+    }
+    #[test]
+    fn nested_scope_and_implicit_this_reads_are_rejected_before_definition() {
+        for operation in [
+            "PushThis",
+            "PushThisVariable",
+            "GetVariable",
+            "DefineLocal",
+            "StoreRegister",
+            "Branch",
+            "DefineFunction2",
+            "CallFunction",
+        ] {
+            let mut wrapper = closed_wrapper();
+            wrapper["body"]["instructions"][0]["operation"] = json!(operation);
+            assert!(verify_closed_wrapper(&wrapper).is_err(), "{operation}");
+        }
+        for register in [0, 3, 99] {
+            let mut wrapper = closed_wrapper();
+            wrapper["body"]["instructions"][0]["value"] = json!(register);
+            assert!(verify_closed_wrapper(&wrapper).is_err());
+        }
+        for register in [0, 1, 99] {
+            let mut wrapper = closed_wrapper();
+            wrapper["parameters"][0]["register"] = json!(register);
+            assert!(verify_closed_wrapper(&wrapper).is_err());
+        }
+        let mut wrapper = closed_wrapper();
+        wrapper["body"]["instructions"][4]["value"] = json!("");
+        assert!(
+            verify_closed_wrapper(&wrapper)
+                .unwrap_err()
+                .contains("implicit this")
+        );
+        let mut m = machine();
+        let mut f = frame(0);
+        assert!(
+            m.execute(
+                &json!({"initial_dictionary_indices":[0,1],"instructions":[wrapper]}),
+                &mut f,
+                1
+            )
+            .is_err()
+        );
+        assert!(m.objects.is_empty());
     }
     #[test]
     fn undefined_target_binding_does_not_fall_back_to_global() {
@@ -977,15 +1311,41 @@ mod tests {
         let instance = m.alloc("instance:derived".into(), false).unwrap();
         m.objects[instance].prototype = Some(proto);
         assert!(
-            m.invoke(Value::Object(child), Value::Object(instance), vec![], 0, 0)
-                .unwrap_err()
-                .contains("outside verified NewObject constructor scope")
+            m.invoke(
+                Value::Object(child),
+                Value::Object(instance),
+                vec![],
+                0,
+                0,
+                CallKind::Method
+            )
+            .unwrap_err()
+            .contains("outside verified NewObject constructor scope")
         );
         m.objects[instance].constructing = true;
         assert!(
-            m.invoke(Value::Object(child), Value::Object(instance), vec![], 0, 0)
-                .unwrap_err()
-                .contains("MovieClip.constructor")
+            m.invoke(
+                Value::Object(child),
+                Value::Object(instance),
+                vec![],
+                0,
+                0,
+                CallKind::Method
+            )
+            .unwrap_err()
+            .contains("outside verified NewObject constructor scope")
+        );
+        assert!(
+            m.invoke(
+                Value::Object(child),
+                Value::Object(instance),
+                vec![],
+                0,
+                0,
+                CallKind::Constructor
+            )
+            .unwrap_err()
+            .contains("MovieClip.constructor")
         );
         assert_eq!(m.offset, 14);
         assert_eq!(m.events.last().unwrap()["continued"], false);
@@ -1089,9 +1449,16 @@ mod tests {
         m.objects[id].function_target = Some(0);
         m.objects[id].function = Some(json!({"register_count":0,"flags":297}));
         assert!(
-            m.invoke(Value::Object(id), Value::Object(id), vec![], 0, 0)
-                .unwrap_err()
-                .contains("preload register")
+            m.invoke(
+                Value::Object(id),
+                Value::Object(id),
+                vec![],
+                0,
+                0,
+                CallKind::Method
+            )
+            .unwrap_err()
+            .contains("preload register")
         );
         m.objects[id].strict_missing = true;
         assert!(

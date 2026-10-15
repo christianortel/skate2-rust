@@ -20,9 +20,10 @@ if (!$reportPath.StartsWith($bootPrefix, [StringComparison]::OrdinalIgnoreCase))
     throw 'The execution report must be inside private/boot.'
 }
 $state = Get-Content -LiteralPath $reportPath -Raw | ConvertFrom-Json
-if ($state.schema_version -ne 3 -or !$state.native_execution -or $state.host_os -ne 'windows') {
-    throw 'A schema 3 executed Windows checkpoint is required.'
+if ($state.schema_version -notin @(3,4) -or !$state.native_execution -or $state.host_os -ne 'windows') {
+    throw 'A schema 3 or 4 executed Windows checkpoint is required.'
 }
+if ($state.schema_version -eq 4 -and $null -eq $state.named_objects) { throw 'Schema 4 requires the native object snapshot.' }
 $destination = Join-Path $privateRoot "boot/checkpoints/$Name"
 if (Test-Path -LiteralPath $destination) { throw 'Refusing to replace a checkpoint.' }
 for ($ancestor = Split-Path -Parent $destination; $ancestor; $ancestor = Split-Path -Parent $ancestor) {

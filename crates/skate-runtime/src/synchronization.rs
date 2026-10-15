@@ -12,7 +12,7 @@ fn field(base: u32, offset: u32, target: u32) -> Result<GuestAddr, Fault> {
         .ok_or_else(|| unavailable(target))
 }
 
-fn current_thread(machine: &Machine, target: u32) -> Result<u32, Fault> {
+pub(crate) fn current_thread(machine: &Machine, target: u32) -> Result<u32, Fault> {
     let pcr = u32::try_from(machine.ctx.gpr[13]).map_err(|_| unavailable(target))?;
     if pcr == 0 {
         return Err(unavailable(target));
@@ -40,14 +40,35 @@ pub fn current_process_type(machine: &Machine, target: u32) -> Result<u32, Fault
 
 /// This guest API is void; callers must not synthesize a return status in r3.
 pub fn initialize_critical_section(machine: &mut Machine, address: u32) -> Result<(), Fault> {
+    initialize_section(machine, address, 0)
+}
+
+fn initialize_section(machine: &mut Machine, address: u32, spin_units: u8) -> Result<(), Fault> {
     let mut bytes: [u8; 28] = machine.memory.read(GuestAddr(address), 4)?;
     bytes[0] = 1; // auto-reset event type
-    bytes[1] = 0; // no spin count
+    bytes[1] = spin_units;
     bytes[4..8].fill(0); // signal state
     bytes[16..20].copy_from_slice(&(-1_i32).to_be_bytes());
     bytes[20..28].fill(0); // recursion count and guest KTHREAD owner
     // Size/inserted/list bytes are not written by the observed initialization API.
     machine.memory.write(GuestAddr(address), bytes, 4)
+}
+
+/// Console layout packs the rounded-up count in units of 256 into one byte.
+/// The reached count is ten. Overflow of the rounding addition remains outside
+/// the verified contract; no desktop critical-section layout is substituted.
+pub fn initialize_critical_section_with_spin(
+    machine: &mut Machine,
+    address: u32,
+    spin_count: u32,
+    target: u32,
+) -> Result<u32, Fault> {
+    let rounded = spin_count
+        .checked_add(255)
+        .ok_or_else(|| unavailable(target))?
+        >> 8;
+    initialize_section(machine, address, rounded.min(255) as u8)?;
+    Ok(0)
 }
 
 fn section(machine: &Machine, address: u32, target: u32) -> Result<[u8; 28], Fault> {
@@ -189,6 +210,42 @@ mod tests {
         leave_critical_section(&mut machine, CS, TARGET).unwrap();
         assert_eq!(word(&bytes(&machine), 20), 1);
         leave_critical_section(&mut machine, CS, TARGET).unwrap();
+        assert_eq!(bytes(&machine), initial);
+    }
+
+    #[test]
+    fn spin_count_quantization_preserves_the_rest_of_the_section() {
+        for (count, packed) in [
+            (0, 0),
+            (10, 1),
+            (255, 1),
+            (256, 1),
+            (257, 2),
+            (65280, 255),
+            (65281, 255),
+            (u32::MAX - 255, 255),
+        ] {
+            let mut machine = fixture();
+            assert_eq!(
+                initialize_critical_section_with_spin(&mut machine, CS, count, TARGET),
+                Ok(0)
+            );
+            let initial = bytes(&machine);
+            assert_eq!(initial[1], packed);
+            assert_eq!(&initial[2..4], &[0x5a; 2]);
+            assert_eq!(&initial[8..16], &[0x5a; 8]);
+            enter_critical_section(&mut machine, CS, TARGET).unwrap();
+            leave_critical_section(&mut machine, CS, TARGET).unwrap();
+            assert_eq!(bytes(&machine), initial);
+        }
+    }
+
+    #[test]
+    fn unsupported_spin_rounding_and_bad_output_do_not_write() {
+        let mut machine = fixture();
+        let initial = bytes(&machine);
+        assert!(initialize_critical_section_with_spin(&mut machine, CS, u32::MAX, TARGET).is_err());
+        assert!(initialize_critical_section_with_spin(&mut machine, CS + 4, 10, TARGET).is_err());
         assert_eq!(bytes(&machine), initial);
     }
 

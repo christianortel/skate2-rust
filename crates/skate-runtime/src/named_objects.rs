@@ -1,0 +1,714 @@
+//! Rust-owned title synchronization objects for the exclusive startup thread.
+//! Handles are opaque guest values, never host handles or guest object pointers.
+//! Blocking, alert delivery, timeout scheduling and other namespaces are absent.
+use ppc_runtime::{Fault, GuestAddr, Machine};
+use serde::Serialize;
+
+const SUCCESS: u32 = 0;
+const NAME_EXISTS: u32 = 0x4000_0000;
+const INVALID_HANDLE: u32 = 0xc000_0008;
+const MUTANT_NOT_OWNED: u32 = 0xc000_0046;
+const LIMIT: usize = 4096;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind")]
+pub enum ObjectState {
+    Mutant { owner: Option<u32>, recursion: u32 },
+    Semaphore { count: u32, maximum: u32 },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct NamedObject {
+    pub id: u32,
+    pub name: Option<String>,
+    pub state: ObjectState,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ObjectHandle {
+    pub handle: u32,
+    pub object_id: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct NamedObjectsSnapshot {
+    pub thread: u32,
+    pub next_object_id: u32,
+    pub next_handle: u32,
+    pub objects: Vec<NamedObject>,
+    pub handles: Vec<ObjectHandle>,
+    pub transitions: Vec<ObjectTransition>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ObjectTransition {
+    pub operation: &'static str,
+    pub handle: u32,
+    pub object_id: u32,
+    pub resulting_state: ObjectState,
+    pub remaining_handles: usize,
+    pub destroyed: bool,
+}
+
+pub struct NativeNamedObjects {
+    thread: u32,
+    objects: Vec<NamedObject>,
+    handles: Vec<ObjectHandle>,
+    next_object: u32,
+    next_handle: u32,
+    transitions: Vec<ObjectTransition>,
+}
+
+fn unavailable(target: u32) -> Fault {
+    Fault::ServiceUnavailable { target }
+}
+
+impl NativeNamedObjects {
+    pub fn new(initial_thread: u32) -> Self {
+        Self {
+            thread: initial_thread,
+            objects: Vec::new(),
+            handles: Vec::new(),
+            next_object: 1,
+            next_handle: 0x4000_0000,
+            transitions: Vec::new(),
+        }
+    }
+
+    pub fn snapshot(&self) -> NamedObjectsSnapshot {
+        NamedObjectsSnapshot {
+            thread: self.thread,
+            next_object_id: self.next_object,
+            next_handle: self.next_handle,
+            objects: self.objects.clone(),
+            handles: self.handles.clone(),
+            transitions: self.transitions.clone(),
+        }
+    }
+
+    fn thread(&self, machine: &Machine, target: u32) -> Result<u32, Fault> {
+        machine.require_known_gprs(1 << 13)?;
+        if self.thread == 0
+            || super::synchronization::current_thread(machine, target)? != self.thread
+        {
+            return Err(unavailable(target));
+        }
+        Ok(self.thread)
+    }
+
+    /// Console ABI arguments r3..r7, not desktop NT signatures. Only the
+    /// arguments actually consumed by each ordinal must be known.
+    pub fn service(
+        &mut self,
+        machine: &mut Machine,
+        ordinal: u16,
+        args: [u32; 5],
+        target: u32,
+    ) -> Result<u32, Fault> {
+        if !machine.exclusive_single_thread {
+            return Err(unavailable(target));
+        }
+        let count = match ordinal {
+            207 => 1,
+            242 => 2,
+            212 | 243 => 3,
+            213 | 253 => 4,
+            _ => return Err(unavailable(target)),
+        };
+        machine.require_known_gprs(((1 << count) - 1) << 3)?;
+        // Audit allocation must also succeed before any state/output mutation.
+        if self.transitions.len() >= 100_000 {
+            return Err(unavailable(target));
+        }
+        self.transitions
+            .try_reserve(1)
+            .map_err(|_| unavailable(target))?;
+        match ordinal {
+            212 => {
+                let thread = self.thread(machine, target)?;
+                if args[2] > 1 {
+                    return Err(unavailable(target));
+                }
+                self.create(
+                    machine,
+                    args[0],
+                    args[1],
+                    ObjectState::Mutant {
+                        owner: (args[2] != 0).then_some(thread),
+                        recursion: args[2],
+                    },
+                    target,
+                )
+            }
+            213 => {
+                if args[3] == 0 || args[3] > i32::MAX as u32 || args[2] > args[3] {
+                    return Err(unavailable(target));
+                }
+                self.create(
+                    machine,
+                    args[0],
+                    args[1],
+                    ObjectState::Semaphore {
+                        count: args[2],
+                        maximum: args[3],
+                    },
+                    target,
+                )
+            }
+            253 => self.wait(machine, args, target),
+            242 => self.release_mutant(machine, args[0], args[1], target),
+            243 => self.release_semaphore(machine, args[0], args[1], args[2], target),
+            207 => self.close(args[0], target),
+            _ => unreachable!(),
+        }
+    }
+
+    fn create(
+        &mut self,
+        machine: &mut Machine,
+        output: u32,
+        attributes: u32,
+        state: ObjectState,
+        target: u32,
+    ) -> Result<u32, Fault> {
+        if output == 0 {
+            return Err(unavailable(target));
+        }
+        machine.memory.validate_range(GuestAddr(output), 4, 4)?;
+        let name = read_name(machine, attributes, target)?;
+        let existing = name.as_ref().and_then(|name| {
+            self.objects
+                .iter()
+                .position(|object| object.name.as_ref() == Some(name))
+        });
+        if let Some(index) = existing
+            && std::mem::discriminant(&self.objects[index].state) != std::mem::discriminant(&state)
+        {
+            return Ok(INVALID_HANDLE);
+        }
+        if self.handles.len() >= LIMIT || (existing.is_none() && self.objects.len() >= LIMIT) {
+            return Err(unavailable(target));
+        }
+        let next_handle = self
+            .next_handle
+            .checked_add(4)
+            .ok_or_else(|| unavailable(target))?;
+        let next_object = self
+            .next_object
+            .checked_add(1)
+            .ok_or_else(|| unavailable(target))?;
+        self.handles
+            .try_reserve(1)
+            .map_err(|_| unavailable(target))?;
+        if existing.is_none() {
+            self.objects
+                .try_reserve(1)
+                .map_err(|_| unavailable(target))?;
+        }
+        let object_id = existing.map_or(self.next_object, |i| self.objects[i].id);
+        // Validation and all fallible allocation precede the first visible change.
+        let handle = self.next_handle;
+        machine.memory.store_u32(GuestAddr(output), handle)?;
+        self.handles.push(ObjectHandle { handle, object_id });
+        self.next_handle = next_handle;
+        if existing.is_none() {
+            self.objects.push(NamedObject {
+                id: object_id,
+                name,
+                state,
+            });
+            self.next_object = next_object;
+        }
+        let index = self.index(handle).expect("created handle");
+        self.record(
+            if existing.is_some() { "open" } else { "create" },
+            handle,
+            index,
+            false,
+        );
+        Ok(if existing.is_some() {
+            NAME_EXISTS
+        } else {
+            SUCCESS
+        })
+    }
+
+    fn index(&self, handle: u32) -> Option<usize> {
+        let id = self
+            .handles
+            .iter()
+            .find(|entry| entry.handle == handle)?
+            .object_id;
+        self.objects.iter().position(|object| object.id == id)
+    }
+
+    fn record(&mut self, operation: &'static str, handle: u32, index: usize, destroyed: bool) {
+        let object = &self.objects[index];
+        self.transitions.push(ObjectTransition {
+            operation,
+            handle,
+            object_id: object.id,
+            resulting_state: object.state.clone(),
+            remaining_handles: self
+                .handles
+                .iter()
+                .filter(|entry| entry.object_id == object.id)
+                .count(),
+            destroyed,
+        });
+    }
+
+    fn wait(&mut self, machine: &Machine, args: [u32; 5], target: u32) -> Result<u32, Fault> {
+        // Reached UserMode, non-alertable, infinite wait. No fake elapsed time
+        // or success for unsignaled state; such calls need a real scheduler.
+        if args[1] != 1 || args[2] != 0 || args[3] != 0 {
+            return Err(unavailable(target));
+        }
+        let thread = self.thread(machine, target)?;
+        let Some(index) = self.index(args[0]) else {
+            return Ok(INVALID_HANDLE);
+        };
+        match &mut self.objects[index].state {
+            ObjectState::Mutant { owner, recursion } => {
+                if owner.is_some_and(|owner| owner != thread) {
+                    return Err(unavailable(target));
+                }
+                let next = recursion
+                    .checked_add(1)
+                    .filter(|n| *n <= i32::MAX as u32)
+                    .ok_or_else(|| unavailable(target))?;
+                *owner = Some(thread);
+                *recursion = next;
+            }
+            ObjectState::Semaphore { count, .. } => {
+                if *count == 0 {
+                    return Err(unavailable(target));
+                }
+                *count -= 1;
+            }
+        }
+        self.record("acquire", args[0], index, false);
+        Ok(SUCCESS)
+    }
+
+    fn release_mutant(
+        &mut self,
+        machine: &Machine,
+        handle: u32,
+        extra: u32,
+        target: u32,
+    ) -> Result<u32, Fault> {
+        if extra != 0 {
+            return Err(unavailable(target));
+        }
+        let thread = self.thread(machine, target)?;
+        let Some(index) = self.index(handle) else {
+            return Ok(INVALID_HANDLE);
+        };
+        let ObjectState::Mutant { owner, recursion } = &mut self.objects[index].state else {
+            return Ok(INVALID_HANDLE);
+        };
+        if *owner != Some(thread) || *recursion == 0 {
+            return Ok(MUTANT_NOT_OWNED);
+        }
+        *recursion -= 1;
+        if *recursion == 0 {
+            *owner = None;
+        }
+        self.record("release", handle, index, false);
+        Ok(SUCCESS)
+    }
+
+    fn release_semaphore(
+        &mut self,
+        machine: &mut Machine,
+        handle: u32,
+        release: u32,
+        previous: u32,
+        target: u32,
+    ) -> Result<u32, Fault> {
+        if release == 0 || release > i32::MAX as u32 {
+            return Err(unavailable(target));
+        }
+        if previous != 0 {
+            machine.memory.validate_range(GuestAddr(previous), 4, 4)?;
+        }
+        let Some(index) = self.index(handle) else {
+            return if previous == 0 {
+                Ok(INVALID_HANDLE)
+            } else {
+                Err(unavailable(target))
+            };
+        };
+        let ObjectState::Semaphore { count, maximum } = &mut self.objects[index].state else {
+            return if previous == 0 {
+                Ok(INVALID_HANDLE)
+            } else {
+                Err(unavailable(target))
+            };
+        };
+        let Some(next) = count.checked_add(release).filter(|n| *n <= *maximum) else {
+            // Pinned format reference and primary NT status documentation
+            // disagree on the console failure code. Do not invent a result.
+            return Err(unavailable(target));
+        };
+        if previous != 0 {
+            machine.memory.store_u32(GuestAddr(previous), *count)?;
+        }
+        *count = next;
+        self.record("release", handle, index, false);
+        Ok(SUCCESS)
+    }
+
+    fn close(&mut self, handle: u32, target: u32) -> Result<u32, Fault> {
+        let Some(handle_index) = self.handles.iter().position(|entry| entry.handle == handle)
+        else {
+            return Ok(INVALID_HANDLE);
+        };
+        let id = self.handles[handle_index].object_id;
+        let last = self
+            .handles
+            .iter()
+            .filter(|entry| entry.object_id == id)
+            .count()
+            == 1;
+        let object_index = self
+            .objects
+            .iter()
+            .position(|object| object.id == id)
+            .expect("owned object");
+        // An owned mutant can outlive its last handle. That retention/destruction
+        // path is not implemented, and close must never implicitly release it.
+        if last
+            && matches!(
+                self.objects[object_index].state,
+                ObjectState::Mutant { owner: Some(_), .. }
+            )
+        {
+            return Err(unavailable(target));
+        }
+        self.handles.remove(handle_index);
+        self.record("close", handle, object_index, last);
+        if last {
+            self.objects.remove(object_index);
+        }
+        Ok(SUCCESS)
+    }
+}
+
+fn read_name(machine: &Machine, attributes: u32, target: u32) -> Result<Option<String>, Fault> {
+    if attributes == 0 {
+        return Ok(None);
+    }
+    let bytes = machine.memory.read::<12>(GuestAddr(attributes), 4)?;
+    let root = u32::from_be_bytes(bytes[..4].try_into().expect("field"));
+    let descriptor = u32::from_be_bytes(bytes[4..8].try_into().expect("field"));
+    let flags = u32::from_be_bytes(bytes[8..].try_into().expect("field"));
+    if root != 0xffff_fffc || flags != 0x80 || descriptor == 0 {
+        return Err(unavailable(target));
+    }
+    let bytes = machine.memory.read::<8>(GuestAddr(descriptor), 4)?;
+    let length = u16::from_be_bytes(bytes[..2].try_into().expect("field"));
+    let maximum = u16::from_be_bytes(bytes[2..4].try_into().expect("field"));
+    let buffer = u32::from_be_bytes(bytes[4..].try_into().expect("field"));
+    if length == 0 || length > 255 || maximum != length + 1 || buffer == 0 {
+        return Err(unavailable(target));
+    }
+    machine
+        .memory
+        .validate_range(GuestAddr(buffer), usize::from(maximum), 1)?;
+    let mut name = String::new();
+    name.try_reserve(usize::from(length))
+        .map_err(|_| unavailable(target))?;
+    for i in 0..u32::from(length) {
+        let [byte] = machine.memory.read::<1>(GuestAddr(buffer + i), 1)?;
+        // Exact ASCII title names only. Directory/case-folding/encoding rules
+        // are not inferred from desktop object namespaces.
+        if !byte.is_ascii_alphanumeric() && !matches!(byte, b'_' | b'-') {
+            return Err(unavailable(target));
+        }
+        name.push(char::from(byte));
+    }
+    if machine
+        .memory
+        .read::<1>(GuestAddr(buffer + u32::from(length)), 1)?
+        != [0]
+    {
+        return Err(unavailable(target));
+    }
+    Ok(Some(name))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const THREAD: u32 = 0x2000;
+    const OUT: u32 = 0x3000;
+    const ATTR: u32 = 0x3010;
+    const TARGET: u32 = 0x9000;
+
+    fn fixture() -> (Machine, NativeNamedObjects) {
+        let mut machine = Machine::default();
+        machine.exclusive_single_thread = true;
+        machine.ctx.gpr[13] = 0x1000;
+        machine
+            .memory
+            .map(GuestAddr(0x1100), THREAD.to_be_bytes().to_vec())
+            .unwrap();
+        machine.memory.map(GuestAddr(0x1150), vec![0; 4]).unwrap();
+        machine
+            .memory
+            .map(GuestAddr(THREAD + 0x73), vec![1])
+            .unwrap();
+        machine.memory.map(GuestAddr(OUT), vec![0xa5; 256]).unwrap();
+        for (offset, word) in [(0, 0xffff_fffc_u32), (4, 0x3030), (8, 0x80)] {
+            machine
+                .memory
+                .store_u32(GuestAddr(ATTR + offset), word)
+                .unwrap();
+        }
+        machine
+            .memory
+            .write(GuestAddr(0x3030), [0, 4, 0, 5, 0, 0, 0x30, 0x40], 4)
+            .unwrap();
+        machine
+            .memory
+            .write(GuestAddr(0x3040), *b"Name\0", 1)
+            .unwrap();
+        (machine, NativeNamedObjects::new(THREAD))
+    }
+
+    fn create(machine: &mut Machine, objects: &mut NativeNamedObjects, owner: u32) -> u32 {
+        assert_eq!(
+            objects.service(machine, 212, [OUT, ATTR, owner, 0, 0], TARGET),
+            Ok(SUCCESS)
+        );
+        machine.memory.load_u32(GuestAddr(OUT)).unwrap()
+    }
+
+    #[test]
+    fn mutant_reopen_shares_ownership_recursion_and_close_lifetime() {
+        let (mut machine, mut objects) = fixture();
+        let first = create(&mut machine, &mut objects, 0);
+        assert_eq!(
+            objects.service(&mut machine, 212, [OUT + 4, ATTR, 1, 0, 0], TARGET),
+            Ok(NAME_EXISTS)
+        );
+        let second = machine.memory.load_u32(GuestAddr(OUT + 4)).unwrap();
+        assert_ne!(first, second);
+        assert_eq!(objects.snapshot().objects.len(), 1);
+        assert_eq!(
+            objects.snapshot().objects[0].state,
+            ObjectState::Mutant {
+                owner: None,
+                recursion: 0
+            }
+        );
+        for handle in [first, second] {
+            assert_eq!(
+                objects.service(&mut machine, 253, [handle, 1, 0, 0, 0], TARGET),
+                Ok(SUCCESS)
+            );
+        }
+        assert_eq!(
+            objects.snapshot().objects[0].state,
+            ObjectState::Mutant {
+                owner: Some(THREAD),
+                recursion: 2
+            }
+        );
+        assert_eq!(
+            objects.service(&mut machine, 207, [first, 0, 0, 0, 0], TARGET),
+            Ok(SUCCESS)
+        );
+        let before = objects.snapshot();
+        assert!(
+            objects
+                .service(&mut machine, 207, [second, 0, 0, 0, 0], TARGET)
+                .is_err()
+        );
+        assert_eq!(objects.snapshot(), before);
+        for _ in 0..2 {
+            assert_eq!(
+                objects.service(&mut machine, 242, [second, 0, 0, 0, 0], TARGET),
+                Ok(SUCCESS)
+            );
+        }
+        assert_eq!(
+            objects.service(&mut machine, 242, [second, 0, 0, 0, 0], TARGET),
+            Ok(MUTANT_NOT_OWNED)
+        );
+        assert_eq!(
+            objects.service(&mut machine, 207, [second, 0, 0, 0, 0], TARGET),
+            Ok(SUCCESS)
+        );
+        let snapshot = objects.snapshot();
+        assert!(snapshot.objects.is_empty() && snapshot.handles.is_empty());
+        assert_eq!(
+            snapshot
+                .transitions
+                .iter()
+                .map(|t| t.operation)
+                .collect::<Vec<_>>(),
+            [
+                "create", "open", "acquire", "acquire", "close", "release", "release", "close"
+            ]
+        );
+        assert!(snapshot.transitions.last().unwrap().destroyed);
+        assert_eq!(snapshot.transitions.last().unwrap().remaining_handles, 0);
+        assert_eq!(
+            objects.service(&mut machine, 253, [first, 1, 0, 0, 0], TARGET),
+            Ok(INVALID_HANDLE)
+        );
+        let recreated = create(&mut machine, &mut objects, 1);
+        assert_ne!(recreated, first);
+        assert_eq!(objects.snapshot().objects[0].id, 2);
+    }
+
+    #[test]
+    fn semaphore_release_wait_and_failed_writes_preserve_real_counts() {
+        let (mut machine, mut objects) = fixture();
+        assert_eq!(
+            objects.service(&mut machine, 213, [OUT, ATTR, 0, 3, 0], TARGET),
+            Ok(SUCCESS)
+        );
+        let handle = machine.memory.load_u32(GuestAddr(OUT)).unwrap();
+        let before = objects.snapshot();
+        assert!(
+            objects
+                .service(&mut machine, 253, [handle, 1, 0, 0, 0], TARGET)
+                .is_err()
+        );
+        assert!(
+            objects
+                .service(&mut machine, 243, [handle, 2, 0x9990, 0, 0], TARGET)
+                .is_err()
+        );
+        assert_eq!(objects.snapshot(), before);
+        assert_eq!(
+            objects.service(&mut machine, 243, [handle, 2, OUT + 4, 0, 0], TARGET),
+            Ok(SUCCESS)
+        );
+        assert_eq!(machine.memory.load_u32(GuestAddr(OUT + 4)).unwrap(), 0);
+        assert_eq!(
+            objects.service(&mut machine, 253, [handle, 1, 0, 0, 0], TARGET),
+            Ok(SUCCESS)
+        );
+        let before = objects.snapshot();
+        let previous = machine.memory.load_u32(GuestAddr(OUT + 4)).unwrap();
+        for release in [0, 3, u32::MAX] {
+            assert!(
+                objects
+                    .service(&mut machine, 243, [handle, release, OUT + 4, 0, 0], TARGET)
+                    .is_err()
+            );
+            assert_eq!(objects.snapshot(), before);
+            assert_eq!(
+                machine.memory.load_u32(GuestAddr(OUT + 4)).unwrap(),
+                previous
+            );
+        }
+        assert_eq!(
+            objects.snapshot().objects[0].state,
+            ObjectState::Semaphore {
+                count: 1,
+                maximum: 3
+            }
+        );
+        assert_eq!(
+            objects.service(&mut machine, 242, [handle, 0, 0, 0, 0], TARGET),
+            Ok(INVALID_HANDLE)
+        );
+    }
+
+    #[test]
+    fn unsupported_namespace_bad_ranges_and_unknown_inputs_are_transactional() {
+        for invalid in [0, 1, 2, 3, 4, 5, 6, 7] {
+            let (mut machine, mut objects) = fixture();
+            let mut args = [OUT, ATTR, 0, 0, 0];
+            match invalid {
+                0 => args[0] = OUT + 1,
+                1 => args[0] = 0x9990,
+                2 => machine.memory.store_u32(GuestAddr(ATTR), 0).unwrap(),
+                3 => machine.memory.store_u32(GuestAddr(ATTR + 8), 0x40).unwrap(),
+                4 => machine.memory.write(GuestAddr(0x3040), [0x5c], 1).unwrap(),
+                5 => machine.invalidate_gpr(4, 0x7777),
+                6 => machine.invalidate_gpr(13, 0x7777),
+                7 => machine.exclusive_single_thread = false,
+                _ => unreachable!(),
+            }
+            let before = objects.snapshot();
+            let bytes = machine.memory.read::<256>(GuestAddr(OUT), 4).unwrap();
+            assert!(objects.service(&mut machine, 212, args, TARGET).is_err());
+            assert_eq!(objects.snapshot(), before);
+            assert_eq!(
+                machine.memory.read::<256>(GuestAddr(OUT), 4).unwrap(),
+                bytes
+            );
+        }
+    }
+
+    #[test]
+    fn unsupported_wait_forms_and_foreign_thread_do_not_acquire() {
+        let (mut machine, mut objects) = fixture();
+        let handle = create(&mut machine, &mut objects, 0);
+        let before = objects.snapshot();
+        for args in [
+            [handle, 0, 0, 0, 0],
+            [handle, 1, 1, 0, 0],
+            [handle, 1, 0, OUT, 0],
+        ] {
+            assert!(objects.service(&mut machine, 253, args, TARGET).is_err());
+            assert_eq!(objects.snapshot(), before);
+        }
+        machine
+            .memory
+            .store_u32(GuestAddr(0x1100), THREAD + 4)
+            .unwrap();
+        assert!(
+            objects
+                .service(&mut machine, 253, [handle, 1, 0, 0, 0], TARGET)
+                .is_err()
+        );
+        assert_eq!(objects.snapshot(), before);
+    }
+
+    #[test]
+    fn colliding_object_type_preserves_output_and_existing_state() {
+        let (mut machine, mut objects) = fixture();
+        create(&mut machine, &mut objects, 0);
+        let before = objects.snapshot();
+        assert_eq!(
+            objects.service(&mut machine, 213, [OUT + 4, ATTR, 0, 3, 0], TARGET),
+            Ok(INVALID_HANDLE)
+        );
+        assert_eq!(objects.snapshot(), before);
+        assert_eq!(
+            machine.memory.load_u32(GuestAddr(OUT + 4)).unwrap(),
+            0xa5a5a5a5
+        );
+    }
+
+    #[test]
+    fn failed_release_with_output_does_not_guess_console_failure_write() {
+        let (mut machine, mut objects) = fixture();
+        let mutant = create(&mut machine, &mut objects, 0);
+        let before = objects.snapshot();
+        for handle in [mutant, 0x9990] {
+            assert!(
+                objects
+                    .service(&mut machine, 243, [handle, 1, OUT + 4, 0, 0], TARGET)
+                    .is_err()
+            );
+            assert_eq!(objects.snapshot(), before);
+            assert_eq!(
+                machine.memory.load_u32(GuestAddr(OUT + 4)).unwrap(),
+                0xa5a5a5a5
+            );
+            assert_eq!(
+                objects.service(&mut machine, 243, [handle, 1, 0, 0, 0], TARGET),
+                Ok(INVALID_HANDLE)
+            );
+        }
+    }
+}

@@ -14,12 +14,14 @@ fields = ["input_sha256", "compiled_generated_source_sha256", "outcome", "last_p
           "instructions_executed", "calls", "services", "gpr", "fpr_bits", "vr",
           "lr", "ctr", "cr", "xer", "fpscr", "memory", "layout", "loader"]
 versions = [state.get("schema_version") for state in states]
-if versions[0] not in (2, 3) or versions[0] != versions[1]:
-    raise ValueError("Both inputs must contain complete snapshots of the same supported version (2 or 3)")
-if versions[0] == 3:
+if versions[0] not in (2, 3, 4) or versions[0] != versions[1]:
+    raise ValueError("Both inputs must contain complete snapshots of the same supported version (2, 3 or 4)")
+if versions[0] >= 3:
     fields += ["instruction_count_policy", "exclusive_single_thread", "reconstructed_blocks",
                "gpr_unknown_origins", "system_time_policy", "compiled_harness_source_sha256",
                "compiled_lockfile_sha256", "compiled_private_output_sha256", "runtime_source_sha256"]
+if versions[0] >= 4:
+    fields += ["named_objects"]
 if any(not state.get("native_execution") for state in states):
     raise ValueError("Both inputs must record native execution")
 differences = [field for field in fields if states[0][field] != states[1][field]]

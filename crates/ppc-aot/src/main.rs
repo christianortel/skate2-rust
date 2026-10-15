@@ -14,6 +14,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut external = Vec::new();
     let mut excluded = Vec::new();
     let mut native_atomic = Vec::new();
+    let mut native_exchange = Vec::new();
     for arg in &args[5..] {
         if arg == "--bounded" {
             options.allow_untranslated_edges = true;
@@ -24,6 +25,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             excluded.push((hex(a)?, hex(b)?));
         } else if let Some(value) = arg.strip_prefix("--native-atomic=") {
             native_atomic.push(hex(value)?);
+        } else if let Some(value) = arg.strip_prefix("--native-exchange=") {
+            native_exchange.push(hex(value)?);
         } else {
             return Err(format!("unknown option {arg}").into());
         }
@@ -31,6 +34,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     options.external_targets = &external;
     options.excluded_ranges = &excluded;
     options.native_atomic_blocks = &native_atomic;
+    options.native_exchange_blocks = &native_exchange;
     let output = private_output::prepare(&std::env::current_dir()?, Path::new(&args[4]), "rs")?;
     let image = std::fs::read(&args[1])?;
     let base = hex(&args[2])?;

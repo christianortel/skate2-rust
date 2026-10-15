@@ -82,6 +82,7 @@ fn main() {
             excluded_ranges: &[],
             allow_untranslated_edges: false,
             native_atomic_blocks: &[],
+            native_exchange_blocks: &[],
         },
     )
     .expect("synthetic test instructions must translate");
@@ -186,6 +187,7 @@ fn main() {
             excluded_ranges: &[(0x1508, 0x1510), (0x1528, 0x1530), (0x1544, 0x1548)],
             allow_untranslated_edges: true,
             native_atomic_blocks: &[],
+            native_exchange_blocks: &[],
         },
     )
     .expect("bounded synthetic control flow must translate");
@@ -199,7 +201,7 @@ fn main() {
         x_form(7, 1, 0, 178, false),
         0x4082ffe8,
     ];
-    let mut image = vec![0; 0x240];
+    let mut image = vec![0; 0x2c0];
     let mut functions = Vec::new();
     for (address, tail) in [
         (0x2000, vec![x_form(6, 8, 6, 444, false), 0x4e800020]),
@@ -258,6 +260,25 @@ fn main() {
         address: 0x2200,
         instructions: loop_words.len(),
     });
+    for (address, result) in [(0x2240, 6), (0x2280, 0)] {
+        let words = [
+            x_form(7, 0, 0, 83, false),
+            x_form(13, 1, 0, 178, false),
+            x_form(result, 0, 5, 20, false),
+            x_form(4, 0, 5, 150, true),
+            x_form(7, 1, 0, 178, false),
+            0x4082ffec,
+            0x4e800020,
+        ];
+        for (i, word) in words.iter().enumerate() {
+            let start = (address - 0x2000) as usize + i * 4;
+            image[start..start + 4].copy_from_slice(&word.to_be_bytes());
+        }
+        functions.push(emitter::Function {
+            address,
+            instructions: words.len(),
+        });
+    }
     let source = emitter::emit_with_options(
         &image,
         0x2000,
@@ -265,6 +286,7 @@ fn main() {
         &emitter::EmitOptions {
             allow_untranslated_edges: true,
             native_atomic_blocks: &[0x2000, 0x2040, 0x2080, 0x2208],
+            native_exchange_blocks: &[0x2240, 0x2280],
             ..emitter::EmitOptions::default()
         },
     )

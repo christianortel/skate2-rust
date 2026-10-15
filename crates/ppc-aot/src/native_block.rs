@@ -7,6 +7,73 @@ pub struct AtomicIncrement {
     pub disable: usize,
 }
 pub const WORDS: usize = 7;
+pub const EXCHANGE_WORDS: usize = 6;
+#[derive(Clone, Copy)]
+pub struct AtomicExchange {
+    pub address: usize,
+    pub result: usize,
+    pub source: usize,
+    pub saved: usize,
+    pub disable: usize,
+}
+#[derive(Clone, Copy)]
+pub enum Operation {
+    Increment(AtomicIncrement),
+    Exchange(AtomicExchange),
+}
+impl Operation {
+    pub fn words(self) -> usize {
+        match self {
+            Self::Increment(_) => WORDS,
+            Self::Exchange(_) => EXCHANGE_WORDS,
+        }
+    }
+    pub fn statement(self, pc: u32) -> String {
+        match self {
+            Self::Increment(b) => format!(
+                "m.reconstruct_atomic_increment(0x{pc:08x},{},{},{},{})?;",
+                b.address, b.result, b.saved, b.disable
+            ),
+            Self::Exchange(b) => format!(
+                "m.reconstruct_atomic_exchange(0x{pc:08x},{},{},{},{},{})?;",
+                b.address, b.result, b.source, b.saved, b.disable
+            ),
+        }
+    }
+}
+pub fn atomic_exchange(words: &[u32]) -> Option<AtomicExchange> {
+    if words.len() != EXCHANGE_WORDS {
+        return None;
+    }
+    let saved = ((words[0] >> 21) & 31) as usize;
+    let disable = ((words[1] >> 21) & 31) as usize;
+    let result = ((words[2] >> 21) & 31) as usize;
+    let address = ((words[2] >> 11) & 31) as usize;
+    let source = ((words[3] >> 21) & 31) as usize;
+    let registers = [address, result, source, saved, disable];
+    if registers
+        .iter()
+        .enumerate()
+        .any(|(i, r)| registers[..i].contains(r))
+    {
+        return None;
+    }
+    let expected = [
+        0x7c0000a6 | (saved as u32) << 21,
+        0x7c010164 | (disable as u32) << 21,
+        0x7c000028 | (result as u32) << 21 | (address as u32) << 11,
+        0x7c00012d | (source as u32) << 21 | (address as u32) << 11,
+        0x7c010164 | (saved as u32) << 21,
+        0x4082ffec,
+    ];
+    (words == expected).then_some(AtomicExchange {
+        address,
+        result,
+        source,
+        saved,
+        disable,
+    })
+}
 pub fn atomic_increment(words: &[u32]) -> Option<AtomicIncrement> {
     if words.len() != WORDS {
         return None;
@@ -44,6 +111,88 @@ pub fn atomic_increment(words: &[u32]) -> Option<AtomicIncrement> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn exchange(registers: [u32; 5]) -> [u32; 6] {
+        let [address, result, source, saved, disable] = registers;
+        [
+            0x7c0000a6 | saved << 21,
+            0x7c010164 | disable << 21,
+            0x7c000028 | result << 21 | address << 11,
+            0x7c00012d | source << 21 | address << 11,
+            0x7c010164 | saved << 21,
+            0x4082ffec,
+        ]
+    }
+    #[test]
+    fn exchange_pattern_is_separate_exact_and_rejects_aliases() {
+        let registers = [5, 6, 4, 7, 13];
+        let words = exchange(registers);
+        assert!(atomic_exchange(&words).is_some());
+        assert!(atomic_increment(&words).is_none());
+        assert!(atomic_exchange(&synthetic(6)).is_none());
+        for i in 0..6 {
+            let mut changed = words;
+            changed[i] ^= 1;
+            assert!(atomic_exchange(&changed).is_none());
+        }
+        for a in 0..5 {
+            for b in a + 1..5 {
+                let mut changed = registers;
+                changed[a] = changed[b];
+                assert!(atomic_exchange(&exchange(changed)).is_none());
+            }
+        }
+        // Without ADDI, result r0 is a normal output register, not a zero base.
+        assert!(atomic_exchange(&exchange([5, 0, 4, 7, 13])).is_some());
+        let words: Vec<_> = words.into_iter().chain([0x4e800020]).collect();
+        let image: Vec<_> = words.iter().flat_map(|w| w.to_be_bytes()).collect();
+        let functions = [crate::Function {
+            address: 0,
+            instructions: words.len(),
+        }];
+        let options = crate::EmitOptions {
+            allow_untranslated_edges: true,
+            native_exchange_blocks: &[0],
+            ..crate::EmitOptions::default()
+        };
+        assert!(crate::emit_with_options(&image, 0, &functions, &options).is_ok());
+        assert!(
+            crate::emit_with_options(
+                &image,
+                0,
+                &functions,
+                &crate::EmitOptions {
+                    native_exchange_blocks: &[],
+                    native_atomic_blocks: &[0],
+                    ..options
+                }
+            )
+            .is_err()
+        );
+        assert!(
+            crate::emit_with_options(
+                &image,
+                0,
+                &functions,
+                &crate::EmitOptions {
+                    native_atomic_blocks: &[0],
+                    ..options
+                }
+            )
+            .is_err()
+        );
+        assert!(
+            crate::emit_with_options(
+                &image,
+                0,
+                &functions,
+                &crate::EmitOptions {
+                    external_targets: &[20],
+                    ..options
+                }
+            )
+            .is_err()
+        );
+    }
     fn synthetic(result: u32) -> [u32; 7] {
         [
             0x7ce000a6,

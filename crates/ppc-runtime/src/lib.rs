@@ -221,6 +221,8 @@ pub struct ReconstructedBlock {
     pub address: GuestAddr,
     pub previous: u32,
     pub result: u64,
+    /// Exact low-word memory value, distinct from the result register.
+    pub stored: u32,
 }
 
 pub struct Machine {
@@ -335,6 +337,62 @@ impl Machine {
             address,
             previous,
             result,
+            stored: result as u32,
+        });
+        Ok(())
+    }
+    /// Reconstruct the separately verified six-word exchange idiom. The loaded
+    /// old word is returned in result_register; source_register supplies the
+    /// stored low word and remains unchanged. No increment is performed.
+    pub fn reconstruct_atomic_exchange(
+        &mut self,
+        pc: u32,
+        address_register: usize,
+        result_register: usize,
+        source_register: usize,
+        saved_state_register: usize,
+        disable_register: usize,
+    ) -> Result<(), Fault> {
+        self.last_pc = Some(pc);
+        let registers = [
+            address_register,
+            result_register,
+            source_register,
+            saved_state_register,
+            disable_register,
+        ];
+        if !self.exclusive_single_thread
+            || self.native_block_budget == 0
+            || registers.iter().any(|&r| r >= 32)
+            || registers
+                .iter()
+                .enumerate()
+                .any(|(i, r)| registers[..i].contains(r))
+        {
+            return Err(Fault::NativeReconstructionUnavailable { pc });
+        }
+        self.require_known_gprs(
+            (1 << address_register) | (1 << source_register) | (1 << disable_register),
+        )?;
+        let address = GuestAddr(self.ctx.gpr[address_register] as u32);
+        let previous = self.memory.load_u32(address)?;
+        let stored = self.ctx.gpr[source_register] as u32;
+        self.reconstructed_blocks
+            .try_reserve(1)
+            .map_err(|_| Fault::InvalidMapping)?;
+        self.memory.store_u32(address, stored)?;
+        self.ctx.gpr[result_register] = u64::from(previous);
+        self.mark_gprs_known(1 << result_register);
+        self.invalidate_gpr(saved_state_register, pc);
+        self.ctx.cr = (self.ctx.cr & 0x0fff_ffff) | (2 | ((self.ctx.xer >> 31) & 1)) << 28;
+        self.native_block_budget -= 1;
+        self.reconstructed_blocks.push(ReconstructedBlock {
+            pc,
+            kind: "exclusive_word_exchange",
+            address,
+            previous,
+            result: u64::from(previous),
+            stored,
         });
         Ok(())
     }

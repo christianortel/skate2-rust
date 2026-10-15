@@ -66,7 +66,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         None
     };
     let report = serde_json::json!({
-        "schema_version": 3,
+        "schema_version": 4,
         "scope": "Native Rust AOT startup with explicitly recorded native block reconstruction; unresolved execution is a fault, not a successful game boot",
         "input_sha256": skate_import::digest(&input),
         "compiled_generated_source_sha256": skate_import::digest(include_bytes!("../generated.rs")),
@@ -76,6 +76,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "runtime_source_sha256": {
             "ppc-runtime/lib.rs": skate_import::digest(include_bytes!("../../../crates/ppc-runtime/src/lib.rs")),
             "skate-runtime/lib.rs": skate_import::digest(include_bytes!("../../../crates/skate-runtime/src/lib.rs")),
+            "skate-runtime/counted_strings.rs": skate_import::digest(include_bytes!("../../../crates/skate-runtime/src/counted_strings.rs")),
+            "skate-runtime/named_objects.rs": skate_import::digest(include_bytes!("../../../crates/skate-runtime/src/named_objects.rs")),
             "skate-runtime/virtual_memory.rs": skate_import::digest(include_bytes!("../../../crates/skate-runtime/src/virtual_memory.rs")),
             "skate-runtime/synchronization.rs": skate_import::digest(include_bytes!("../../../crates/skate-runtime/src/synchronization.rs")),
             "skate-runtime/tls.rs": skate_import::digest(include_bytes!("../../../crates/skate-runtime/src/tls.rs")),
@@ -98,10 +100,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "exclusive_single_thread": boot.machine.exclusive_single_thread,
         "reconstructed_blocks": boot.machine.reconstructed_blocks.iter().map(|block| serde_json::json!({
             "pc": block.pc, "kind": block.kind, "address": block.address.0,
-            "previous": block.previous, "result": block.result
+            "previous": block.previous, "result": block.result, "stored": block.stored
         })).collect::<Vec<_>>(),
         "calls": boot.machine.calls,
         "services": boot.kernel.calls,
+        "named_objects": boot.kernel.named_objects_snapshot(),
         "gpr": (0..32).map(|i| boot.machine.gpr_known(i).then_some(boot.machine.ctx.gpr[i])).collect::<Vec<_>>(),
         "gpr_unknown_origins": (0..32).map(|i| boot.machine.gpr_unknown_origin(i)).collect::<Vec<_>>(),
         "fpr_bits": boot.machine.ctx.fpr.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),

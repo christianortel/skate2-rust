@@ -755,3 +755,91 @@ fn compiled_negation_preserves_full_width_and_guards_ambiguous_record_result() {
     );
     assert!(!m.gpr_known(4));
 }
+
+#[test]
+fn exchange_returns_zero_extended_previous_and_stores_source_lowword_without_increment() {
+    for (previous, source) in [
+        (0, 0),
+        (0x80000001, 0xfeedbeef_01234567),
+        (u32::MAX, 0x12345678_deadbeef),
+        (7, 1),
+    ] {
+        for (entry, register) in [(0x2240, 6), (0x2280, 0)] {
+            let mut m = atomic_machine(previous);
+            m.ctx.gpr[4] = source;
+            m.invalidate_gpr(register, 0x9000);
+            let mut expected = m.ctx.gpr;
+            expected[register] = u64::from(previous);
+            native_blocks::dispatch(&mut m, entry).unwrap();
+            assert_eq!(m.ctx.gpr, expected);
+            assert!(m.gpr_known(register));
+            assert_eq!(m.memory.load_u32(GuestAddr(0x2004)).unwrap(), source as u32);
+            assert_eq!(m.memory.load_u32(GuestAddr(0x2000)).unwrap(), 0);
+            assert_eq!(m.memory.load_u64(GuestAddr(0x2008)).unwrap(), 0);
+            assert_eq!((m.ctx.cr, m.ctx.xer), (0x32345678, 0xa0000000));
+            assert_eq!(m.gpr_unknown_origin(7), Some(entry));
+            assert_eq!(m.instruction_budget, 1_000_000 - 1);
+            assert_eq!(m.native_block_budget, 100_000 - 1);
+            let record = &m.reconstructed_blocks[0];
+            assert_eq!(
+                (record.kind, record.previous, record.result, record.stored),
+                (
+                    "exclusive_word_exchange",
+                    previous,
+                    u64::from(previous),
+                    source as u32
+                )
+            );
+        }
+    }
+}
+
+#[test]
+fn exchange_unknown_sources_and_failed_preconditions_cannot_mutate_machine_data() {
+    for variant in 0..7 {
+        let mut m = atomic_machine(0x87654321);
+        m.ctx.gpr[4] = 0xabcdef;
+        m.invalidate_gpr(6, 0x9000);
+        match variant {
+            0 => m.exclusive_single_thread = false,
+            1 => m.native_block_budget = 0,
+            2 => m.invalidate_gpr(5, 0x9010),
+            3 => m.invalidate_gpr(4, 0x9014),
+            4 => m.invalidate_gpr(13, 0x9018),
+            5 => m.ctx.gpr[5] = 0x2001,
+            6 => m.ctx.gpr[5] = 0x3000,
+            _ => unreachable!(),
+        }
+        let registers = m.ctx.gpr;
+        let knowledge: Vec<_> = (0..32).map(|r| m.gpr_unknown_origin(r)).collect();
+        assert!(native_blocks::dispatch(&mut m, 0x2240).is_err());
+        assert_eq!(m.ctx.gpr, registers);
+        assert_eq!(
+            (0..32).map(|r| m.gpr_unknown_origin(r)).collect::<Vec<_>>(),
+            knowledge
+        );
+        assert_eq!((m.ctx.cr, m.ctx.xer), (0x12345678, 0xa0000000));
+        assert_eq!(m.memory.load_u32(GuestAddr(0x2004)).unwrap(), 0x87654321);
+        assert!(m.reconstructed_blocks.is_empty());
+        assert_eq!(m.instruction_budget, 1_000_000);
+    }
+    for a in 0..5 {
+        for b in a + 1..5 {
+            let mut m = atomic_machine(9);
+            let mut registers = [5, 6, 4, 7, 13];
+            registers[a] = registers[b];
+            assert_eq!(
+                m.reconstruct_atomic_exchange(
+                    0x9990,
+                    registers[0],
+                    registers[1],
+                    registers[2],
+                    registers[3],
+                    registers[4]
+                ),
+                Err(Fault::NativeReconstructionUnavailable { pc: 0x9990 })
+            );
+            assert_eq!(m.memory.load_u32(GuestAddr(0x2004)).unwrap(), 9);
+        }
+    }
+}
