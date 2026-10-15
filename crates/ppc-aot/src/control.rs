@@ -24,8 +24,14 @@ pub struct Layout {
     code: BTreeSet<u32>,
 }
 impl Layout {
-    pub fn bounded(base: u32, words: &[u32], excluded: &[(u32, u32)]) -> Result<Self, String> {
+    pub fn bounded(
+        base: u32,
+        words: &[u32],
+        excluded: &[(u32, u32)],
+        indirect_targets: &BTreeSet<u32>,
+    ) -> Result<Self, String> {
         if excluded.is_empty()
+            && indirect_targets.is_empty()
             && let Ok(layout) = Self::new(base, words)
         {
             return Ok(layout);
@@ -37,7 +43,11 @@ impl Layout {
         if !code.contains(&base) {
             return Err("function entry excluded from code".into());
         }
+        if !indirect_targets.is_subset(&code) {
+            return Err("local indirect target outside code".into());
+        }
         let mut leaders = BTreeSet::from([base]);
+        leaders.extend(indirect_targets);
         for (i, &w) in words.iter().enumerate() {
             let pc = base + i as u32 * 4;
             if !code.contains(&pc) {

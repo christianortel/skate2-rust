@@ -21,6 +21,10 @@ pub struct EmitOptions<'a> {
     pub native_atomic_blocks: &'a [u32],
     /// Separate exact six-word exchange idiom; never selected by increment opt-in.
     pub native_exchange_blocks: &'a [u32],
+    /// Explicit (BCTR site, same-function code target) pairs. Only exact,
+    /// non-linking BCTR is accepted; unlisted dynamic targets fault. This is
+    /// native CFG lowering, never a runtime instruction decoder.
+    pub local_indirect_edges: &'a [(u32, u32)],
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -158,6 +162,44 @@ pub fn emit_with_options(
     if starts.iter().chain(&external).any(|&pc| interior(pc)) {
         return Err("declared target inside native reconstruction".into());
     }
+    let mut local_indirect: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
+    for &(site, target) in options.local_indirect_edges {
+        let owners: Vec<_> = intervals
+            .iter()
+            .filter(|&&(a, b)| u64::from(site) >= a && u64::from(site) < b)
+            .collect();
+        if !options.allow_untranslated_edges
+            || site % 4 != 0
+            || target % 4 != 0
+            || owners.len() != 1
+            || !owners
+                .first()
+                .is_some_and(|&&(a, b)| u64::from(target) >= a && u64::from(target) < b)
+            || interior(site)
+            || interior(target)
+            || options
+                .excluded_ranges
+                .iter()
+                .any(|&(a, b)| (site >= a && site < b) || (target >= a && target < b))
+        {
+            return Err(format!(
+                "invalid local indirect edge {site:08x}:{target:08x}"
+            ));
+        }
+        let offset = site
+            .checked_sub(base)
+            .ok_or("local BCTR below mapped base")? as usize;
+        let word = image
+            .get(offset..offset.checked_add(4).ok_or("local BCTR range overflow")?)
+            .ok_or("local BCTR outside mapped image")?;
+        if word != 0x4e80_0420_u32.to_be_bytes()
+            || !local_indirect.entry(site).or_default().insert(target)
+        {
+            return Err(format!(
+                "invalid or duplicate local BCTR site {site:08x}:{target:08x}"
+            ));
+        }
+    }
     // No direct edge may enter the middle of an indivisible native operation.
     for f in functions {
         let offset = f
@@ -253,7 +295,14 @@ pub fn emit_with_options(
             layout_words[i..i + block.words()].fill(0x60000000);
         }
         let layout = if options.allow_untranslated_edges {
-            control::Layout::bounded(f.address, &layout_words, &relevant)?
+            let local_targets: BTreeSet<_> = local_indirect
+                .iter()
+                .filter(|&(&pc, _)| {
+                    pc >= f.address && u64::from(pc) < u64::from(f.address) + length as u64
+                })
+                .flat_map(|(_, targets)| targets.iter().copied())
+                .collect();
+            control::Layout::bounded(f.address, &layout_words, &relevant, &local_targets)?
         } else {
             control::Layout::new(f.address, &layout_words)?
         };
@@ -650,8 +699,24 @@ pub fn emit_with_options(
                 }
                 19 if w == 0x4e80_0420 => {
                     terminated = true;
-                    "m.check_return_to(expected_return)?; return dispatch_with_services(m,(m.ctx.ctr as u32) & !3,services);"
-                        .into()
+                    if let Some(targets) = local_indirect.get(&pc) {
+                        let mut branch = String::from("match (m.ctx.ctr as u32) & !3 {\n");
+                        for &target in targets {
+                            writeln!(
+                                branch,
+                                " 0x{target:08x} => {{ {} }},",
+                                layout.jump(pc, target)
+                            )
+                            .unwrap();
+                        }
+                        branch.push_str(
+                            " target => return Err(Fault::UntranslatedCode(target)),\n }",
+                        );
+                        branch
+                    } else {
+                        "m.check_return_to(expected_return)?; return dispatch_with_services(m,(m.ctx.ctr as u32) & !3,services);"
+                            .into()
+                    }
                 }
                 19 if w == 0x4e80_0421 => format!(
                     "let target = (m.ctx.ctr as u32) & !3; m.ctx.lr = 0x{:08x}; dispatch_with_services(m,target,services)?;",

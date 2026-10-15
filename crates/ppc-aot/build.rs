@@ -119,6 +119,7 @@ fn main() {
             allow_untranslated_edges: false,
             native_atomic_blocks: &[],
             native_exchange_blocks: &[],
+            local_indirect_edges: &[],
         },
     )
     .expect("synthetic test instructions must translate");
@@ -226,6 +227,7 @@ fn main() {
             allow_untranslated_edges: true,
             native_atomic_blocks: &[],
             native_exchange_blocks: &[],
+            local_indirect_edges: &[],
         },
     )
     .expect("bounded synthetic control flow must translate");
@@ -600,4 +602,57 @@ fn main() {
         .expect("raw floating double memory fixtures must translate");
     std::fs::write(out.join("floating_double_memory.rs"), source)
         .expect("write raw floating double memory fixture");
+
+    // Local indirect edges preserve the actual table load and CTR state. The
+    // intervening helper changes LR, so treating this BCTR as a return is wrong.
+    let programs: &[(u32, &[u32])] = &[
+        (
+            0x40000,
+            &[
+                0x7d8802a6, 0x480000fd, 0x80030000, 0x7c0903a6, 0x4e800420,
+                0xdeadbeef, // explicitly excluded data; never decoded
+                0x38800011, 0x4800000c, 0x38800022, 0x48000004, 0x7d8803a6, 0x4e800020,
+            ],
+        ),
+        (0x40100, &[0x4e800020]),
+        (0x40200, &[0x4e800420, 0x38800001, 0x4e800020]),
+        (
+            0x40300,
+            &[
+                0x38800000, 0x7ca903a6, 0x38840001, 0x7f041840, 0x419a0008, 0x4e800420, 0x4e800020,
+            ],
+        ),
+    ];
+    let mut image = vec![0; 0x320];
+    let functions: Vec<_> = programs
+        .iter()
+        .map(|&(address, words)| {
+            let offset = (address - 0x40000) as usize;
+            for (i, word) in words.iter().enumerate() {
+                image[offset + 4 * i..offset + 4 * i + 4].copy_from_slice(&word.to_be_bytes());
+            }
+            emitter::Function {
+                address,
+                instructions: words.len(),
+            }
+        })
+        .collect();
+    let source = emitter::emit_with_options(
+        &image,
+        0x40000,
+        &functions,
+        &emitter::EmitOptions {
+            allow_untranslated_edges: true,
+            excluded_ranges: &[(0x40014, 0x40018)],
+            local_indirect_edges: &[
+                (0x40010, 0x40018),
+                (0x40010, 0x40020),
+                (0x40200, 0x40204),
+                (0x40314, 0x40308),
+            ],
+            ..emitter::EmitOptions::default()
+        },
+    )
+    .expect("explicit local BCTR fixtures must translate");
+    std::fs::write(out.join("local_indirect.rs"), source).expect("write local indirect fixture");
 }
