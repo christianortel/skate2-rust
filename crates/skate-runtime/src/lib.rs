@@ -89,6 +89,7 @@ impl BootState {
     pub fn from_xex(xex: &[u8]) -> Result<Self> {
         let identity = verify_xex(xex)?;
         let (image, _) = extract_image(xex)?;
+        let image_size = u32::try_from(image.len())?;
         let loader = inspect_loader(xex, &image)?;
         let layout = BootLayout::default();
         let tls_offset = loader
@@ -185,7 +186,12 @@ impl BootState {
             imports,
             header_address: layout.xex_header,
             header_size: identity.payload_offset,
-            virtual_memory: Default::default(),
+            virtual_memory: virtual_memory::NativeVirtualMemory::for_title(
+                loader.image_base,
+                image_size,
+                layout.stack_base,
+                loader.default_stack_size,
+            ),
             tls: tls::NativeTls::new(
                 loader.tls.slot_count,
                 layout.initial_thread,
@@ -282,7 +288,7 @@ impl Services for NativeKernel {
         // Validate only actual inputs. Volatile registers outside a service's
         // contract may remain unknown without fabricating values in evidence.
         let required = match (library.as_str(), ordinal) {
-            ("xboxkrnl.exe", 132 | 302 | 404) => 1 << 3,
+            ("xboxkrnl.exe", 132 | 198 | 302 | 404) => 1 << 3,
             ("xboxkrnl.exe", 299 | 300 | 303) => (1 << 3) | (1 << 4),
             ("xboxkrnl.exe", 204) => 0b1_1111 << 3,
             ("xboxkrnl.exe", 102 | 338) => 1 << 13,
@@ -331,6 +337,11 @@ impl Services for NativeKernel {
             ("xboxkrnl.exe", 204) => {
                 Some(self.virtual_memory.allocate(machine, arguments, target)?)
             }
+            ("xboxkrnl.exe", 198) => Some(self.virtual_memory.query_statistics(
+                machine,
+                arguments[0],
+                target,
+            )?),
             ("xboxkrnl.exe", 293) => {
                 synchronization::enter_critical_section(machine, arguments[0], target)?;
                 None
@@ -407,6 +418,44 @@ mod tests {
             calls: Vec::new(),
         };
         (machine, kernel)
+    }
+    #[test]
+    fn memory_statistics_service_requires_only_known_output_and_records_real_result() {
+        let (mut machine, mut kernel) = fixture();
+        kernel.imports.insert(0x2090, ("xboxkrnl.exe".into(), 198));
+        machine
+            .memory
+            .map(GuestAddr(0x3000), vec![0xa5; 104])
+            .unwrap();
+        machine.memory.store_u32(GuestAddr(0x3000), 104).unwrap();
+        machine.ctx.gpr[3] = 0x3000;
+        machine.invalidate_gpr(3, 0x1234);
+        let before = machine.memory.read::<104>(GuestAddr(0x3000), 4).unwrap();
+        assert_eq!(
+            kernel.call(&mut machine, 0x2090),
+            Err(Fault::UnknownGpr {
+                register: 3,
+                provenance_pc: 0x1234
+            })
+        );
+        assert_eq!(
+            machine.memory.read::<104>(GuestAddr(0x3000), 4).unwrap(),
+            before
+        );
+        machine.mark_gprs_known(1 << 3);
+        for register in 4..8 {
+            machine.invalidate_gpr(register, 0x5678);
+        }
+        kernel.call(&mut machine, 0x2090).unwrap();
+        assert_eq!(machine.ctx.gpr[3], 0);
+        let call = kernel.calls.last().unwrap();
+        assert_eq!(call.arguments, [Some(0x3000), None, None, None, None]);
+        assert_eq!(call.result, Some(0));
+        assert!(call.completed);
+        assert_eq!(
+            machine.memory.load_u32(GuestAddr(0x300c)).unwrap(),
+            32768 - 2
+        );
     }
     #[test]
     fn native_header_lookup_distinguishes_values_pointers_offsets_and_absence() {
