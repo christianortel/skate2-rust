@@ -33,6 +33,19 @@ pub fn reconstruct_name_hash(
     initial_xer: u32,
     initial_ctr: u64,
 ) -> Result<NativeNameHash> {
+    reconstruct_name_hash_registers(bytes, initial_cr, initial_xer, initial_ctr)
+        .map(|(outcome, _)| outcome)
+}
+
+/// Also recover the final r4..r11 intermediates. These become observable when
+/// the real enclosing caller saves unused variadic arguments to its stack.
+/// r0 and r12 remain outside this contract and must still be invalidated.
+pub fn reconstruct_name_hash_registers(
+    bytes: &[u8],
+    initial_cr: u32,
+    initial_xer: u32,
+    initial_ctr: u64,
+) -> Result<(NativeNameHash, [u64; 8])> {
     if bytes.len() > 65_536 {
         return Err("native UI name hash exceeds the bounded input budget".into());
     }
@@ -63,7 +76,23 @@ pub fn reconstruct_name_hash(
         };
         *target = target.wrapping_add(u64::from(byte) << shift);
     }
-    mix(&mut a, &mut b, &mut c);
+    a = a.wrapping_sub(b).wrapping_sub(c) ^ u64::from((c as u32) >> 13);
+    b = b.wrapping_sub(c).wrapping_sub(a) ^ u64::from((a as u32).wrapping_shl(8));
+    c = c.wrapping_sub(a).wrapping_sub(b) ^ u64::from((b as u32) >> 13);
+    a = a.wrapping_sub(b).wrapping_sub(c) ^ u64::from((c as u32) >> 12);
+    b = b.wrapping_sub(c).wrapping_sub(a) ^ u64::from((a as u32).wrapping_shl(16));
+    c = c.wrapping_sub(a).wrapping_sub(b) ^ u64::from((b as u32) >> 5);
+    // The last three mix steps leave these exact intermediates in r4..r11.
+    let r9 = b.wrapping_sub(c);
+    let r10 = a.wrapping_sub(c).wrapping_sub(b);
+    a = r10 ^ u64::from((c as u32) >> 3);
+    let r7 = r9.wrapping_sub(a);
+    let r6 = u64::from((a as u32).wrapping_shl(10));
+    b = r7 ^ r6;
+    let r4 = c.wrapping_sub(b);
+    let r11 = r4.wrapping_sub(a);
+    c = r11 ^ u64::from((b as u32) >> 15);
+    let registers = [r4, b, r6, r7, a, r9, r10, r11];
     let so = initial_xer >> 31;
     let tail_index = (tail.len() as u32).wrapping_sub(1);
     let field = match tail_index.cmp(&10) {
@@ -97,12 +126,15 @@ pub fn reconstruct_name_hash(
             0x827a_f4a8,
         ][tail.len() - 1]
     };
-    Ok(NativeNameHash {
-        result: c,
-        cr,
-        xer,
-        ctr,
-    })
+    Ok((
+        NativeNameHash {
+            result: c,
+            cr,
+            xer,
+            ctr,
+        },
+        registers,
+    ))
 }
 
 #[cfg(test)]
@@ -142,5 +174,24 @@ mod tests {
                 expected
             );
         }
+    }
+    #[test]
+    fn final_volatile_intermediates_match_original_helper() {
+        let bytes: Vec<_> = (0..8).map(|i| ((i * 73 + 8 * 19) ^ 0xa5) as u8).collect();
+        let (outcome, registers) = reconstruct_name_hash_registers(&bytes, 0, 0, 0).unwrap();
+        assert_eq!(outcome.result, 0xffff_fffa_7406_2c7a);
+        assert_eq!(
+            registers,
+            [
+                0x4d04_b52d,
+                0xffff_fffc_fb6f_0cf0,
+                0xf36a_2400,
+                0xffff_fffc_0805_28f0,
+                0x0000_0005_d8fc_da89,
+                0x0000_0001_e102_0379,
+                0x0000_0005_d1f2_a2ca,
+                0xffff_fffa_7407_daa4,
+            ]
+        );
     }
 }

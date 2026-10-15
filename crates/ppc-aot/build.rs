@@ -519,4 +519,85 @@ fn main() {
         emitter::emit(&image, 0xc000, &functions).expect("wide integer fixtures must translate");
     source.push_str(&cases);
     std::fs::write(out.join("wide_integer.rs"), source).expect("write wide integer fixture");
+
+    // Every immediate/register combination executes compiled native statements.
+    let mut programs = Vec::new();
+    for destination in 0..128 {
+        for immediate in 0..32 {
+            let word = (6 << 26)
+                | ((destination & 31) << 21)
+                | (immediate << 16)
+                | ((destination >> 5) << 2)
+                | 0x770;
+            programs.push((0x10000 + (destination * 32 + immediate) * 16, word));
+        }
+    }
+    programs.extend([
+        (0x20000, x_form(3, 5, 7, 87, false)),
+        (0x20010, x_form(5, 5, 7, 87, false)),
+        (0x20020, x_form(7, 5, 7, 87, false)),
+        (0x20030, x_form(3, 0, 7, 87, false)),
+        (0x20040, x_form(3, 5, 0, 87, false)),
+        (0x20050, x_form(0, 0, 0, 87, false)),
+        (0x20060, x_form(3, 4, 0, 954, false)),
+        (0x20070, x_form(3, 3, 0, 954, false)),
+        (0x20080, x_form(3, 5, 7, 215, false)),
+        (0x20090, x_form(5, 5, 7, 215, false)),
+        (0x200a0, x_form(7, 5, 7, 215, false)),
+        (0x200b0, x_form(3, 0, 7, 215, false)),
+        (0x200c0, x_form(3, 5, 0, 215, false)),
+        (0x200d0, x_form(0, 0, 0, 215, false)),
+    ]);
+    let mut image = vec![0; 0x100e0];
+    let functions: Vec<_> = programs
+        .into_iter()
+        .map(|(address, word)| {
+            let start = (address - 0x10000) as usize;
+            image[start..start + 4].copy_from_slice(&word.to_be_bytes());
+            image[start + 4..start + 8].copy_from_slice(&0x4e800020_u32.to_be_bytes());
+            emitter::Function {
+                address,
+                instructions: 2,
+            }
+        })
+        .collect();
+    let source = emitter::emit(&image, 0x10000, &functions)
+        .expect("immediate vector/indexed byte fixtures must translate");
+    std::fs::write(out.join("vector_immediate_byte.rs"), source)
+        .expect("write immediate vector/indexed byte fixture");
+
+    let mut programs: Vec<(u32, u32)> = Vec::new();
+    for register in 0..32 {
+        programs.push((
+            0x30000 + register * 16,
+            (50 << 26) | (register << 21) | (3 << 16),
+        ));
+        programs.push((
+            0x30200 + register * 16,
+            (54 << 26) | (register << 21) | (3 << 16),
+        ));
+    }
+    programs.extend([
+        (0x30400, (50 << 26) | (31 << 21) | 0xfff8),
+        (0x30410, (54 << 26) | (31 << 21) | 0xfff8),
+        (0x30420, (50 << 26) | (30 << 21) | (3 << 16) | 0xfff8),
+        (0x30430, (54 << 26) | (30 << 21) | (3 << 16) | 0xfff8),
+    ]);
+    let mut image = vec![0; 0x440];
+    let functions: Vec<_> = programs
+        .into_iter()
+        .map(|(address, word)| {
+            let start = (address - 0x30000) as usize;
+            image[start..start + 4].copy_from_slice(&word.to_be_bytes());
+            image[start + 4..start + 8].copy_from_slice(&0x4e800020_u32.to_be_bytes());
+            emitter::Function {
+                address,
+                instructions: 2,
+            }
+        })
+        .collect();
+    let source = emitter::emit(&image, 0x30000, &functions)
+        .expect("raw floating double memory fixtures must translate");
+    std::fs::write(out.join("floating_double_memory.rs"), source)
+        .expect("write raw floating double memory fixture");
 }

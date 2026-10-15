@@ -329,6 +329,9 @@ pub fn emit_with_options(
                 31 if xo == 23 && w & 1 == 0 => format!(
                     "m.ctx.gpr[{d}] = u64::from(m.memory.load_u32(m.indexed_ea({a},{b}))?);"
                 ),
+                31 if xo == 87 && w & 1 == 0 => format!(
+                    "m.ctx.gpr[{d}] = u64::from(m.memory.read::<1>(m.indexed_ea({a},{b}),1)?[0]);"
+                ),
                 31 if xo == 24 && w & 1 == 0 => format!(
                     "m.ctx.gpr[{a}] = u64::from((m.ctx.gpr[{d}] as u32).checked_shl((m.ctx.gpr[{b}] & 63) as u32).unwrap_or(0));"
                 ),
@@ -345,6 +348,9 @@ pub fn emit_with_options(
                 ),
                 31 if xo == 151 && w & 1 == 0 => {
                     format!("m.memory.store_u32(m.indexed_ea({a},{b}),m.ctx.gpr[{d}] as u32)?;")
+                }
+                31 if xo == 215 && w & 1 == 0 => {
+                    format!("m.memory.write(m.indexed_ea({a},{b}),[m.ctx.gpr[{d}] as u8],1)?;")
                 }
                 8 => format!("m.ctx.gpr[{d}] = m.subfic(m.ctx.gpr[{a}],{imm}_i16)?;"),
                 12 | 13 => format!(
@@ -378,6 +384,10 @@ pub fn emit_with_options(
                 58 if w & 3 == 0 => {
                     format!("m.ctx.gpr[{d}] = m.memory.load_u64(m.ea({a},{imm}))?;")
                 }
+                50 => {
+                    format!("m.ctx.fpr[{d}] = f64::from_bits(m.memory.load_u64(m.ea({a},{imm}))?);")
+                }
+                54 => format!("m.memory.store_u64(m.ea({a},{imm}),m.ctx.fpr[{d}].to_bits())?;"),
                 62 if w & 3 == 0 => format!("m.memory.store_u64(m.ea({a},{imm}),m.ctx.gpr[{d}])?;"),
                 58 if w & 3 == 1 && a != 0 && a != d => format!(
                     "let ea = m.ea({a},{}); let value = m.memory.load_u64(ea)?; m.ctx.gpr[{d}] = value; m.ctx.gpr[{a}] = u64::from(ea.0);",
@@ -686,6 +696,13 @@ pub fn emit_with_options(
                         "let source = m.ctx.vr[{source}]; m.ctx.vr[{destination}] = std::array::from_fn(|i| source[{index}]);"
                     )
                 }
+                6 if w & 0xfff3 == 0x770 => {
+                    let destination = d | (((w >> 2) & 3) as usize * 32);
+                    let immediate = i32::from(((a as i8) << 3) >> 3);
+                    format!(
+                        "let word = ({immediate}_i32).to_be_bytes(); m.ctx.vr[{destination}] = std::array::from_fn(|i| word[i % 4]);"
+                    )
+                }
                 _ => return Err(error(pc, w)),
             };
             let (reads, writes) =
@@ -753,6 +770,16 @@ mod tests {
             0x7ce34dd2,
             0x7d4807b5,
             0x7d480fb4,
+            0x1be00f74, // VSPLTISW128 unused VB field must be zero.
+            0x1be00775, // VSPLTISW128 unused source extension must be zero.
+            0x1be00776,
+            0x1be00764, // Different vector opcode is not the immediate splat.
+            0x7c6538af, // LBZX has no record form.
+            0x7c6539af, // STBX has no record form.
+            0xcc030000, // Floating double update forms are not implemented.
+            0xdc030000,
+            0x7c0324ae, // Floating double indexed forms are not implemented.
+            0x7c0325ae,
         ] {
             let image: Vec<u8> = [word, 0x4e800020]
                 .into_iter()
