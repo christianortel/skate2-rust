@@ -19,6 +19,14 @@ fn rotate_doubleword(source: u32, target: u32, shift: u32, end: u32) -> u32 {
         | 4
         | ((shift & 32) >> 4)
 }
+fn vector_memory(register: u32, a: u32, b: u32, store: bool) -> u32 {
+    (4 << 26)
+        | ((register & 31) << 21)
+        | (a << 16)
+        | (b << 11)
+        | ((register >> 5) << 2)
+        | if store { 0x1c3 } else { 0xc3 }
+}
 fn main() {
     println!("cargo:rerun-if-changed=src/lib.rs");
     println!("cargo:rerun-if-changed=src/control.rs");
@@ -34,6 +42,12 @@ fn main() {
         (0x1050, &[0xc0030000, 0x4e800020]), // lfs f0,0(r3); blr
         (0x1060, &[0xd0030000, 0x4e800020]), // stfs f0,0(r3); blr
         (0x1070, &[0x7d8802a6, 0x4bffffad, 0x7d8803a6, 0x4e800020]), // preserved LR
+        (0x1080, &[0xec011024, 0x4e800020]), // fdivs f0,f1,f2; blr
+        (0x1090, &[0xec01102a, 0x4e800020]), // fadds f0,f1,f2; blr
+        (
+            0x10a0,
+            &[0xc0230000, 0xc0430004, 0xec011024, 0xd0030008, 0x4e800020],
+        ), // loads, divide, store: an inexact result must survive status-preserving memory operations
         (
             0x1100,
             &[
@@ -96,6 +110,8 @@ fn main() {
         (0x17c0, &[rotate(20, 4, 4, 8, 16, 23), 0x4e800020]),
         (0x16a0, &[x_form(5, 3, 4, 459, false), 0x4e800020]),
         (0x16b0, &[x_form(5, 3, 4, 235, true), 0x4e800020]),
+        (0x1640, &[x_form(5, 3, 4, 235, false), 0x4e800020]),
+        (0x1650, &[x_form(3, 3, 4, 235, false), 0x4e800020]),
         (
             0x16c0,
             &[(3 << 26) | (6 << 21) | (3 << 16), 0x38800007, 0x4e800020],
@@ -345,10 +361,11 @@ fn main() {
     for spr in [8, 9] {
         guards.push((x_form(9, spr, 0, 467, false), rd));
     }
-    guards.push((
-        (4 << 26) | (9 << 21) | (5 << 16) | (7 << 11) | (28 << 4) | 3,
-        ra | rb,
-    ));
+    for store in [false, true] {
+        guards.push((vector_memory(9, 5, 7, store), ra | rb));
+        guards.push((vector_memory(63, 0, 7, store), rb));
+        guards.push((vector_memory(127, 5, 0, store), ra | 1));
+    }
     // RA=0 ignores r0; RB=0 is an actual register input.
     guards.push((x_form(9, 0, 7, 23, false), rb));
     guards.push((x_form(9, 5, 0, 23, false), ra | 1));
@@ -371,4 +388,33 @@ fn main() {
         emitter::emit(&image, 0x3000, &functions).expect("operand guard fixtures must translate");
     source.push_str(&expectations);
     std::fs::write(out.join("guard_aot.rs"), source).expect("write operand guard fixture");
+
+    // All seven vector register bits, separately inspectable loads and stores.
+    let mut programs: Vec<(u32, u32)> = (0..128)
+        .flat_map(|v| {
+            [
+                (0x4000 + v * 16, vector_memory(v, 5, 7, false)),
+                (0x5000 + v * 16, vector_memory(v, 5, 7, true)),
+            ]
+        })
+        .collect();
+    programs.extend([
+        (0x4800, vector_memory(127, 0, 7, false)),
+        (0x4810, vector_memory(63, 5, 0, false)),
+        (0x4820, vector_memory(95, 0, 0, false)),
+    ]);
+    let mut image = vec![0; 0x1800];
+    let mut functions = Vec::new();
+    for (address, word) in programs {
+        let offset = (address - 0x4000) as usize;
+        image[offset..offset + 4].copy_from_slice(&word.to_be_bytes());
+        image[offset + 4..offset + 8].copy_from_slice(&0x4e800020_u32.to_be_bytes());
+        functions.push(emitter::Function {
+            address,
+            instructions: 2,
+        });
+    }
+    let source = emitter::emit(&image, 0x4000, &functions)
+        .expect("strict vector memory fixtures must translate");
+    std::fs::write(out.join("vector_memory.rs"), source).expect("write vector memory fixture");
 }

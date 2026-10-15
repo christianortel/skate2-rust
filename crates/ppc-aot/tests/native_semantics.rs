@@ -15,6 +15,10 @@ mod native_blocks {
 mod guards {
     include!(concat!(env!("OUT_DIR"), "/guard_aot.rs"));
 }
+#[allow(unused_imports, unused_variables)]
+mod vector_memory {
+    include!(concat!(env!("OUT_DIR"), "/vector_memory.rs"));
+}
 fn machine() -> Machine {
     let mut m = Machine::default();
     m.ctx.lr = 0x8003;
@@ -22,6 +26,187 @@ fn machine() -> Machine {
     m.ctx.ctr = 0x1020;
     m.memory.map(GuestAddr(0x2000), vec![0; 16]).unwrap();
     m
+}
+
+#[test]
+fn compiled_float_division_commits_value_and_flags_then_stores_with_sticky_status() {
+    let mut m = machine();
+    m.memory
+        .store_u32(GuestAddr(0x2000), 1_f32.to_bits())
+        .unwrap();
+    m.memory
+        .store_u32(GuestAddr(0x2004), 50_f32.to_bits())
+        .unwrap();
+    m.ctx.cr = 0x1234_5678;
+    m.ctx.xer = 0xa000_0000;
+    fixture::dispatch(&mut m, 0x10a0).unwrap();
+    assert_eq!(m.ctx.fpr[0].to_bits(), 0x3f94_7ae1_4000_0000);
+    assert_eq!(m.ctx.fpscr, 0x8202_4000);
+    assert_eq!(m.memory.load_u32(GuestAddr(0x2008)).unwrap(), 0x3ca3_d70a);
+    assert_eq!((m.ctx.cr, m.ctx.xer), (0x1234_5678, 0xa000_0000));
+    let status = m.ctx.fpscr;
+    fixture::dispatch(&mut m, 0x1050).unwrap(); // another lfs after XX/FX were set
+    assert_eq!(m.ctx.fpscr, status);
+    assert_eq!(m.ctx.fpr[0], 1.0);
+    m.ctx.fpr[1] = 1.5;
+    m.ctx.fpr[2] = -0.5;
+    fixture::dispatch(&mut m, 0x1090).unwrap();
+    assert_eq!(m.ctx.fpr[0], 1.0);
+    assert_eq!(m.ctx.fpscr, 0x8200_4000); // exact add clears FI; XX/FX stay set
+    assert_eq!((m.ctx.cr, m.ctx.xer), (0x1234_5678, 0xa000_0000));
+}
+
+#[test]
+fn compiled_float_failures_preserve_destination_and_status() {
+    for (target, a, b, status) in [
+        (0x1080, 1.0, 0.0, 0),
+        (0x1080, 1.0, 3.0, 1),
+        (0x1080, 1.0, f64::NAN, 0),
+        (0x1080, f64::from(f32::MIN_POSITIVE), 2.0, 0x8207_f000),
+        (0x1080, f64::from(f32::MAX), 0.5, 0),
+        (0x1090, 1.0, 2_f64.powi(-30), 0x8207_f000),
+        (0x1090, 1.0, 2.0, 0x80),
+    ] {
+        let mut m = machine();
+        m.ctx.fpr[0] = f64::from_bits(0x7ff8_1234_5678_9abc);
+        m.ctx.fpr[1] = a;
+        m.ctx.fpr[2] = b;
+        m.ctx.fpscr = status;
+        m.ctx.cr = 0x1234_5678;
+        m.ctx.xer = 0xa000_0000;
+        let before = m.ctx.fpr.map(f64::to_bits);
+        assert_eq!(
+            fixture::dispatch(&mut m, target),
+            Err(Fault::UnsupportedFloatingPoint)
+        );
+        assert_eq!(m.ctx.fpr.map(f64::to_bits), before);
+        assert_eq!(m.ctx.fpscr, status);
+        assert_eq!((m.ctx.cr, m.ctx.xer), (0x1234_5678, 0xa000_0000));
+        assert_eq!(m.memory.read::<16>(GuestAddr(0x2000), 1).unwrap(), [0; 16]);
+    }
+}
+
+#[test]
+fn vector_memory_preserves_guest_byte_order_and_all_extended_register_indices() {
+    let bytes: Vec<u8> = (0..64).map(|i| (i * 37 + 11) as u8).collect();
+    for register in 0..128 {
+        for low_bits in 0..16 {
+            let mut m = Machine::default();
+            m.ctx.lr = 0x8000;
+            m.ctx.cr = 0x87654321;
+            m.ctx.xer = 0xfedcba98;
+            m.ctx.gpr[5] = 0xfeed0000_00006000;
+            m.ctx.gpr[7] = 16 + low_bits;
+            m.ctx.vr = [[0xa5; 16]; 128];
+            m.memory.map(GuestAddr(0x6000), bytes.clone()).unwrap();
+            let gprs = m.ctx.gpr;
+            vector_memory::dispatch(&mut m, 0x4000 + register as u32 * 16).unwrap();
+            let mut expected = [[0xa5; 16]; 128];
+            expected[register].copy_from_slice(&bytes[16..32]);
+            assert_eq!(m.ctx.vr, expected, "register {register}, offset {low_bits}");
+            assert_eq!(m.ctx.gpr, gprs);
+            assert_eq!((m.ctx.cr, m.ctx.xer), (0x87654321, 0xfedcba98));
+            assert_eq!(
+                m.memory
+                    .read::<64>(GuestAddr(0x6000), 1)
+                    .unwrap()
+                    .as_slice(),
+                bytes
+            );
+            // Store in another aligned slot: all surrounding bytes must survive.
+            m.ctx.gpr[7] = 32 + low_bits;
+            vector_memory::dispatch(&mut m, 0x5000 + register as u32 * 16).unwrap();
+            let mut expected_bytes = bytes.clone();
+            expected_bytes[32..48].copy_from_slice(&bytes[16..32]);
+            assert_eq!(
+                m.memory
+                    .read::<64>(GuestAddr(0x6000), 1)
+                    .unwrap()
+                    .as_slice(),
+                expected_bytes
+            );
+            assert_eq!(m.ctx.vr, expected);
+            assert_eq!((m.ctx.cr, m.ctx.xer), (0x87654321, 0xfedcba98));
+        }
+    }
+}
+
+#[test]
+fn vector_load_zero_base_index_zero_and_address_wrapping_are_distinct() {
+    for (entry, register, ra, rb) in [
+        (0x4800, 127, 0xffff_ffff_0000_ffff, 0x600f),
+        (0x4810, 63, 0x6000, 15),
+        (0x4820, 95, 0, 0x6007),
+        (0x4000, 0, 0xffff_fff0, 0x602f),
+    ] {
+        let mut m = Machine::default();
+        m.ctx.lr = 0x8000;
+        m.ctx.gpr[0] = rb;
+        m.ctx.gpr[5] = ra;
+        m.ctx.gpr[7] = rb;
+        if entry == 0x4800 {
+            m.ctx.gpr[0] = ra;
+            m.invalidate_gpr(0, 0x9990); // RA=0 does not consume r0.
+        }
+        m.memory.map(GuestAddr(0x6000), (0..32).collect()).unwrap();
+        vector_memory::dispatch(&mut m, entry).unwrap();
+        let start = if entry == 0x4000 { 16 } else { 0 };
+        assert_eq!(
+            m.ctx.vr[register],
+            std::array::from_fn(|i| (start + i) as u8)
+        );
+    }
+}
+
+#[test]
+fn vector_load_unknown_or_unmapped_address_never_overwrites_destination() {
+    for (entry, unknown) in [
+        (0x4000, Some(5)),
+        (0x4000, Some(7)),
+        (0x4810, Some(0)),
+        (0x4820, Some(0)),
+        (0x4000, None),
+    ] {
+        let mut m = Machine::default();
+        m.ctx.lr = 0x8000;
+        m.ctx.gpr[5] = 0x6000;
+        m.ctx.gpr[7] = 0;
+        m.ctx.gpr[0] = 0x6000;
+        m.ctx.vr = [[0x5a; 16]; 128];
+        m.ctx.cr = 0x12345678;
+        m.ctx.xer = 0x87654321;
+        if let Some(register) = unknown {
+            m.memory.map(GuestAddr(0x6000), vec![0xa5; 16]).unwrap();
+            m.invalidate_gpr(register, 0x9990);
+        } else {
+            // A vector cannot straddle separate regions even if adjacent.
+            m.memory.map(GuestAddr(0x6000), vec![0xa5; 8]).unwrap();
+            m.memory.map(GuestAddr(0x6008), vec![0xa5; 8]).unwrap();
+        }
+        let gprs = m.ctx.gpr;
+        let result = vector_memory::dispatch(&mut m, entry);
+        if let Some(register) = unknown {
+            assert_eq!(
+                result,
+                Err(Fault::UnknownGpr {
+                    register,
+                    provenance_pc: 0x9990
+                })
+            );
+            assert!(!m.gpr_known(register));
+        } else {
+            assert_eq!(
+                result,
+                Err(Fault::Unmapped {
+                    address: GuestAddr(0x6000),
+                    length: 16
+                })
+            );
+        }
+        assert_eq!(m.ctx.vr, [[0x5a; 16]; 128]);
+        assert_eq!(m.ctx.gpr, gprs);
+        assert_eq!((m.ctx.cr, m.ctx.xer), (0x12345678, 0x87654321));
+    }
 }
 #[test]
 fn compiled_lr_transfers_reject_unsupported_returns_and_tail_calls() {
@@ -424,7 +609,7 @@ fn compiled_unsigned_division_ignores_upper_words_and_rejects_zero_divisor() {
 }
 
 #[test]
-fn compiled_signed_multiply_records_exact_words_and_refuses_wider_products() {
+fn compiled_signed_multiply_records_results_only_when_mode_classifications_agree() {
     for (a, b, product, cr) in [(1, 196, 196, 5), (-7, 9, -63, 9), (0, -5, 0, 3)] {
         let mut m = machine();
         m.ctx.gpr[3] = a as i64 as u64;
@@ -446,6 +631,94 @@ fn compiled_signed_multiply_records_exact_words_and_refuses_wider_products() {
         Err(Fault::UnsupportedIntegerState)
     );
     assert_eq!((m.ctx.gpr[5], m.ctx.cr), (0xabcd, 0x12345678));
+    for (a, b, expected, cr) in [
+        (0x4000_0001_u32, 8_u32, 0x0000_0002_0000_0008_u64, 5),
+        (0xbfff_ffff, 8, 0xffff_fffd_ffff_fff8, 9),
+    ] {
+        let mut m = machine();
+        m.ctx.gpr[3] = u64::from(a);
+        m.ctx.gpr[4] = u64::from(b);
+        m.ctx.cr = 0x1234_5678;
+        m.ctx.xer = 0x8000_0000;
+        bounded::dispatch(&mut m, 0x16b0).unwrap();
+        assert_eq!(m.ctx.gpr[5], expected);
+        assert_eq!(m.ctx.cr, (cr << 28) | 0x0234_5678);
+        assert_eq!(m.ctx.xer, 0x8000_0000);
+    }
+    for (a, b) in [(0x8000_0000_u32, 2_u32), (0x8000_0000, 0x8000_0000)] {
+        let mut m = machine();
+        m.ctx.gpr[3] = u64::from(a);
+        m.ctx.gpr[4] = u64::from(b);
+        m.ctx.gpr[5] = 0xfeed_beef;
+        m.ctx.cr = 0x1234_5678;
+        m.ctx.xer = 0xa000_0000;
+        m.invalidate_gpr(5, 0x9990);
+        assert_eq!(
+            bounded::dispatch(&mut m, 0x16b0),
+            Err(Fault::UnsupportedIntegerState)
+        );
+        assert_eq!(
+            (m.ctx.gpr[5], m.ctx.cr, m.ctx.xer),
+            (0xfeed_beef, 0x1234_5678, 0xa000_0000)
+        );
+        assert!(!m.gpr_known(5));
+    }
+}
+
+#[test]
+fn compiled_mullw_keeps_full_product_ignores_operand_upper_words_and_allows_aliases() {
+    let operands = [
+        0_u32,
+        1,
+        2,
+        0x7fff_ffff,
+        0x8000_0000,
+        0xffff_ffff,
+        0x811c_9dc5,
+        0x0100_0193,
+        0x4000_0001,
+    ];
+    for a in operands {
+        for b in operands {
+            // Wider arithmetic supplies the independent mathematical expected value.
+            let signed_a = i128::from(a)
+                - if a & 0x8000_0000 != 0 {
+                    1_i128 << 32
+                } else {
+                    0
+                };
+            let signed_b = i128::from(b)
+                - if b & 0x8000_0000 != 0 {
+                    1_i128 << 32
+                } else {
+                    0
+                };
+            let expected = (signed_a * signed_b) as u64;
+            for (entry, destination) in [(0x1640, 5), (0x1650, 3)] {
+                let mut m = machine();
+                m.ctx.gpr[3] = 0x1234_5678_0000_0000 | u64::from(a);
+                m.ctx.gpr[4] = 0xfedc_ba98_0000_0000 | u64::from(b);
+                m.ctx.cr = 0x1234_5678;
+                m.ctx.xer = 0xe000_0000;
+                m.ctx.fpscr = 0x8202_4000;
+                let mut registers = m.ctx.gpr;
+                registers[destination] = expected;
+                bounded::dispatch(&mut m, entry).unwrap();
+                assert_eq!(m.ctx.gpr, registers, "{a:08x} * {b:08x}");
+                assert_eq!(
+                    (m.ctx.cr, m.ctx.xer, m.ctx.fpscr),
+                    (0x1234_5678, 0xe000_0000, 0x8202_4000)
+                );
+            }
+        }
+    }
+    // First FNV seed multiply: neither zero-extension nor sign-extension of
+    // the low product word preserves the architectural result.
+    let mut m = machine();
+    m.ctx.gpr[3] = 0x811c_9dc5;
+    m.ctx.gpr[4] = 0x0100_0193;
+    bounded::dispatch(&mut m, 0x1640).unwrap();
+    assert_eq!(m.ctx.gpr[5], 0xff81_1bd6_050c_5d1f);
 }
 
 #[test]

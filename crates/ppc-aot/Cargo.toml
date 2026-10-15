@@ -6,3 +6,6 @@ license = "MIT"
 
 [dependencies]
 ppc-runtime = { path = "../ppc-runtime" }
+
+[dev-dependencies]
+sha2.workspace = true

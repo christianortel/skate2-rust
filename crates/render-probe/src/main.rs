@@ -7,6 +7,20 @@ mod private_output;
 fn run() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
+        Some("inspect-native-flow") if args.len()==3=>{
+            let input=read_bounded(Path::new(&args[1]),MAX_DECODED)?;
+            let report=ui_native::inspect_flow(&input)?;
+            let output=private_output::prepare(&std::env::current_dir().map_err(|e|e.to_string())?,Path::new(&args[2]),"json").map_err(|e|e.to_string())?;
+            private_output::replace_atomically(&output,&serde_json::to_vec_pretty(&report).map_err(|e|e.to_string())?).map_err(|e|e.to_string())?;
+            println!("{}",serde_json::json!({"status":"static-native-flow-contract-only","templates":report["templates"].as_array().map(Vec::len),"input_enums":report["input_enums"].as_array().map(Vec::len),"executed":false}));
+        }
+        Some("probe-template-registration") if args.len()==5=>{
+            let inputs:Vec<_>=args[1..4].iter().map(|p|read_bounded(Path::new(p),MAX_DECODED)).collect::<Result<_>>()?;
+            let report=ui_script::probe_template_registration(&inputs[0],&inputs[1],&inputs[2])?;
+            let output=private_output::prepare(&std::env::current_dir().map_err(|e|e.to_string())?,Path::new(&args[4]),"json").map_err(|e|e.to_string())?;
+            private_output::replace_atomically(&output,&serde_json::to_vec_pretty(&report).map_err(|e|e.to_string())?).map_err(|e|e.to_string())?;
+            println!("{}",serde_json::json!({"status":report["status"],"callback_cases":report["callback_cases"].as_array().map(Vec::len),"omitted_cases":report["omitted_cases"].as_array().map(Vec::len),"native_flow_complete":false,"renderer_submission":false}));
+        }
         Some("execute-screenmanager") if args.len()==4=>{
             let apt=read_bounded(Path::new(&args[1]),MAX_DECODED)?;
             let constants=read_bounded(Path::new(&args[2]),MAX_DECODED)?;
@@ -105,7 +119,7 @@ fn run() -> Result<()> {
             let frames: Vec<FrameSample> = serde_json::from_slice(&read_bounded(Path::new(&args[1]),64*1024*1024)?).map_err(|e| e.to_string())?;
             println!("{}",serde_json::to_string_pretty(&summarize_timing(&frames)?).map_err(|e| e.to_string())?);
         }
-        _ => return Err("usage: render-probe execute-screenmanager APT CONST private/REPORT.json | execute-ui-constructor APT CONST GEO RX2 hd|sd pal|ntsc private/REPORT.json | add-ui-text SCENE LABELS VALUES BMPFONT RX2 private/SCENE.json | inspect-actions APT CONST OFFSET private/REPORT.json | inspect-language LABELS VALUES private/REPORT.json | inspect-font BMPFONT RX2 private/REPORT.json | inspect-big ARCHIVE | extract-big ARCHIVE ENTRY OUTPUT | recover-ui APT CONST GEO RX2 private/SCENE.json FRAME | render-ui SCENE.json private/OUTPUT.png vulkan|dx12 (gpu feature) | validate-workload MANIFEST.json | accept-workload MANIFEST.json | summarize-timing SAMPLES.json".into()),
+        _ => return Err("usage: render-probe inspect-native-flow IMAGE private/REPORT.json | probe-template-registration APT CONST IMAGE private/REPORT.json | execute-screenmanager APT CONST private/REPORT.json | execute-ui-constructor APT CONST GEO RX2 hd|sd pal|ntsc private/REPORT.json | add-ui-text SCENE LABELS VALUES BMPFONT RX2 private/SCENE.json | inspect-actions APT CONST OFFSET private/REPORT.json | inspect-language LABELS VALUES private/REPORT.json | inspect-font BMPFONT RX2 private/REPORT.json | inspect-big ARCHIVE | extract-big ARCHIVE ENTRY OUTPUT | recover-ui APT CONST GEO RX2 private/SCENE.json FRAME | render-ui SCENE.json private/OUTPUT.png vulkan|dx12 (gpu feature) | validate-workload MANIFEST.json | accept-workload MANIFEST.json | summarize-timing SAMPLES.json".into()),
     }
     Ok(())
 }

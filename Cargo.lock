@@ -620,6 +620,7 @@ name = "ppc-aot"
 version = "0.1.0"
 dependencies = [
  "ppc-runtime",
+ "sha2",
 ]
 
 [[package]]

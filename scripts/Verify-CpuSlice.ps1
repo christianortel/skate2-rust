@@ -11,9 +11,9 @@ try {
     if (!(Test-Path -LiteralPath $MappedImage) -or !(Test-Path -LiteralPath $FunctionSpec) -or !(Test-Path -LiteralPath $Harness)) {
         throw 'Private image, function inventory, and harness are required. These game-derived inputs are not distributed with source.'
     }
-    cargo test -p ppc-runtime -p ppc-aot --offline
+    cargo test -p ppc-runtime -p ppc-aot --locked --offline
     if ($LASTEXITCODE -ne 0) { throw 'CPU crate tests failed' }
-    cargo run -p ppc-aot --offline -- $MappedImage 82000000 $FunctionSpec private/cpu/generated.rs
+    cargo run -p ppc-aot --locked --offline -- $MappedImage 82000000 $FunctionSpec private/cpu/generated.rs
     if ($LASTEXITCODE -ne 0) { throw 'AOT generation failed' }
     rustc --edition=2024 --crate-name ppc_runtime --crate-type rlib -C opt-level=2 crates/ppc-runtime/src/lib.rs -o private/cpu/libppc_runtime.rlib
     if ($LASTEXITCODE -ne 0) { throw 'Runtime compilation failed' }
@@ -23,8 +23,11 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'Native slice checks failed' }
     $rustHash = (Get-FileHash -LiteralPath private/cpu/rust-windows.snapshots.bin -Algorithm SHA256).Hash
     if (Test-Path -LiteralPath private/cpu/cpp-windows.snapshots.bin) {
-        $referenceHash = (Get-FileHash -LiteralPath private/cpu/cpp-windows.snapshots.bin -Algorithm SHA256).Hash
-        if ($rustHash -ne $referenceHash) { throw "Reference mismatch: Rust $rustHash versus C++ $referenceHash" }
-        Write-Output "Snapshot SHA-256 matches existing local C++ evidence: $rustHash"
+        & node --test tools/cpu-slice-snapshots.test.mjs
+        if ($LASTEXITCODE -ne 0) { throw 'Snapshot comparator regression checks failed' }
+        $comparison = 'private/evidence/windows-real-slice-status-' + [DateTime]::UtcNow.ToString('yyyyMMddTHHmmssfffffffZ') + '.json'
+        & node tools/compare-cpu-slice.mjs private/cpu/rust-windows.snapshots.bin private/cpu/cpp-windows.snapshots.bin $comparison
+        if ($LASTEXITCODE -ne 0) { throw 'CPU reference or independent floating status comparison failed' }
+        Write-Output "Rust snapshot SHA-256: $rustHash; legacy data and corrected floating status verified in $comparison"
     } else { Write-Output "Rust snapshot SHA-256: $rustHash; C++ oracle evidence has not been generated locally." }
 } finally { Pop-Location }

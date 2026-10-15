@@ -148,6 +148,10 @@ impl Machine {
                 return if name == "length" {
                     // AptArray getter 827FE290, wordlist id 1: load +40.
                     Ok(Some(Value::Number(elements.len() as f64)))
+                } else if array_data_name(name) && self.objects[id].fields.contains_key(name) {
+                    // Non-index strings fall through to the array's hash at
+                    // 827FEC84. Missing/inherited property semantics stay strict.
+                    Ok(self.objects[id].fields.get(name).cloned())
                 } else {
                     Err(format!("unimplemented Array property {name}"))
                 };
@@ -171,7 +175,7 @@ impl Machine {
     }
     fn set(&mut self, object: &Value, name: String, value: Value) -> Result<()> {
         let id = object.object()?;
-        if self.objects[id].array.is_some() {
+        if self.objects[id].array.is_some() && !array_data_name(&name) {
             return Err(format!("unimplemented Array property write {name}"));
         }
         if self.objects[id].fields.len() >= 4096 && !self.objects[id].fields.contains_key(&name) {
@@ -636,6 +640,16 @@ impl Machine {
                     self.objects[id].constructing = false;
                     frame.stack.push(Value::Object(id));
                 }
+                "InitArray" => {
+                    // 82817148 reads the count, then takes topmost value first
+                    // into element zero. It directly allocates type14; unlike
+                    // NewObject it neither attaches a class nor calls it.
+                    let elements = frame.arguments()?;
+                    let id = self.alloc(format!("array-literal@{:#x}", self.offset), false)?;
+                    self.events.push(json!({"offset":self.offset,"event":"initialize-array","object":id,"apt_type":14,"length":elements.len(),"original_handler":"0x82817148"}));
+                    self.objects[id].array = Some(elements);
+                    frame.stack.push(Value::Object(id));
+                }
                 "Extends" => {
                     let superclass = frame.pop()?.object()?;
                     let subclass = frame.pop()?.object()?;
@@ -695,6 +709,30 @@ impl Machine {
         }
         Ok(Value::Undefined)
     }
+}
+fn array_data_name(name: &str) -> bool {
+    // The reached template names take the ordinary hash fallback. Numeric,
+    // built-in, special prototype and coercion-sensitive names stay unsupported.
+    name.bytes().next().is_some_and(|b| b.is_ascii_alphabetic())
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        && !matches!(
+            name,
+            "length"
+                | "pop"
+                | "sort"
+                | "shift"
+                | "sortOn"
+                | "unshift"
+                | "toString"
+                | "join"
+                | "concat"
+                | "push"
+                | "slice"
+                | "splice"
+                | "reverse"
+                | "prototype"
+                | "constructor"
+        )
 }
 /// Prove that a nested function cannot observe an omitted lexical environment.
 /// The recovered wrappers are straight-line, anonymous functions using only the
@@ -858,6 +896,15 @@ fn execute_movie(
     scene: &UiScene,
     display_inputs: Option<(bool, bool)>,
 ) -> Result<Json> {
+    execute_movie_state(apt, constants, scene, display_inputs).map(|(_, report)| report)
+}
+
+fn execute_movie_state(
+    apt: &[u8],
+    constants: &[u8],
+    scene: &UiScene,
+    display_inputs: Option<(bool, bool)>,
+) -> Result<(Machine, Json)> {
     if scene.frame != 0
         || scene.inputs_sha256.get("apt") != Some(&sha256(apt))
         || scene.inputs_sha256.get("const") != Some(&sha256(constants))
@@ -1005,8 +1052,108 @@ fn execute_movie(
         }
     }
     let objects:Vec<_>=machine.objects.iter().enumerate().map(|(id,o)|json!({"id":id,"name":o.name,"prototype":o.prototype,"fields":o.fields.iter().map(|(k,v)|(k,machine.describe(v))).collect::<BTreeMap<_,_>>(),"flags":o.flags,"array":o.array.as_ref().map(|elements|json!({"apt_type":14,"length":elements.len(),"elements":elements.iter().map(|value|machine.describe(value)).collect::<Vec<_>>() }))})).collect();
+    let report = json!({"format":"skate2-bounded-apt-execution-v1","profile":if display_inputs.is_some(){"legal-screen"}else{"screen-manager"},"status":if fault.is_some(){"blocked"}else{"completed-bounded-script"},"apt_sha256":sha256(apt),"const_sha256":sha256(constants),"inputs":display_inputs.map(|(hd,pal)|json!({"high_def":hd,"pal":pal})),"fault":fault,"source_blocks":source,"instructions_attempted":machine.steps,"instructions_completed":machine.completed,"trace":machine.trace,"events":machine.events,"objects":objects,"constructor_complete":fault.is_none(),"renderer_submission":false,"original_runtime_parity":false,"full_game_boot":false,"limitation":"APT game-script subset only. Original lifecycle/host state is unresolved; unsupported methods stop without a dummy result. No blocked state is sent to a renderer."});
+    Ok((machine, report))
+}
+
+/// Focused original callback test; explicitly separate from Flow lifecycle.
+/// Uses verified native table inputs and definitions reached before the strict
+/// helper stop. It never returns to or resumes that blocked constructor.
+pub fn probe_template_registration(apt: &[u8], constants: &[u8], image: &[u8]) -> Result<Json> {
+    let contract = crate::ui_native::inspect_flow(image)?;
+    if sha256(apt) != "077bfcfb3bddd1f2b1f6bed2ff45e20e87d20440f5f0bb035505a875a6f3b792"
+        || sha256(constants) != "39212f8ab2588ad6b8b7b7a9564888c8f0876d003bca10dfaeeb348f327ce445"
+    {
+        return Err("unrecognized helper for isolated original callback test".into());
+    }
+    let scene = crate::ui_assets::recover_script_movie(apt, constants)?;
+    let (mut machine, setup) = execute_movie_state(apt, constants, &scene, None)?;
+    if setup["fault"]["offset"] != 1168
+        || setup["instructions_completed"] != 386
+        || setup["constructor_complete"] != false
+    {
+        return Err("isolated template test requires the preserved Flow stop".into());
+    }
+    machine.steps = 0;
+    machine.completed = 0;
+    machine.trace.clear();
+    machine.events.clear();
+    machine.call_stack.clear();
+    let global = Value::Object(machine.global);
+    let wrapper_name = contract["template_callback"]
+        .as_str()
+        .and_then(|s| s.strip_prefix("_global."))
+        .ok_or("unrecognized native callback path")?;
+    let function = machine.get(&global, wrapper_name)?;
+    let manager = machine.get(&global, "ScreenManager")?;
+    let registry = machine.get(&manager, "mScreenTemplates")?;
+    let mut tested = Vec::new();
+    let mut omitted = Vec::new();
+    let mut expected_records = BTreeMap::new();
+    let mut record_ids = BTreeSet::new();
+    for row in contract["templates"]
+        .as_array()
+        .ok_or("missing template table")?
+    {
+        let Some(url) = row["url_argument"].as_str() else {
+            omitted.push(json!({"index":row["index"],"reason":"original null filename formatting unresolved"}));
+            continue;
+        };
+        let name = string(row, "name")?;
+        let kind = string(row, "screen_type_argument")?;
+        let result = machine.invoke(
+            function.clone(),
+            global.clone(),
+            vec![
+                Value::String(name.into()),
+                Value::String(url.into()),
+                Value::String(kind.into()),
+            ],
+            machine.root,
+            0,
+            CallKind::Method,
+        )?;
+        if result != Value::Undefined {
+            return Err("template wrapper unexpectedly returned a value".into());
+        }
+        let entry = machine.get(&registry, name)?;
+        let id = entry.object()?;
+        let object = &machine.objects[id];
+        let expected = vec![
+            Value::String(url.into()),
+            Value::Number(0.),
+            Value::Number(0.),
+            Value::String(kind.into()),
+        ];
+        if object.array.as_ref() != Some(&expected)
+            || object.prototype.is_some()
+            || !record_ids.insert(id)
+            || expected_records
+                .insert(name.to_owned(), (id, expected.clone()))
+                .is_some()
+        {
+            return Err("original callback produced an unexpected template record".into());
+        }
+        tested.push(json!({"index":row["index"],"name":name,"record":expected.iter().map(|v|machine.describe(v)).collect::<Vec<_>>(),"object":machine.describe(&entry),"apt_type":14,"prototype":object.prototype}));
+    }
+    // Recheck the complete registry after all calls, so aliasing or a later
+    // callback mutating an earlier record cannot pass per-call assertions.
+    let registry_object = &machine.objects[registry.object()?];
+    if registry_object.array.as_deref() != Some(&[])
+        || registry_object.fields.len() != expected_records.len()
+    {
+        return Err("isolated callback registry has unexpected storage".into());
+    }
+    for (name, (id, expected)) in &expected_records {
+        if machine.get(&registry, name)? != Value::Object(*id)
+            || machine.objects[*id].array.as_ref() != Some(expected)
+            || machine.objects[*id].prototype.is_some()
+        {
+            return Err("isolated callback changed a previous template record".into());
+        }
+    }
     Ok(
-        json!({"format":"skate2-bounded-apt-execution-v1","profile":if display_inputs.is_some(){"legal-screen"}else{"screen-manager"},"status":if fault.is_some(){"blocked"}else{"completed-bounded-script"},"apt_sha256":sha256(apt),"const_sha256":sha256(constants),"inputs":display_inputs.map(|(hd,pal)|json!({"high_def":hd,"pal":pal})),"fault":fault,"source_blocks":source,"instructions_attempted":machine.steps,"instructions_completed":machine.completed,"trace":machine.trace,"events":machine.events,"objects":objects,"constructor_complete":fault.is_none(),"renderer_submission":false,"original_runtime_parity":false,"full_game_boot":false,"limitation":"APT game-script subset only. Original lifecycle/host state is unresolved; unsupported methods stop without a dummy result. No blocked state is sent to a renderer."}),
+        json!({"format":"skate2-isolated-template-callback-test-v1","status":"isolated-callbacks-completed","source_helper_stop":setup["fault"],"apt_sha256":sha256(apt),"const_sha256":sha256(constants),"native_contract":contract,"callback_cases":tested,"omitted_cases":omitted,"instructions_attempted":machine.steps,"instructions_completed":machine.completed,"trace":machine.trace,"events":machine.events,"registry_dense_length":machine.get(&registry,"length").map(|v|machine.describe(&v))?,"registry_named_entries":machine.objects[registry.object()?].fields.len(),"helper_constructor_resumed":false,"helper_constructor_complete":false,"native_flow_invoked":false,"native_flow_complete":false,"renderer_submission":false,"full_game_boot":false,"limitation":"Isolated calls to recovered original script wrappers with static native table arguments. The already-blocked helper is not resumed. Singleton/player lifecycle and omitted null-filename formatting remain unresolved."}),
     )
 }
 
@@ -1035,6 +1182,66 @@ mod tests {
             registers: vec![],
             stack: vec![],
         }
+    }
+    #[test]
+    fn literal_array_order_and_named_properties_do_not_change_dense_length() {
+        let mut m = machine();
+        let mut f = frame(0);
+        f.stack = vec![
+            Value::String("kind".into()),
+            Value::Number(0.),
+            Value::Number(0.),
+            Value::String("url".into()),
+            Value::Number(4.),
+        ];
+        m.execute(
+            &json!({"instructions":[{"offset":0,"operation":"InitArray"}]}),
+            &mut f,
+            0,
+        )
+        .unwrap();
+        let value = f.pop().unwrap();
+        let id = value.object().unwrap();
+        assert_eq!(m.objects[id].prototype, None);
+        assert_eq!(
+            m.objects[id].array,
+            Some(vec![
+                Value::String("url".into()),
+                Value::Number(0.),
+                Value::Number(0.),
+                Value::String("kind".into())
+            ])
+        );
+        assert_eq!(m.get(&value, "length").unwrap(), Value::Number(4.));
+        m.set(&value, "Template_Name".into(), Value::Bool(true))
+            .unwrap();
+        assert_eq!(m.get(&value, "Template_Name").unwrap(), Value::Bool(true));
+        assert_eq!(m.get(&value, "length").unwrap(), Value::Number(4.));
+        for name in [
+            "0",
+            "1name",
+            "length",
+            "push",
+            "__proto__",
+            "prototype",
+            "constructor",
+        ] {
+            assert!(
+                m.set(&value, name.into(), Value::Undefined).is_err(),
+                "{name}"
+            );
+        }
+        let before = m.objects.len();
+        f.stack = vec![Value::Number(2.)];
+        assert!(
+            m.execute(
+                &json!({"instructions":[{"offset":1,"operation":"InitArray"}]}),
+                &mut f,
+                0
+            )
+            .is_err()
+        );
+        assert_eq!(m.objects.len(), before);
     }
     #[test]
     fn zero_argument_arrays_have_distinct_identity_and_strict_storage() {

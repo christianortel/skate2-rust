@@ -428,13 +428,10 @@ impl Machine {
         self.compare_word(0, value as u32, 0, true);
         Ok(())
     }
-    /// The startup subset only needs products representable as signed words.
-    /// Reject wider products until their mode-dependent record behavior is covered.
+    /// MULLW retains the full signed 64-bit product of the low signed words.
+    /// Record forms still require agreement between 32- and 64-bit CR0 modes.
     pub fn multiply_word(&mut self, a: u64, b: u64, record: bool) -> Result<u64, Fault> {
         let product = i64::from(a as i32) * i64::from(b as i32);
-        if i32::try_from(product).is_err() {
-            return Err(Fault::UnsupportedIntegerState);
-        }
         let value = product as u64;
         if record {
             self.record_result(value)?;
@@ -560,10 +557,48 @@ impl Services for RejectServices {
     }
 }
 
-/// Checked arithmetic-data subset for lfs. No FP status/NaN semantics assumed.
+// PowerPC FPSCR uses architectural bit numbers from the most significant bit.
+const FPSCR_FX: u32 = 0x8000_0000;
+const FPSCR_XX: u32 = 0x0200_0000;
+const FPSCR_FR: u32 = 0x0004_0000;
+const FPSCR_FI: u32 = 0x0002_0000;
+const FPSCR_FPRF: u32 = 0x0001_f000;
+
+fn supported_fpscr(fpscr: u32) -> bool {
+    // Default RN, disabled exceptions and IEEE mode only; the reserved bit and
+    // derived summaries must also be consistent. Existing exception flags may
+    // be set, including XX=1 with FX explicitly cleared by earlier software.
+    fpscr & 0x4000_08ff == 0 && (fpscr & 0x2000_0000 != 0) == (fpscr & 0x01f8_0700 != 0)
+}
+
+fn result_fpscr(fpscr: u32, bits: u32, rounded: bool, inexact: bool) -> u32 {
+    let negative = bits >> 31 != 0;
+    let zero = bits & 0x7fff_ffff == 0;
+    let class = match (negative, zero) {
+        (false, false) => 4,
+        (true, false) => 8,
+        (false, true) => 2,
+        (true, true) => 18,
+    };
+    let mut result = (fpscr & !(FPSCR_FR | FPSCR_FI | FPSCR_FPRF)) | (class << 12);
+    if rounded {
+        result |= FPSCR_FR;
+    }
+    if inexact {
+        result |= FPSCR_FI | FPSCR_XX;
+        // FX is not simply the OR of exception flags: only a newly set
+        // exception bit sets it implicitly (PowerPC 2.02 Book I, p.87).
+        if fpscr & FPSCR_XX == 0 {
+            result |= FPSCR_FX;
+        }
+    }
+    result
+}
+
+/// Checked finite normal/zero lfs data, preserving all existing status flags.
 pub fn exact_lfs(bits: u32, fpscr: u32) -> Result<f64, Fault> {
     let value = f32::from_bits(bits);
-    if fpscr != 0 || !value.is_finite() || (value != 0.0 && !value.is_normal()) {
+    if !supported_fpscr(fpscr) || !value.is_finite() || (value != 0.0 && !value.is_normal()) {
         return Err(Fault::UnsupportedFloatingPoint);
     }
     Ok(f64::from(value))
@@ -572,7 +607,7 @@ pub fn exact_lfs(bits: u32, fpscr: u32) -> Result<f64, Fault> {
 /// Checked arithmetic-data subset for stfs; refuses lossy or exceptional casts.
 pub fn exact_stfs(value: f64, fpscr: u32) -> Result<u32, Fault> {
     let single = value as f32;
-    if fpscr != 0
+    if !supported_fpscr(fpscr)
         || !value.is_finite()
         || f64::from(single) != value
         || (single != 0.0 && !single.is_normal())
@@ -582,16 +617,15 @@ pub fn exact_stfs(value: f64, fpscr: u32) -> Result<u32, Fault> {
     Ok(single.to_bits())
 }
 
-/// Deliberately narrow arithmetic-data prototype: exact f32 operands/results,
-/// default FPSCR. FPRF classification is not implemented; the caller must not
-/// treat this as full architectural floating-point status validation.
-pub fn exact_fadds(a: f64, b: f64, fpscr: u32) -> Result<f64, Fault> {
+/// Exact f32 operands/results only, with architectural result/status updates.
+/// Unsupported inputs leave the caller's destination and FPSCR untouched.
+pub fn exact_fadds(a: f64, b: f64, fpscr: u32) -> Result<(f64, u32), Fault> {
     let supported = |x: f64| {
         x.is_finite()
             && f64::from(x as f32) == x
             && (x == 0.0 || x.abs() >= f64::from(f32::MIN_POSITIVE))
     };
-    if fpscr != 0 || !supported(a) || !supported(b) {
+    if !supported_fpscr(fpscr) || !supported(a) || !supported(b) {
         return Err(Fault::UnsupportedFloatingPoint);
     }
     let sum = a + b;
@@ -606,7 +640,54 @@ pub fn exact_fadds(a: f64, b: f64, fpscr: u32) -> Result<f64, Fault> {
     {
         return Err(Fault::UnsupportedFloatingPoint);
     }
-    Ok(f64::from(single))
+    Ok((
+        f64::from(single),
+        result_fpscr(fpscr, single.to_bits(), false, false),
+    ))
+}
+
+/// Correctly rounded finite single division using an exact integer ratio.
+/// Only RN=nearest/even, normal nonzero operands (or a zero numerator), and
+/// normal/zero results are implemented. Exceptional/denormal cases fault.
+pub fn bounded_fdivs(a: f64, b: f64, fpscr: u32) -> Result<(f64, u32), Fault> {
+    let a_bits = exact_stfs(a, fpscr)?;
+    let b_bits = exact_stfs(b, fpscr)?;
+    let sign = (a_bits ^ b_bits) & 0x8000_0000;
+    if b_bits & 0x7fff_ffff == 0 {
+        return Err(Fault::UnsupportedFloatingPoint);
+    }
+    if a_bits & 0x7fff_ffff == 0 {
+        return Ok((
+            f64::from(f32::from_bits(sign)),
+            result_fpscr(fpscr, sign, false, false),
+        ));
+    }
+    let a_significand = u64::from((a_bits & 0x007f_ffff) | 0x0080_0000);
+    let b_significand = u64::from((b_bits & 0x007f_ffff) | 0x0080_0000);
+    let normalize = u32::from(a_significand < b_significand);
+    let mut exponent =
+        ((a_bits >> 23) & 255) as i32 - ((b_bits >> 23) & 255) as i32 - normalize as i32;
+    if !(-126..=127).contains(&exponent) {
+        return Err(Fault::UnsupportedFloatingPoint);
+    }
+    let numerator = a_significand << (23 + normalize);
+    let mut quotient = numerator / b_significand;
+    let remainder = numerator % b_significand;
+    let increment =
+        remainder * 2 > b_significand || (remainder * 2 == b_significand && quotient & 1 != 0);
+    quotient += u64::from(increment);
+    if quotient == 1 << 24 {
+        quotient >>= 1;
+        exponent += 1;
+    }
+    if exponent > 127 {
+        return Err(Fault::UnsupportedFloatingPoint);
+    }
+    let bits = sign | (((exponent + 127) as u32) << 23) | (quotient as u32 & 0x007f_ffff);
+    Ok((
+        f64::from(f32::from_bits(bits)),
+        result_fpscr(fpscr, bits, increment, remainder != 0),
+    ))
 }
 
 #[cfg(test)]
@@ -691,7 +772,7 @@ mod tests {
     }
     #[test]
     fn numerical_scope_is_enforced() {
-        assert_eq!(exact_fadds(1.5, -0.5, 0), Ok(1.0));
+        assert_eq!(exact_fadds(1.5, -0.5, 0), Ok((1.0, 0x4000)));
         for (a, b, f) in [
             (f64::NAN, 1.0, 0),
             (f64::INFINITY, 1.0, 0),
@@ -703,7 +784,7 @@ mod tests {
             assert_eq!(exact_fadds(a, b, f), Err(Fault::UnsupportedFloatingPoint));
         }
         assert_eq!(
-            exact_fadds(-0.0, -0.0, 0).unwrap().to_bits(),
+            exact_fadds(-0.0, -0.0, 0).unwrap().0.to_bits(),
             (-0_f64).to_bits()
         );
     }

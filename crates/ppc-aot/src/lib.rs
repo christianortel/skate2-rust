@@ -199,7 +199,7 @@ pub fn emit_with_options(
         })
         .collect();
     let mut output = String::from(
-        "// PRIVATE: generated from user-owned executable; review distribution separately.\nuse ppc_runtime::{Fault,GuestAddr,Machine,Services,RejectServices,exact_fadds,exact_lfs,exact_stfs};\npub fn dispatch(m: &mut Machine, target: u32) -> Result<(),Fault> { dispatch_with_services(m,target,&mut RejectServices) }\npub fn dispatch_with_services(m: &mut Machine, target: u32, services: &mut dyn Services) -> Result<(),Fault> {\n let expected_return = (m.ctx.lr as u32) & !3; dispatch_expected(m,target,services,expected_return)\n}\nfn dispatch_expected(m:&mut Machine,target:u32,services:&mut dyn Services,expected_return:u32)->Result<(),Fault> {\n m.enter(target)?;\n match target {\n",
+        "// PRIVATE: generated from user-owned executable; review distribution separately.\nuse ppc_runtime::{Fault,GuestAddr,Machine,Services,RejectServices,exact_fadds,bounded_fdivs,exact_lfs,exact_stfs};\npub fn dispatch(m: &mut Machine, target: u32) -> Result<(),Fault> { dispatch_with_services(m,target,&mut RejectServices) }\npub fn dispatch_with_services(m: &mut Machine, target: u32, services: &mut dyn Services) -> Result<(),Fault> {\n let expected_return = (m.ctx.lr as u32) & !3; dispatch_expected(m,target,services,expected_return)\n}\nfn dispatch_expected(m:&mut Machine,target:u32,services:&mut dyn Services,expected_return:u32)->Result<(),Fault> {\n m.enter(target)?;\n match target {\n",
     );
     for f in functions {
         writeln!(
@@ -454,7 +454,10 @@ pub fn emit_with_options(
                     "m.memory.store_u32(m.ea({a},{imm}), exact_stfs(m.ctx.fpr[{d}],m.ctx.fpscr)?)?;"
                 ),
                 59 if xo & 31 == 21 && (w & 1) == 0 && ((w >> 6) & 31) == 0 => format!(
-                    "m.ctx.fpr[{d}] = exact_fadds(m.ctx.fpr[{a}],m.ctx.fpr[{b}],m.ctx.fpscr)?;"
+                    "let (value,status) = exact_fadds(m.ctx.fpr[{a}],m.ctx.fpr[{b}],m.ctx.fpscr)?; m.ctx.fpr[{d}] = value; m.ctx.fpscr = status;"
+                ),
+                59 if xo & 31 == 18 && (w & 1) == 0 && ((w >> 6) & 31) == 0 => format!(
+                    "let (value,status) = bounded_fdivs(m.ctx.fpr[{a}],m.ctx.fpr[{b}],m.ctx.fpscr)?; m.ctx.fpr[{d}] = value; m.ctx.fpscr = status;"
                 ),
                 31 if xo == 266 && w & 1 == 0 => {
                     format!("m.ctx.gpr[{d}] = m.ctx.gpr[{a}].wrapping_add(m.ctx.gpr[{b}]);")
@@ -630,6 +633,12 @@ pub fn emit_with_options(
                 31 if xo == 6 && w & 1 == 0 => format!(
                     "let shift = (m.indexed_ea({a},{b}).0 & 15) as u8; for lane in 0..16 {{ m.ctx.vr[{d}][lane] = shift + lane as u8; }}"
                 ),
+                4 if w & 3 == 3 && (w >> 4) & 127 == 12 => {
+                    let v = d | (((w >> 2) & 3) as usize * 32);
+                    format!(
+                        "let ea = GuestAddr(m.indexed_ea({a},{b}).0 & !15); m.ctx.vr[{v}] = m.memory.read(ea,16)?;"
+                    )
+                }
                 4 if w & 3 == 3 && (w >> 4) & 127 == 28 => {
                     let v = d | (((w >> 2) & 3) as usize * 32);
                     format!(
@@ -672,6 +681,25 @@ pub fn emit_with_options(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn floating_division_rejects_record_and_reserved_operand_forms() {
+        for word in [0xec011025_u32, 0xec011064] {
+            let image: Vec<u8> = [word, 0x4e800020]
+                .into_iter()
+                .flat_map(u32::to_be_bytes)
+                .collect();
+            let error = emit(
+                &image,
+                0,
+                &[Function {
+                    address: 0,
+                    instructions: 2,
+                }],
+            )
+            .unwrap_err();
+            assert!(error.contains("unsupported instruction"), "{error}");
+        }
+    }
     #[test]
     fn boundary_link_address_rejects_incomplete_function_without_panicking() {
         let result = emit(
@@ -735,6 +763,8 @@ mod tests {
             0x7c602028,     // lwarx r3,0,r4
             0x7c60212d,     // stwcx. r3,0,r4
             0x78640005,     // rldicr. r4,r3,0,0
+            0x7ca31dd6,     // mullwo r5,r3,r3 (OE=1)
+            0x7ca31dd7,     // mullwo. r5,r3,r3 (OE=1)
         ] {
             let error = emit_with_options(
                 &word.to_be_bytes(),
