@@ -5,6 +5,7 @@ pub mod ui_actions;
 pub mod ui_assets;
 #[cfg(feature = "gpu")]
 pub mod ui_gpu;
+pub mod ui_hash;
 pub mod ui_native;
 pub mod ui_script;
 pub mod ui_text;

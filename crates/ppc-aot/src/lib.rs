@@ -297,6 +297,12 @@ pub fn emit_with_options(
                     "m.ctx.gpr[{d}] = m.multiply_word(m.ctx.gpr[{a}],m.ctx.gpr[{b}],{})?;",
                     w & 1 != 0
                 ),
+                31 if xo == 233 && w & 1 == 0 => {
+                    format!("m.ctx.gpr[{d}] = m.ctx.gpr[{a}].wrapping_mul(m.ctx.gpr[{b}]);")
+                }
+                31 if xo == 986 && b == 0 && w & 1 == 0 => {
+                    format!("m.ctx.gpr[{a}] = m.ctx.gpr[{d}] as i32 as i64 as u64;")
+                }
                 31 if xo == 459 && w & 1 == 0 => format!(
                     "m.ctx.gpr[{d}] = u64::from((m.ctx.gpr[{a}] as u32).checked_div(m.ctx.gpr[{b}] as u32).ok_or(Fault::UnsupportedIntegerState)?);"
                 ),
@@ -539,6 +545,24 @@ pub fn emit_with_options(
                         )
                     }
                 }
+                30 if w & 0x1d == 12 => {
+                    let shift = ((w >> 11) & 31) | ((w & 2) << 4);
+                    let begin = ((w >> 6) & 31) | (w & 32);
+                    let end = 63 - shift;
+                    let mask = if begin <= end {
+                        (u64::MAX >> begin) & (u64::MAX << (63 - end))
+                    } else {
+                        (u64::MAX >> begin) | (u64::MAX << (63 - end))
+                    };
+                    if mask == u64::MAX {
+                        format!("m.ctx.gpr[{a}] = m.ctx.gpr[{d}].rotate_left({shift});")
+                    } else {
+                        format!(
+                            "let value = (m.ctx.gpr[{d}].rotate_left({shift}) & 0x{mask:016x}) | (m.ctx.gpr[{a}] & 0x{:016x}); m.ctx.gpr[{a}] = value;",
+                            !mask
+                        )
+                    }
+                }
                 18 => {
                     let disp = (((w & 0x03ff_fffc) as i32) << 6) >> 6;
                     let target = if w & 2 != 0 {
@@ -645,6 +669,23 @@ pub fn emit_with_options(
                         "let ea = GuestAddr(m.indexed_ea({a},{b}).0 & !15); m.memory.write(ea,m.ctx.vr[{v}],16)?;"
                     )
                 }
+                4 if w & 0x7f3 == 0x403 => {
+                    let v = d | (((w >> 2) & 3) as usize * 32);
+                    format!("m.ctx.vr[{v}] = m.memory.load_vector_left(m.indexed_ea({a},{b}))?;")
+                }
+                6 if w & 0x7f0 == 0x730 && a < 4 => {
+                    let destination = d | (((w >> 2) & 3) as usize * 32);
+                    let source = b | ((w & 3) as usize * 32);
+                    let offset = a * 4;
+                    let index = if offset == 0 {
+                        "i % 4".into()
+                    } else {
+                        format!("{offset} + i % 4")
+                    };
+                    format!(
+                        "let source = m.ctx.vr[{source}]; m.ctx.vr[{destination}] = std::array::from_fn(|i| source[{index}]);"
+                    )
+                }
                 _ => return Err(error(pc, w)),
             };
             let (reads, writes) =
@@ -698,6 +739,38 @@ mod tests {
             )
             .unwrap_err();
             assert!(error.contains("unsupported instruction"), "{error}");
+        }
+    }
+    #[test]
+    fn vector_and_wide_integer_extensions_do_not_accept_unverified_forms() {
+        for word in [
+            0x1be4ff35_u32,
+            0x1bffff35,
+            0x13e04c47,
+            0x13e04e07,
+            0x7924000f,
+            0x7ce349d3,
+            0x7ce34dd2,
+            0x7d4807b5,
+            0x7d480fb4,
+        ] {
+            let image: Vec<u8> = [word, 0x4e800020]
+                .into_iter()
+                .flat_map(u32::to_be_bytes)
+                .collect();
+            let error = emit(
+                &image,
+                0,
+                &[Function {
+                    address: 0,
+                    instructions: 2,
+                }],
+            )
+            .unwrap_err();
+            assert!(
+                error.contains("unsupported instruction"),
+                "{word:08x}: {error}"
+            );
         }
     }
     #[test]

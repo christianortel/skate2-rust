@@ -49,6 +49,15 @@ pub fn inspect_flow(image: &[u8]) -> Result<Json> {
         return Err("unrecognized native image; Flow offsets cannot be applied".into());
     }
     let image = Image(image);
+    let prefix = image
+        .string(0x822643d8)?
+        .ok_or("missing native URL prefix")?;
+    let null_string = image
+        .string(0x820ef984)?
+        .ok_or("missing native null string")?;
+    if image.string(0x822643e8)?.as_deref() != Some("%s%s") {
+        return Err("unrecognized original template URL format".into());
+    }
     let mut templates = Vec::new();
     for index in 0..145_u32 {
         let address = 0x82d6de98 + index * 16;
@@ -67,10 +76,13 @@ pub fn inspect_flow(image: &[u8]) -> Result<Json> {
                     },
             )?
             .ok_or("null screen type string")?;
-        let url = filename
-            .as_ref()
-            .map(|filename| format!("source/screens/{filename}"));
-        templates.push(json!({"index":index,"address":address,"record_sha256":sha256(image.bytes(address,16)?),"name":name,"filename":filename,"unused_word":image.word(address+8)?,"screen_type":screen_type,"screen_type_argument":type_string,"url_argument":url,"null_filename_formatting_resolved":false}));
+        // Actual bare narrow %s path 829F7318 substitutes its original string
+        // at 820EF984 for NULL. No host snprintf behavior is assumed.
+        let url = format!("{prefix}{}", filename.as_deref().unwrap_or(&null_string));
+        if url.len() >= 256 {
+            return Err("native URL exceeds original formatter capacity".into());
+        }
+        templates.push(json!({"index":index,"address":address,"record_sha256":sha256(image.bytes(address,16)?),"name":name,"filename":filename,"unused_word":image.word(address+8)?,"screen_type":screen_type,"screen_type_argument":type_string,"url_argument":url,"null_filename_formatting_resolved":true}));
     }
     let mut inputs = Vec::new();
     for index in 0..56_u32 {
@@ -103,7 +115,7 @@ pub fn inspect_flow(image: &[u8]) -> Result<Json> {
     ];
     let native_ranges = ranges.into_iter().map(|(address,length)| Ok(json!({"address":address,"length":length,"sha256":sha256(image.bytes(address,length)?)}))).collect::<Result<Vec<_>>>()?;
     Ok(
-        json!({"format":"skate2-native-flow-contract-v1","image_sha256":IMAGE_SHA256,"executed":false,"native_flow_complete":false,"renderer_submission":false,"template_callback":callback_name,"template_table_sha256":sha256(image.bytes(0x82d6de98,145*16)?),"templates":templates,"input_enums":inputs,"native_ranges":native_ranges,"singleton":{"cell":0x82d8ec3c_u32,"initial_image_value":image.word(0x82d8ec3c)?,"accessor":0x8233e528_u32,"allocation_bytes":9744,"constructor":0x82509300_u32,"runtime_state_verified":false},"prerequisites":["original singleton construction and its subsystem side effects","live APT interpreter and native invocation context","root movie input/configuration functions","post-registration resource/configuration callbacks"],"limitation":"Exact static call data only. Initial image cells do not establish current runtime state. A null filename is retained as unknown formatting, not replaced by a guessed URL."}),
+        json!({"format":"skate2-native-flow-contract-v2","image_sha256":IMAGE_SHA256,"executed":false,"native_flow_complete":false,"renderer_submission":false,"template_callback":callback_name,"template_table_sha256":sha256(image.bytes(0x82d6de98,145*16)?),"templates":templates,"input_enums":inputs,"native_ranges":native_ranges,"null_filename":{"fallback_address":0x820ef984_u32,"fallback":null_string,"helper":0x829f7318_u32,"scope":"Verified original bare narrow %s static path; formatter not executed by this inspection"},"singleton":{"cell":0x82d8ec3c_u32,"initial_image_value":image.word(0x82d8ec3c)?,"accessor":0x8233e528_u32,"allocation_bytes":9744,"constructor":0x82509300_u32,"runtime_state_verified":false},"prerequisites":["original singleton construction and its subsystem side effects","live APT interpreter and native invocation context","root movie input/configuration functions","post-registration resource/configuration callbacks"],"limitation":"Exact static call data only. Initial image cells do not establish current runtime state. Null formatting follows the original bare narrow string helper; other format specifications are not implemented."}),
     )
 }
 

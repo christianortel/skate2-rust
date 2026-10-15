@@ -174,6 +174,15 @@ impl GuestMemory {
     pub fn load_u32(&self, address: GuestAddr) -> Result<u32, Fault> {
         Ok(u32::from_be_bytes(self.read(address, 4)?))
     }
+    /// Load the addressed suffix of one aligned vector into its left bytes,
+    /// zeroing the tail. Bytes before the effective address are not accessed.
+    pub fn load_vector_left(&self, address: GuestAddr) -> Result<[u8; 16], Fault> {
+        let length = 16 - (address.0 & 15) as usize;
+        let (region, offset) = self.locate(address, length, 1)?;
+        let mut value = [0; 16];
+        value[..length].copy_from_slice(&self.regions[region].bytes[offset..offset + length]);
+        Ok(value)
+    }
     pub fn store_u32(&mut self, address: GuestAddr, value: u32) -> Result<(), Fault> {
         self.write(address, value.to_be_bytes(), 4)
     }

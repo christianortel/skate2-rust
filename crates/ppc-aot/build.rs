@@ -27,6 +27,28 @@ fn vector_memory(register: u32, a: u32, b: u32, store: bool) -> u32 {
         | ((register >> 5) << 2)
         | if store { 0x1c3 } else { 0xc3 }
 }
+fn vector_left(register: u32, a: u32, b: u32) -> u32 {
+    (4 << 26) | ((register & 31) << 21) | (a << 16) | (b << 11) | ((register >> 5) << 2) | 0x403
+}
+fn vector_splat(destination: u32, source: u32, lane: u32) -> u32 {
+    (6 << 26)
+        | ((destination & 31) << 21)
+        | (lane << 16)
+        | ((source & 31) << 11)
+        | ((destination >> 5) << 2)
+        | (source >> 5)
+        | 0x730
+}
+fn rotate_insert(source: u32, target: u32, shift: u32, begin: u32) -> u32 {
+    (30 << 26)
+        | (source << 21)
+        | (target << 16)
+        | ((shift & 31) << 11)
+        | ((begin & 31) << 6)
+        | (begin & 32)
+        | 12
+        | ((shift & 32) >> 4)
+}
 fn main() {
     println!("cargo:rerun-if-changed=src/lib.rs");
     println!("cargo:rerun-if-changed=src/control.rs");
@@ -328,6 +350,7 @@ fn main() {
         guards.push((d_form(op, 9, 5) | 1, rd));
     }
     guards.push((rotate_doubleword(9, 5, 32, 63), rd));
+    guards.push((rotate_insert(9, 5, 32, 0), rd | ra));
     for op in [32, 34, 35, 40, 48, 52] {
         guards.push((d_form(op, 9, 5), ra));
     }
@@ -338,10 +361,10 @@ fn main() {
         guards.push((d_form(58, 9, 5) | low, ra));
         guards.push((d_form(62, 9, 5) | low, ra | rd));
     }
-    for xo in [235, 459, 266, 40] {
+    for xo in [233, 235, 459, 266, 40] {
         guards.push((x_form(9, 5, 7, xo, false), ra | rb));
     }
-    for xo in [954, 26] {
+    for xo in [954, 986, 26] {
         guards.push((x_form(9, 5, 0, xo, false), rd));
     }
     guards.push((x_form(9, 5, 7, 824, false), rd));
@@ -366,6 +389,9 @@ fn main() {
         guards.push((vector_memory(63, 0, 7, store), rb));
         guards.push((vector_memory(127, 5, 0, store), ra | 1));
     }
+    guards.push((vector_left(127, 5, 7), ra | rb));
+    guards.push((vector_left(63, 0, 7), rb));
+    guards.push((vector_left(95, 5, 0), ra | 1));
     // RA=0 ignores r0; RB=0 is an actual register input.
     guards.push((x_form(9, 0, 7, 23, false), rb));
     guards.push((x_form(9, 5, 0, 23, false), ra | 1));
@@ -417,4 +443,80 @@ fn main() {
     let source = emitter::emit(&image, 0x4000, &functions)
         .expect("strict vector memory fixtures must translate");
     std::fs::write(out.join("vector_memory.rs"), source).expect("write vector memory fixture");
+
+    let mut programs = Vec::new();
+    for register in 0..128 {
+        programs.push((0x6000 + register * 16, vector_left(register, 5, 7)));
+        for lane in 0..4 {
+            programs.push((
+                0x7000 + (register * 4 + lane) * 16,
+                vector_splat(register, (register * 37 + 11) & 127, lane),
+            ));
+            programs.push((
+                0x9000 + (register * 4 + lane) * 16,
+                vector_splat(register, register, lane),
+            ));
+        }
+    }
+    programs.extend([
+        (0x6800, vector_left(127, 0, 7)),
+        (0x6810, vector_left(63, 5, 0)),
+        (0x6820, vector_left(95, 0, 0)),
+    ]);
+    let mut image = vec![0; 0x5000];
+    let functions: Vec<_> = programs
+        .into_iter()
+        .map(|(address, word)| {
+            let start = (address - 0x6000) as usize;
+            image[start..start + 4].copy_from_slice(&word.to_be_bytes());
+            image[start + 4..start + 8].copy_from_slice(&0x4e800020_u32.to_be_bytes());
+            emitter::Function {
+                address,
+                instructions: 2,
+            }
+        })
+        .collect();
+    let source = emitter::emit(&image, 0x6000, &functions)
+        .expect("vector left/splat fixtures must translate");
+    std::fs::write(out.join("vector_left_splat.rs"), source)
+        .expect("write vector left/splat fixture");
+
+    let mut programs = Vec::new();
+    let mut cases = String::from("pub const ROTATE_INSERT_CASES:&[(u32,u32,u32,bool)] = &[\n");
+    for shift in [0, 1, 7, 31, 32, 33, 63] {
+        for begin in [0, 1, 7, 31, 32, 33, 63] {
+            for alias in [false, true] {
+                let address = 0xc000 + programs.len() as u32 * 16;
+                programs.push((
+                    address,
+                    rotate_insert(3, if alias { 3 } else { 4 }, shift, begin),
+                ));
+                cases.push_str(&format!("(0x{address:x},{shift},{begin},{alias}),\n"));
+            }
+        }
+    }
+    cases.push_str("];\n");
+    programs.extend([
+        (0xd000, x_form(5, 3, 4, 233, false)),
+        (0xd010, x_form(3, 3, 4, 233, false)),
+        (0xd020, x_form(3, 4, 0, 986, false)),
+        (0xd030, x_form(3, 3, 0, 986, false)),
+    ]);
+    let mut image = vec![0; 0x1040];
+    let functions: Vec<_> = programs
+        .into_iter()
+        .map(|(address, word)| {
+            let start = (address - 0xc000) as usize;
+            image[start..start + 4].copy_from_slice(&word.to_be_bytes());
+            image[start + 4..start + 8].copy_from_slice(&0x4e800020_u32.to_be_bytes());
+            emitter::Function {
+                address,
+                instructions: 2,
+            }
+        })
+        .collect();
+    let mut source =
+        emitter::emit(&image, 0xc000, &functions).expect("wide integer fixtures must translate");
+    source.push_str(&cases);
+    std::fs::write(out.join("wide_integer.rs"), source).expect("write wide integer fixture");
 }
