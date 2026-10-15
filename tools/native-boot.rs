@@ -66,7 +66,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         None
     };
     let report = serde_json::json!({
-        "schema_version": 4,
+        "schema_version": 5,
         "scope": "Native Rust AOT startup with explicitly recorded native block reconstruction; unresolved execution is a fault, not a successful game boot",
         "input_sha256": skate_import::digest(&input),
         "compiled_generated_source_sha256": skate_import::digest(include_bytes!("../generated.rs")),
@@ -110,6 +110,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "fpr_bits": boot.machine.ctx.fpr.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
         "vr": boot.machine.ctx.vr.to_vec(),
         "fpscr": boot.machine.ctx.fpscr,
+        "fpscr_unknown_mask": boot.machine.ctx.fpscr_unknown_mask,
+        "fpr_integer_mask": boot.machine.ctx.fpr_integer_mask,
+        "floating_provenance_policy": "Masked FPSCR bits are undefined, with zero only as storage; integer-origin FPR bits identify the supported FCTIDZ lineage for STFIWX",
         "memory": memory,
         "memory_dump": memory_dump,
         "lr": boot.machine.ctx.lr,

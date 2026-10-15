@@ -37,6 +37,19 @@ fn error(pc: u32, word: u32) -> String {
     format!("unsupported instruction at {pc:08x}: {word:08x}; no output emitted")
 }
 
+fn floating_result(destination: usize, call: &str, integer_result: bool) -> String {
+    let status = if integer_result {
+        // FCTIDZ leaves classification architecturally undefined. Zero is only
+        // its stored representation; the separate mask prevents a parity claim.
+        "m.ctx.fpscr = status & !0x1f000; m.ctx.fpscr_unknown_mask |= 0x1f000;"
+    } else {
+        "m.ctx.fpscr = status; m.ctx.fpscr_unknown_mask &= !0x1f000;"
+    };
+    format!(
+        "let (value,status) = {call}?; m.ctx.fpr[{destination}] = value; {status} m.set_fpr_integer_origin({destination},{integer_result});"
+    )
+}
+
 // Prove the narrow shared stack-restore shape directly from machine words.
 fn is_stack_restore(bytes: &[u8]) -> bool {
     let words: Vec<_> = bytes
@@ -241,7 +254,7 @@ pub fn emit_with_options(
         })
         .collect();
     let mut output = String::from(
-        "// PRIVATE: generated from user-owned executable; review distribution separately.\nuse ppc_runtime::{Fault,GuestAddr,Machine,Services,RejectServices,exact_fadds,bounded_fdivs,exact_lfs,exact_stfs};\npub fn dispatch(m: &mut Machine, target: u32) -> Result<(),Fault> { dispatch_with_services(m,target,&mut RejectServices) }\npub fn dispatch_with_services(m: &mut Machine, target: u32, services: &mut dyn Services) -> Result<(),Fault> {\n let expected_return = (m.ctx.lr as u32) & !3; dispatch_expected(m,target,services,expected_return)\n}\nfn dispatch_expected(m:&mut Machine,target:u32,services:&mut dyn Services,expected_return:u32)->Result<(),Fault> {\n m.enter(target)?;\n match target {\n",
+        "// PRIVATE: generated from user-owned executable; review distribution separately.\nuse ppc_runtime::{Fault,GuestAddr,Machine,Services,RejectServices,exact_fadds,bounded_fdivs,exact_lfs,exact_stfs,bounded_fcfid,bounded_frsp,bounded_fmuls,bounded_fctidz,bounded_fadd,bounded_fsub,fsel_nonnegative};\npub fn dispatch(m: &mut Machine, target: u32) -> Result<(),Fault> { dispatch_with_services(m,target,&mut RejectServices) }\npub fn dispatch_with_services(m: &mut Machine, target: u32, services: &mut dyn Services) -> Result<(),Fault> {\n let expected_return = (m.ctx.lr as u32) & !3; dispatch_expected(m,target,services,expected_return)\n}\nfn dispatch_expected(m:&mut Machine,target:u32,services:&mut dyn Services,expected_return:u32)->Result<(),Fault> {\n m.enter(target)?;\n match target {\n",
     );
     for f in functions {
         writeln!(
@@ -434,7 +447,9 @@ pub fn emit_with_options(
                     format!("m.ctx.gpr[{d}] = m.memory.load_u64(m.ea({a},{imm}))?;")
                 }
                 50 => {
-                    format!("m.ctx.fpr[{d}] = f64::from_bits(m.memory.load_u64(m.ea({a},{imm}))?);")
+                    format!(
+                        "m.ctx.fpr[{d}] = f64::from_bits(m.memory.load_u64(m.ea({a},{imm}))?); m.set_fpr_integer_origin({d},false);"
+                    )
                 }
                 54 => format!("m.memory.store_u64(m.ea({a},{imm}),m.ctx.fpr[{d}].to_bits())?;"),
                 62 if w & 3 == 0 => format!("m.memory.store_u64(m.ea({a},{imm}),m.ctx.gpr[{d}])?;"),
@@ -513,17 +528,68 @@ pub fn emit_with_options(
                     "let ea = m.ea({a},{imm}); m.memory.store_u32(ea, m.ctx.gpr[{d}] as u32)?; m.ctx.gpr[{a}] = u64::from(ea.0);"
                 ),
                 48 => format!(
-                    "m.ctx.fpr[{d}] = exact_lfs(m.memory.load_u32(m.ea({a},{imm}))?,m.ctx.fpscr)?;"
+                    "m.ctx.fpr[{d}] = exact_lfs(m.memory.load_u32(m.ea({a},{imm}))?,m.ctx.fpscr)?; m.set_fpr_integer_origin({d},false);"
                 ),
                 52 => format!(
                     "m.memory.store_u32(m.ea({a},{imm}), exact_stfs(m.ctx.fpr[{d}],m.ctx.fpscr)?)?;"
                 ),
-                59 if xo & 31 == 21 && (w & 1) == 0 && ((w >> 6) & 31) == 0 => format!(
-                    "let (value,status) = exact_fadds(m.ctx.fpr[{a}],m.ctx.fpr[{b}],m.ctx.fpscr)?; m.ctx.fpr[{d}] = value; m.ctx.fpscr = status;"
+                59 if xo & 31 == 21 && (w & 1) == 0 && ((w >> 6) & 31) == 0 => floating_result(
+                    d,
+                    &format!("exact_fadds(m.ctx.fpr[{a}],m.ctx.fpr[{b}],m.ctx.fpscr)"),
+                    false,
                 ),
-                59 if xo & 31 == 18 && (w & 1) == 0 && ((w >> 6) & 31) == 0 => format!(
-                    "let (value,status) = bounded_fdivs(m.ctx.fpr[{a}],m.ctx.fpr[{b}],m.ctx.fpscr)?; m.ctx.fpr[{d}] = value; m.ctx.fpscr = status;"
+                59 if xo & 31 == 18 && (w & 1) == 0 && ((w >> 6) & 31) == 0 => floating_result(
+                    d,
+                    &format!("bounded_fdivs(m.ctx.fpr[{a}],m.ctx.fpr[{b}],m.ctx.fpscr)"),
+                    false,
                 ),
+                59 if xo & 31 == 25 && w & 1 == 0 && b == 0 => {
+                    let c = (w >> 6) & 31;
+                    floating_result(
+                        d,
+                        &format!("bounded_fmuls(m.ctx.fpr[{a}],m.ctx.fpr[{c}],m.ctx.fpscr)"),
+                        false,
+                    )
+                }
+                63 if [12, 815, 846].contains(&xo) && w & 1 == 0 && a == 0 => {
+                    let name = match xo {
+                        12 => "bounded_frsp",
+                        815 => "bounded_fctidz",
+                        _ => "bounded_fcfid",
+                    };
+                    floating_result(d, &format!("{name}(m.ctx.fpr[{b}],m.ctx.fpscr)"), xo == 815)
+                }
+                63 if [20, 21].contains(&(xo & 31)) && w & 1 == 0 && ((w >> 6) & 31) == 0 => {
+                    let name = if xo & 31 == 20 {
+                        "bounded_fsub"
+                    } else {
+                        "bounded_fadd"
+                    };
+                    floating_result(
+                        d,
+                        &format!("{name}(m.ctx.fpr[{a}],m.ctx.fpr[{b}],m.ctx.fpscr)"),
+                        false,
+                    )
+                }
+                63 if [40, 264].contains(&xo) && w & 1 == 0 && a == 0 => {
+                    let operation = if xo == 40 {
+                        "^ 0x8000000000000000"
+                    } else {
+                        "& 0x7fffffffffffffff"
+                    };
+                    format!(
+                        "let integer = m.fpr_has_integer_origin({b}); m.ctx.fpr[{d}] = f64::from_bits(m.ctx.fpr[{b}].to_bits() {operation}); m.set_fpr_integer_origin({d},integer);"
+                    )
+                }
+                63 if xo & 31 == 23 && w & 1 == 0 => {
+                    let c = (w >> 6) & 31;
+                    format!(
+                        "let source = if fsel_nonnegative(m.ctx.fpr[{a}]) {{ {c} }} else {{ {b} }}; let integer = m.fpr_has_integer_origin(source); m.ctx.fpr[{d}] = m.ctx.fpr[source]; m.set_fpr_integer_origin({d},integer);"
+                    )
+                }
+                31 if xo == 983 && w & 1 == 0 => {
+                    format!("m.store_fpr_word({d},m.indexed_ea({a},{b}))?;")
+                }
                 31 if xo == 266 && w & 1 == 0 => {
                     format!("m.ctx.gpr[{d}] = m.ctx.gpr[{a}].wrapping_add(m.ctx.gpr[{b}]);")
                 }

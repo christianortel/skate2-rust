@@ -206,6 +206,12 @@ pub struct Context {
     pub cr: u32,
     pub xer: u32,
     pub fpscr: u32,
+    /// Bits whose architectural value is undefined. Consumers must not infer
+    /// a value from the corresponding numeric storage in `fpscr`.
+    pub fpscr_unknown_mask: u32,
+    /// FPRs produced by FCTIDZ or a preserving move/select of that raw result.
+    /// STFIWX currently accepts only this independently established subset.
+    pub fpr_integer_mask: u32,
 }
 impl Default for Context {
     fn default() -> Self {
@@ -218,6 +224,8 @@ impl Default for Context {
             cr: 0,
             xer: 0,
             fpscr: 0,
+            fpscr_unknown_mask: 0,
+            fpr_integer_mask: 0,
         }
     }
 }
@@ -265,6 +273,24 @@ impl Default for Machine {
     }
 }
 impl Machine {
+    pub fn set_fpr_integer_origin(&mut self, index: usize, integer: bool) {
+        let bit = 1_u32 << index;
+        self.ctx.fpr_integer_mask =
+            (self.ctx.fpr_integer_mask & !bit) | if integer { bit } else { 0 };
+    }
+    pub fn fpr_has_integer_origin(&self, index: usize) -> bool {
+        self.ctx.fpr_integer_mask & (1_u32 << index) != 0
+    }
+    /// Stores the low raw word, not a host float-to-integer cast. A single-
+    /// precision producer makes this operation architecturally undefined;
+    /// unknown and other unestablished producers are also rejected here.
+    pub fn store_fpr_word(&mut self, index: usize, address: GuestAddr) -> Result<(), Fault> {
+        if !self.fpr_has_integer_origin(index) {
+            return Err(Fault::UnsupportedFloatingPoint);
+        }
+        self.memory
+            .store_u32(address, self.ctx.fpr[index].to_bits() as u32)
+    }
     pub fn gpr_known(&self, index: usize) -> bool {
         self.unknown_gprs[index].is_none()
     }
@@ -697,6 +723,235 @@ pub fn bounded_fdivs(a: f64, b: f64, fpscr: u32) -> Result<(f64, u32), Fault> {
         f64::from(f32::from_bits(bits)),
         result_fpscr(fpscr, bits, increment, remainder != 0),
     ))
+}
+
+// The following finite arithmetic uses exact binary integer significands.
+// No host rounding mode, float cast, or fused operation determines its result.
+struct RoundedBinary {
+    significand: u64,
+    exponent: i32,
+    incremented: bool,
+    inexact: bool,
+}
+
+fn round_binary(magnitude: u128, scale: i32, precision: u32) -> RoundedBinary {
+    debug_assert!(magnitude != 0);
+    let high_bit = 127 - magnitude.leading_zeros();
+    let mut exponent = high_bit as i32 + scale;
+    let (mut significand, incremented, inexact) = if high_bit >= precision {
+        let shift = high_bit + 1 - precision;
+        let retained = magnitude >> shift;
+        let remainder = magnitude & ((1_u128 << shift) - 1);
+        let half = 1_u128 << (shift - 1);
+        let incremented = remainder > half || (remainder == half && retained & 1 != 0);
+        (
+            retained as u64 + u64::from(incremented),
+            incremented,
+            remainder != 0,
+        )
+    } else {
+        (
+            (magnitude << (precision - 1 - high_bit)) as u64,
+            false,
+            false,
+        )
+    };
+    if significand == 1_u64 << precision {
+        significand >>= 1;
+        exponent += 1;
+    }
+    RoundedBinary {
+        significand,
+        exponent,
+        incremented,
+        inexact,
+    }
+}
+
+fn finite_parts(value: f64) -> Result<(bool, u64, i32), Fault> {
+    let bits = value.to_bits();
+    let sign = bits >> 63 != 0;
+    let exponent = (bits >> 52) & 0x7ff;
+    let fraction = bits & 0x000f_ffff_ffff_ffff;
+    if exponent == 0 && fraction == 0 {
+        return Ok((sign, 0, 0));
+    }
+    if exponent == 0 || exponent == 0x7ff {
+        return Err(Fault::UnsupportedFloatingPoint);
+    }
+    Ok((sign, fraction | (1_u64 << 52), exponent as i32 - 1023 - 52))
+}
+
+fn rounded_result(
+    sign: bool,
+    magnitude: u128,
+    scale: i32,
+    single: bool,
+    fpscr: u32,
+) -> Result<(f64, u32), Fault> {
+    let sign32 = u32::from(sign) << 31;
+    if magnitude == 0 {
+        return Ok((
+            f64::from_bits(u64::from(sign) << 63),
+            result_fpscr(fpscr, sign32, false, false),
+        ));
+    }
+    // PowerPC detects tininess before rounding. A tiny exact intermediate
+    // can round to MIN_POSITIVE yet still require unsupported underflow flags.
+    let exact_exponent = (127 - magnitude.leading_zeros()) as i32 + scale;
+    if exact_exponent < if single { -126 } else { -1022 } {
+        return Err(Fault::UnsupportedFloatingPoint);
+    }
+    let rounded = round_binary(magnitude, scale, if single { 24 } else { 53 });
+    let value = if single {
+        if !(-126..=127).contains(&rounded.exponent) {
+            return Err(Fault::UnsupportedFloatingPoint);
+        }
+        let bits = sign32
+            | ((rounded.exponent + 127) as u32) << 23
+            | (rounded.significand as u32 & 0x007f_ffff);
+        f64::from(f32::from_bits(bits))
+    } else {
+        if !(-1022..=1023).contains(&rounded.exponent) {
+            return Err(Fault::UnsupportedFloatingPoint);
+        }
+        let bits = (u64::from(sign) << 63)
+            | ((rounded.exponent + 1023) as u64) << 52
+            | (rounded.significand & 0x000f_ffff_ffff_ffff);
+        f64::from_bits(bits)
+    };
+    // Both formats have the same class for a finite normal result of this sign.
+    Ok((
+        value,
+        result_fpscr(
+            fpscr,
+            sign32 | 0x0080_0000,
+            rounded.incremented,
+            rounded.inexact,
+        ),
+    ))
+}
+
+/// Raw signed 64-bit integer FPR bits to normal/zero double, nearest/even.
+pub fn bounded_fcfid(raw: f64, fpscr: u32) -> Result<(f64, u32), Fault> {
+    if !supported_fpscr(fpscr) {
+        return Err(Fault::UnsupportedFloatingPoint);
+    }
+    let integer = raw.to_bits() as i64;
+    rounded_result(
+        integer < 0,
+        u128::from(integer.unsigned_abs()),
+        0,
+        false,
+        fpscr,
+    )
+}
+
+/// Normal/zero double to normal/zero single, nearest/even; exceptional or
+/// subnormal inputs/results remain outside the implemented subset.
+pub fn bounded_frsp(value: f64, fpscr: u32) -> Result<(f64, u32), Fault> {
+    if !supported_fpscr(fpscr) {
+        return Err(Fault::UnsupportedFloatingPoint);
+    }
+    let (sign, magnitude, scale) = finite_parts(value)?;
+    rounded_result(sign, u128::from(magnitude), scale, true, fpscr)
+}
+
+/// Exactly single-representable normal/zero operands, rounded single product.
+pub fn bounded_fmuls(a: f64, b: f64, fpscr: u32) -> Result<(f64, u32), Fault> {
+    exact_stfs(a, fpscr)?;
+    exact_stfs(b, fpscr)?;
+    let (a_sign, a_magnitude, a_scale) = finite_parts(a)?;
+    let (b_sign, b_magnitude, b_scale) = finite_parts(b)?;
+    rounded_result(
+        a_sign ^ b_sign,
+        u128::from(a_magnitude) * u128::from(b_magnitude),
+        a_scale + b_scale,
+        true,
+        fpscr,
+    )
+}
+
+/// Finite normal/zero double addition with exponent gaps up to 74 bits.
+/// This bound keeps the exact aligned sum in u128; larger gaps fault rather
+/// than silently discard a contribution or guess floating status.
+pub fn bounded_fadd(a: f64, b: f64, fpscr: u32) -> Result<(f64, u32), Fault> {
+    if !supported_fpscr(fpscr) {
+        return Err(Fault::UnsupportedFloatingPoint);
+    }
+    let (a_sign, a_magnitude, a_scale) = finite_parts(a)?;
+    let (b_sign, b_magnitude, b_scale) = finite_parts(b)?;
+    if a_magnitude == 0 && b_magnitude == 0 {
+        return rounded_result(a_sign && b_sign, 0, 0, false, fpscr);
+    }
+    if a_magnitude == 0 {
+        return rounded_result(b_sign, u128::from(b_magnitude), b_scale, false, fpscr);
+    }
+    if b_magnitude == 0 {
+        return rounded_result(a_sign, u128::from(a_magnitude), a_scale, false, fpscr);
+    }
+    if (a_scale - b_scale).unsigned_abs() > 74 {
+        return Err(Fault::UnsupportedFloatingPoint);
+    }
+    let scale = a_scale.min(b_scale);
+    let a_aligned = u128::from(a_magnitude) << (a_scale - scale);
+    let b_aligned = u128::from(b_magnitude) << (b_scale - scale);
+    let (sign, magnitude) = if a_sign == b_sign {
+        (a_sign, a_aligned + b_aligned)
+    } else if a_aligned >= b_aligned {
+        (a_sign && a_aligned != b_aligned, a_aligned - b_aligned)
+    } else {
+        (b_sign, b_aligned - a_aligned)
+    };
+    rounded_result(sign, magnitude, scale, false, fpscr)
+}
+
+pub fn bounded_fsub(a: f64, b: f64, fpscr: u32) -> Result<(f64, u32), Fault> {
+    bounded_fadd(a, f64::from_bits(b.to_bits() ^ (1_u64 << 63)), fpscr)
+}
+
+/// Truncate a finite normal/zero double to in-range signed 64-bit integer bits.
+/// FPRF is architecturally undefined: zero here is only canonical storage;
+/// the caller must mark 0x0001_f000 unknown, not report zero as known status.
+pub fn bounded_fctidz(value: f64, fpscr: u32) -> Result<(f64, u32), Fault> {
+    if !supported_fpscr(fpscr) {
+        return Err(Fault::UnsupportedFloatingPoint);
+    }
+    let (sign, magnitude, scale) = finite_parts(value)?;
+    let (integer, inexact) = if magnitude == 0 {
+        (0, false)
+    } else if scale >= 0 {
+        if scale > 11 {
+            return Err(Fault::UnsupportedFloatingPoint);
+        }
+        (magnitude << scale, false)
+    } else {
+        let shift = scale.unsigned_abs();
+        if shift >= 64 {
+            (0, true)
+        } else {
+            (magnitude >> shift, magnitude & ((1_u64 << shift) - 1) != 0)
+        }
+    };
+    let limit = if sign { 1_u64 << 63 } else { i64::MAX as u64 };
+    if integer > limit {
+        return Err(Fault::UnsupportedFloatingPoint);
+    }
+    let bits = if sign {
+        integer.wrapping_neg()
+    } else {
+        integer
+    };
+    let status = result_fpscr(fpscr, 0, false, inexact) & !FPSCR_FPRF;
+    Ok((f64::from_bits(bits), status))
+}
+
+/// FSEL uses the nonnegative source for both signed zeros and the negative
+/// source for every NaN. Payloads are never evaluated by host arithmetic.
+pub fn fsel_nonnegative(value: f64) -> bool {
+    let bits = value.to_bits();
+    let magnitude = bits & 0x7fff_ffff_ffff_ffff;
+    magnitude == 0 || (bits >> 63 == 0 && magnitude <= 0x7ff0_0000_0000_0000)
 }
 
 #[cfg(test)]

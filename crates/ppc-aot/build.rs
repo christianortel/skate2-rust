@@ -655,4 +655,71 @@ fn main() {
     )
     .expect("explicit local BCTR fixtures must translate");
     std::fs::write(out.join("local_indirect.rs"), source).expect("write local indirect fixture");
+
+    let unary = |d: u32, b: u32, xo: u32| (63 << 26) | (d << 21) | (b << 11) | (xo << 1);
+    let binary = |op: u32, d: u32, a: u32, b: u32, c: u32, xo: u32| {
+        (op << 26) | (d << 21) | (a << 16) | (b << 11) | (c << 6) | (xo << 1)
+    };
+    let mut programs: Vec<(u32, Vec<u32>)> = Vec::new();
+    for (base, d) in [(0x50000, 0), (0x50200, 1)] {
+        for (offset, word) in [
+            (0, unary(d, 1, 846)),
+            (0x20, unary(d, 1, 12)),
+            (0x40, binary(59, d, 1, 0, 2, 25)),
+            (0x60, unary(d, 1, 815)),
+            (0xa0, unary(d, 1, 264)),
+            (0xc0, unary(d, 1, 40)),
+            (0xe0, binary(63, d, 1, 2, 0, 20)),
+            (0x100, binary(63, d, 1, 2, 0, 21)),
+            (0x120, binary(63, d, 1, 3, 2, 23)),
+        ] {
+            programs.push((base + offset, vec![word, 0x4e800020]));
+        }
+    }
+    for (pc, d, a, b) in [
+        (0x50080, 0, 3, 4),
+        (0x50400, 0, 0, 4),
+        (0x50420, 0, 3, 0),
+        (0x50440, 0, 0, 0),
+        (0x50460, 31, 3, 4),
+    ] {
+        programs.push((pc, vec![x_form(d, a, b, 983, false), 0x4e800020]));
+    }
+    programs.extend([
+        (0x50340, vec![binary(63, 2, 1, 3, 2, 23), 0x4e800020]),
+        (0x50360, vec![binary(63, 3, 1, 3, 2, 23), 0x4e800020]),
+        (0x50500, vec![0xc0030000, 0x4e800020]),
+        (0x50520, vec![0xc8030000, 0x4e800020]),
+        (0x50540, vec![0xec01102a, 0x4e800020]),
+        (0x50560, vec![0xec011024, 0x4e800020]),
+        (
+            0x50600,
+            vec![
+                0xc8230000,
+                unary(2, 1, 846),
+                unary(3, 2, 12),
+                binary(59, 4, 3, 0, 0, 25),
+                unary(5, 4, 815),
+                x_form(5, 0, 4, 983, false),
+                0x4e800020,
+            ],
+        ),
+    ]);
+    let mut image = vec![0; 0x620];
+    let functions: Vec<_> = programs
+        .iter()
+        .map(|(address, words)| {
+            let offset = (address - 0x50000) as usize;
+            for (i, word) in words.iter().enumerate() {
+                image[offset + 4 * i..offset + 4 * i + 4].copy_from_slice(&word.to_be_bytes());
+            }
+            emitter::Function {
+                address: *address,
+                instructions: words.len(),
+            }
+        })
+        .collect();
+    let source = emitter::emit(&image, 0x50000, &functions)
+        .expect("bounded numeric and raw sign/select fixtures must translate");
+    std::fs::write(out.join("floating_numeric.rs"), source).expect("write numeric fixture");
 }
