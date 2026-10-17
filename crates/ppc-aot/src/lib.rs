@@ -254,7 +254,7 @@ pub fn emit_with_options(
         })
         .collect();
     let mut output = String::from(
-        "// PRIVATE: generated from user-owned executable; review distribution separately.\nuse ppc_runtime::{Fault,GuestAddr,Machine,Services,RejectServices,exact_fadds,bounded_fdivs,exact_lfs,exact_stfs,bounded_fcfid,bounded_frsp,bounded_fmuls,bounded_fctidz,bounded_fadd,bounded_fsub,fsel_nonnegative};\npub fn dispatch(m: &mut Machine, target: u32) -> Result<(),Fault> { dispatch_with_services(m,target,&mut RejectServices) }\npub fn dispatch_with_services(m: &mut Machine, target: u32, services: &mut dyn Services) -> Result<(),Fault> {\n let expected_return = (m.ctx.lr as u32) & !3; dispatch_expected(m,target,services,expected_return)\n}\nfn dispatch_expected(m:&mut Machine,target:u32,services:&mut dyn Services,expected_return:u32)->Result<(),Fault> {\n m.enter(target)?;\n match target {\n",
+        "// PRIVATE: generated from user-owned executable; review distribution separately.\nuse ppc_runtime::{Fault,GuestAddr,Machine,Services,RejectServices,exact_fadds,bounded_fdivs,exact_lfs,exact_stfs,bounded_fcfid,bounded_frsp,bounded_fmuls,bounded_fctidz,bounded_fadd,bounded_fsub,bounded_fsubs,bounded_fcmpu,fsel_nonnegative};\npub fn dispatch(m: &mut Machine, target: u32) -> Result<(),Fault> { dispatch_with_services(m,target,&mut RejectServices) }\npub fn dispatch_with_services(m: &mut Machine, target: u32, services: &mut dyn Services) -> Result<(),Fault> {\n let expected_return = (m.ctx.lr as u32) & !3; dispatch_expected(m,target,services,expected_return)\n}\nfn dispatch_expected(m:&mut Machine,target:u32,services:&mut dyn Services,expected_return:u32)->Result<(),Fault> {\n m.enter(target)?;\n match target {\n",
     );
     for f in functions {
         writeln!(
@@ -538,6 +538,11 @@ pub fn emit_with_options(
                     &format!("exact_fadds(m.ctx.fpr[{a}],m.ctx.fpr[{b}],m.ctx.fpscr)"),
                     false,
                 ),
+                59 if xo & 31 == 20 && w & 1 == 0 && ((w >> 6) & 31) == 0 => floating_result(
+                    d,
+                    &format!("bounded_fsubs(m.ctx.fpr[{a}],m.ctx.fpr[{b}],m.ctx.fpscr)"),
+                    false,
+                ),
                 59 if xo & 31 == 18 && (w & 1) == 0 && ((w >> 6) & 31) == 0 => floating_result(
                     d,
                     &format!("bounded_fdivs(m.ctx.fpr[{a}],m.ctx.fpr[{b}],m.ctx.fpscr)"),
@@ -558,6 +563,18 @@ pub fn emit_with_options(
                         _ => "bounded_fcfid",
                     };
                     floating_result(d, &format!("{name}(m.ctx.fpr[{b}],m.ctx.fpscr)"), xo == 815)
+                }
+                63 if xo == 0 && w & 1 == 0 && d & 3 == 0 => {
+                    let shift = 28 - 4 * (d >> 2);
+                    let mask = 15_u32 << shift;
+                    let value = if shift == 0 {
+                        "u32::from(code)".to_owned()
+                    } else {
+                        format!("u32::from(code) << {shift}")
+                    };
+                    format!(
+                        "let (code,status) = bounded_fcmpu(m.ctx.fpr[{a}],m.ctx.fpr[{b}],m.ctx.fpscr)?; m.ctx.cr = (m.ctx.cr & !0x{mask:08x}) | ({value}); m.ctx.fpscr = status; m.ctx.fpscr_unknown_mask &= !0xf000;"
+                    )
                 }
                 63 if [20, 21].contains(&(xo & 31)) && w & 1 == 0 && ((w >> 6) & 31) == 0 => {
                     let name = if xo & 31 == 20 {

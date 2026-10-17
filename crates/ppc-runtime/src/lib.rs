@@ -876,19 +876,27 @@ pub fn bounded_fmuls(a: f64, b: f64, fpscr: u32) -> Result<(f64, u32), Fault> {
 /// This bound keeps the exact aligned sum in u128; larger gaps fault rather
 /// than silently discard a contribution or guess floating status.
 pub fn bounded_fadd(a: f64, b: f64, fpscr: u32) -> Result<(f64, u32), Fault> {
+    bounded_add_precision(a, b, fpscr, false)
+}
+
+fn bounded_add_precision(a: f64, b: f64, fpscr: u32, single: bool) -> Result<(f64, u32), Fault> {
     if !supported_fpscr(fpscr) {
         return Err(Fault::UnsupportedFloatingPoint);
+    }
+    if single {
+        exact_stfs(a, fpscr)?;
+        exact_stfs(b, fpscr)?;
     }
     let (a_sign, a_magnitude, a_scale) = finite_parts(a)?;
     let (b_sign, b_magnitude, b_scale) = finite_parts(b)?;
     if a_magnitude == 0 && b_magnitude == 0 {
-        return rounded_result(a_sign && b_sign, 0, 0, false, fpscr);
+        return rounded_result(a_sign && b_sign, 0, 0, single, fpscr);
     }
     if a_magnitude == 0 {
-        return rounded_result(b_sign, u128::from(b_magnitude), b_scale, false, fpscr);
+        return rounded_result(b_sign, u128::from(b_magnitude), b_scale, single, fpscr);
     }
     if b_magnitude == 0 {
-        return rounded_result(a_sign, u128::from(a_magnitude), a_scale, false, fpscr);
+        return rounded_result(a_sign, u128::from(a_magnitude), a_scale, single, fpscr);
     }
     if (a_scale - b_scale).unsigned_abs() > 74 {
         return Err(Fault::UnsupportedFloatingPoint);
@@ -903,11 +911,39 @@ pub fn bounded_fadd(a: f64, b: f64, fpscr: u32) -> Result<(f64, u32), Fault> {
     } else {
         (b_sign, b_aligned - a_aligned)
     };
-    rounded_result(sign, magnitude, scale, false, fpscr)
+    rounded_result(sign, magnitude, scale, single, fpscr)
 }
 
 pub fn bounded_fsub(a: f64, b: f64, fpscr: u32) -> Result<(f64, u32), Fault> {
     bounded_fadd(a, f64::from_bits(b.to_bits() ^ (1_u64 << 63)), fpscr)
+}
+
+/// Single subtraction with exactly single-representable normal/zero operands,
+/// exponent gaps at most 74, and direct rounding of the exact difference.
+pub fn bounded_fsubs(a: f64, b: f64, fpscr: u32) -> Result<(f64, u32), Fault> {
+    bounded_add_precision(a, f64::from_bits(b.to_bits() ^ (1_u64 << 63)), fpscr, true)
+}
+
+/// Finite normal/zero unordered-compare subset. Only FPCC changes; the separate
+/// classification C bit, rounding flags and sticky exceptions are preserved.
+/// The caller writes its selected CR field and clears only FPCC unknown bits.
+pub fn bounded_fcmpu(a: f64, b: f64, fpscr: u32) -> Result<(u8, u32), Fault> {
+    if !supported_fpscr(fpscr) {
+        return Err(Fault::UnsupportedFloatingPoint);
+    }
+    finite_parts(a)?;
+    finite_parts(b)?;
+    let comparison = if a < b {
+        8
+    } else if a > b {
+        4
+    } else {
+        2
+    };
+    Ok((
+        comparison,
+        (fpscr & !0x0000_f000) | (u32::from(comparison) << 12),
+    ))
 }
 
 /// Truncate a finite normal/zero double to in-range signed 64-bit integer bits.

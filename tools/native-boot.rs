@@ -31,7 +31,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let input = fs::read(&args[1])?;
     let mut boot = skate_runtime::BootState::from_xex(&input)?;
-    boot.machine.call_budget = 1000;
+    // Registration alone crosses 1,000 calls; retain a finite diagnostic limit.
+    boot.machine.call_budget = 10_000;
     boot.machine.instruction_budget = 100000;
     let outcome =
         game::dispatch_with_services(&mut boot.machine, boot.loader.entry_point, &mut boot.kernel);

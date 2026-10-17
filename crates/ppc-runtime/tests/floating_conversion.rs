@@ -1,6 +1,6 @@
 use ppc_runtime::{
-    Fault, GuestAddr, Machine, bounded_fadd, bounded_fcfid, bounded_fctidz, bounded_fmuls,
-    bounded_frsp, bounded_fsub, fsel_nonnegative,
+    Fault, GuestAddr, Machine, bounded_fadd, bounded_fcfid, bounded_fcmpu, bounded_fctidz,
+    bounded_fmuls, bounded_frsp, bounded_fsub, bounded_fsubs, fsel_nonnegative,
 };
 
 fn normal_or_zero(value: f64) -> bool {
@@ -312,4 +312,102 @@ fn selection_uses_raw_classes_and_integer_store_requires_provenance() {
     ));
     m.set_fpr_integer_origin(7, false);
     assert!(!m.fpr_has_integer_origin(7));
+}
+
+#[test]
+fn single_subtraction_rounds_exact_difference_without_double_rounding() {
+    let mut seed = 0xa319_170c_7ab0_e341;
+    for _ in 0..8192 {
+        let a_bits = random(&mut seed) as u32;
+        let b_bits = random(&mut seed) as u32;
+        let a = f64::from(f32::from_bits(
+            (a_bits & 0x807f_ffff) | ((110 + a_bits % 28) << 23),
+        ));
+        let b = f64::from(f32::from_bits(
+            (b_bits & 0x807f_ffff) | ((110 + b_bits % 28) << 23),
+        ));
+        // Both 24-bit operands fit in 51 aligned bits: exact binary64 difference.
+        let exact = a - b;
+        let expected = f64::from(exact as f32);
+        let (result, flags) = bounded_fsubs(a, b, 0).unwrap();
+        assert_eq!(result.to_bits(), expected.to_bits());
+        assert_eq!(
+            flags,
+            status(expected, expected.abs() > exact.abs(), expected != exact)
+        );
+    }
+    for (a, b) in [(0.0, 0.0), (-0.0, 0.0), (-0.0, -0.0), (1.0, 1.0)] {
+        let expected = a - b;
+        assert_eq!(
+            bounded_fsubs(a, b, 0).unwrap().0.to_bits(),
+            expected.to_bits()
+        );
+    }
+    for (a, b) in [
+        (1.0 + 2_f64.powi(-30), 1.0),
+        (1.0, 2_f64.powi(-75)),
+        (f64::from(f32::MAX), -f64::from(f32::MAX)),
+        (
+            f64::from(f32::MIN_POSITIVE),
+            f64::from(f32::from_bits(0x0080_0001)),
+        ),
+    ] {
+        assert_eq!(bounded_fsubs(a, b, 0), Err(Fault::UnsupportedFloatingPoint));
+    }
+}
+
+#[test]
+fn finite_comparison_preserves_classification_c_rounding_and_sticky_flags() {
+    let ordered = [
+        -f64::MAX,
+        -61.0,
+        -f64::MIN_POSITIVE,
+        -0.0,
+        0.0,
+        f64::MIN_POSITIVE,
+        61.0,
+        f64::MAX,
+    ];
+    for (a_index, &a) in ordered.iter().enumerate() {
+        for (b_index, &b) in ordered.iter().enumerate() {
+            let expected = if a_index == b_index || (a == 0.0 && b == 0.0) {
+                2
+            } else if a_index < b_index {
+                8
+            } else {
+                4
+            };
+            for prior in [0, 0x0001_0000, 0x8207_f000, 0x0207_1000] {
+                let (comparison, flags) = bounded_fcmpu(a, b, prior).unwrap();
+                assert_eq!(comparison, expected);
+                assert_eq!(flags & !0xf000, prior & !0xf000);
+                assert_eq!(flags & 0xf000, u32::from(expected) << 12);
+            }
+        }
+    }
+    for value in [
+        f64::NAN,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::from_bits(1),
+    ] {
+        assert_eq!(
+            bounded_fcmpu(value, 1.0, 0),
+            Err(Fault::UnsupportedFloatingPoint)
+        );
+        assert_eq!(
+            bounded_fcmpu(1.0, value, 0),
+            Err(Fault::UnsupportedFloatingPoint)
+        );
+    }
+    for prior in [1, 4, 0x40, 0x800, 0x4000_0000, 0x2000_0000] {
+        assert_eq!(
+            bounded_fcmpu(1.0, 2.0, prior),
+            Err(Fault::UnsupportedFloatingPoint)
+        );
+        assert_eq!(
+            bounded_fsubs(1.0, 2.0, prior),
+            Err(Fault::UnsupportedFloatingPoint)
+        );
+    }
 }

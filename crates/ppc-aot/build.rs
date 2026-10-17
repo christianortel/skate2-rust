@@ -722,4 +722,37 @@ fn main() {
     let source = emitter::emit(&image, 0x50000, &functions)
         .expect("bounded numeric and raw sign/select fixtures must translate");
     std::fs::write(out.join("floating_numeric.rs"), source).expect("write numeric fixture");
+
+    let mut programs = Vec::new();
+    for field in 0..8 {
+        for (base, a, b) in [(0x60000, 1, 2), (0x60200, 31, 0), (0x60400, 1, 1)] {
+            let word = (63 << 26) | (field << 23) | (a << 16) | (b << 11);
+            programs.push((base + field * 0x20, vec![word, 0x4e800020]));
+        }
+    }
+    for d in 0..3 {
+        programs.push((
+            0x60600 + d * 0x20,
+            vec![binary(59, d, 1, 2, 0, 20), 0x4e800020],
+        ));
+    }
+    programs.push((0x60700, vec![0xff006800, 0x4e800020]));
+    let mut image = vec![0; 0x720];
+    let functions: Vec<_> = programs
+        .iter()
+        .map(|(address, words)| {
+            let offset = (address - 0x60000) as usize;
+            for (i, word) in words.iter().enumerate() {
+                image[offset + 4 * i..offset + 4 * i + 4].copy_from_slice(&word.to_be_bytes());
+            }
+            emitter::Function {
+                address: *address,
+                instructions: words.len(),
+            }
+        })
+        .collect();
+    let source = emitter::emit(&image, 0x60000, &functions)
+        .expect("bounded floating compare/subtract fixtures must translate");
+    std::fs::write(out.join("floating_compare.rs"), source)
+        .expect("write floating compare fixture");
 }
