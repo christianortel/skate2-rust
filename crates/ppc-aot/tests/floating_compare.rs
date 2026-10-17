@@ -10,6 +10,7 @@ fn machine() -> Machine {
     let mut m = Machine::default();
     m.ctx.lr = 0x8000;
     m.ctx.cr = 0x1234_5678;
+    m.ctx.cr_unknown_mask = 0xffff_ffff;
     m.ctx.xer = 0xa000_0000;
     m.ctx.ctr = 0x1122_3344;
     m.ctx.fpscr = 0x8207_f000;
@@ -48,6 +49,10 @@ fn compare_updates_each_cr_field_and_only_defined_fpcc_bits() {
                     compiled::dispatch(&mut m, base + field * 0x20).unwrap();
                     let shift = 28 - 4 * field;
                     assert_eq!(m.ctx.cr, (before.cr & !(15 << shift)) | (code << shift));
+                    assert_eq!(
+                        m.ctx.cr_unknown_mask,
+                        before.cr_unknown_mask & !(15 << shift)
+                    );
                     assert_eq!(m.ctx.fpscr, (before.fpscr & !0xf000) | (code << 12));
                     assert_eq!(m.ctx.fpscr_unknown_mask, 0x10000);
                     assert_eq!(m.ctx.fpr_integer_mask, before.fpr_integer_mask);
@@ -120,6 +125,7 @@ fn assert_compare_fault(m: &mut Machine) {
         Err(Fault::UnsupportedFloatingPoint)
     );
     assert_eq!(m.ctx.cr, before.cr);
+    assert_eq!(m.ctx.cr_unknown_mask, before.cr_unknown_mask);
     assert_eq!(m.ctx.fpscr, before.fpscr);
     assert_eq!(m.ctx.fpscr_unknown_mask, before.fpscr_unknown_mask);
     assert_eq!(m.ctx.fpr_integer_mask, before.fpr_integer_mask);

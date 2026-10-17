@@ -47,6 +47,10 @@ New Rust crates forbid unsafe code. Future graphics/OS bindings and native codec
 
 ## Gates before scaling
 
+The 2026-10-17 execution order runs three tracks in parallel toward one real Windows Free Skate area. Translation work establishes instruction-family semantics and inventories complete dependency groups. Platform work implements verified title file/resource and execution services. Renderer work recovers actual world resources and the game-level submission boundary. A successful startup checkpoint or independent asset view does not advance the playable acceptance gate by itself.
+
+The first playable integration requires the original area, skater movement, collision, animation and camera driven by translated game code, with working controller input in the native Windows application. Launcher polish, other platforms and multiplayer follow this baseline. Static discovery reports must distinguish function-extent leads, reachable code, unclassified words, unresolved indirect targets, emitted code, compiled code and executed behavior. Do not infer completion percentages from these counts.
+
 1. Extend CPU verification to nontrivial control flow, CR/XER, full FP/FPSCR, VMX128, atomics/reservations and the actual ABI, using stronger reference traces. Recover executed indirect targets rather than assuming synthetic vtables cover them.
 2. Recover a real game-level draw workload with camera, geometry, textures, constants and ordered states. Demonstrate output fidelity and measure equivalent passes before committing the renderer architecture.
 3. Implement the services reached by a bounded boot path, recording coverage and every missing behavior. A missing service must remain an explicit failure.

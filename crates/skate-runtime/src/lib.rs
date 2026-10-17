@@ -2,6 +2,7 @@
 //! No host instruction interpreter or compatibility runtime is used.
 #![forbid(unsafe_code)]
 
+mod content_files;
 mod counted_strings;
 mod named_objects;
 mod synchronization;
@@ -9,6 +10,7 @@ mod time;
 mod tls;
 mod virtual_memory;
 
+pub use content_files::{ContentFileSnapshot, ContentFilesSnapshot};
 pub use named_objects::NamedObjectsSnapshot;
 use ppc_runtime::{Fault, GuestAddr, Machine, Services};
 use serde::Serialize;
@@ -82,6 +84,7 @@ pub struct NativeKernel {
     virtual_memory: virtual_memory::NativeVirtualMemory,
     tls: tls::NativeTls,
     named_objects: named_objects::NativeNamedObjects,
+    content_files: content_files::NativeContentFiles,
     pub calls: Vec<ServiceCall>,
 }
 
@@ -208,6 +211,7 @@ impl BootState {
                 layout.tls + loader.tls.data_size,
             )?,
             named_objects: named_objects::NativeNamedObjects::new(layout.initial_thread),
+            content_files: content_files::NativeContentFiles::default(),
             calls: Vec::new(),
         };
         Ok(Self {
@@ -220,6 +224,16 @@ impl BootState {
 }
 
 impl NativeKernel {
+    /// Explicitly expose only files listed by this imported title's manifest.
+    /// Unsupported guest file operations remain unavailable after mounting.
+    pub fn mount_game_content(&mut self, root: impl AsRef<std::path::Path>) -> std::io::Result<()> {
+        self.content_files.mount(root.as_ref())
+    }
+
+    pub fn content_files_snapshot(&self) -> ContentFilesSnapshot {
+        self.content_files.snapshot()
+    }
+
     /// Owned native title objects and their completed transition audit.
     pub fn named_objects_snapshot(&self) -> NamedObjectsSnapshot {
         self.named_objects.snapshot()
@@ -281,18 +295,29 @@ impl Services for NativeKernel {
             .get(&target)
             .cloned()
             .ok_or(Fault::ServiceUnavailable { target })?;
-        let argument_count = if library == "xboxkrnl.exe" && ordinal == 186 {
-            6
-        } else {
-            5
+        let argument_count = match (library.as_str(), ordinal) {
+            ("xboxkrnl.exe", 186 | 223) => 6,
+            ("xboxkrnl.exe", 210 | 240) => 8,
+            _ => 5,
         };
-        let observed_arguments = (0..argument_count)
+        let mut observed_arguments: Vec<_> = (0..argument_count)
             .map(|i| {
                 machine
                     .gpr_known(3 + i)
                     .then_some(machine.ctx.gpr[3 + i] as u32)
             })
             .collect();
+        if library == "xboxkrnl.exe" && ordinal == 210 {
+            // Ninth console parameter is a word at SP+0x54. Preserve unknown
+            // stack state in the call record; validation below still faults.
+            observed_arguments.push(if machine.gpr_known(1) {
+                (machine.ctx.gpr[1] as u32)
+                    .checked_add(0x54)
+                    .and_then(|address| machine.memory.load_u32(GuestAddr(address)).ok())
+            } else {
+                None
+            });
+        }
         self.calls.push(ServiceCall {
             library: library.clone(),
             ordinal,
@@ -314,7 +339,11 @@ impl Services for NativeKernel {
             ("xboxkrnl.exe", 293 | 304 | 339 | 340) => (1 << 3) | (1 << 13),
             ("xboxkrnl.exe", 341) => (1 << 3) | (1 << 4) | (1 << 13),
             ("xboxkrnl.exe", 207) => 1 << 3,
-            ("xboxkrnl.exe", 212) => (0b111 << 3) | (1 << 13),
+            ("xboxkrnl.exe", 210) => (0xff << 3) | (1 << 1),
+            ("xboxkrnl.exe", 223) => 0b11_1111 << 3,
+            ("xboxkrnl.exe", 240) => 0xff << 3,
+            ("xboxkrnl.exe", 232 | 247) => 0b1_1111 << 3,
+            ("xboxkrnl.exe", 212 | 218) => (0b111 << 3) | (1 << 13),
             ("xboxkrnl.exe", 213) => 0b1111 << 3,
             ("xboxkrnl.exe", 242) => (0b11 << 3) | (1 << 13),
             ("xboxkrnl.exe", 243) => 0b111 << 3,
@@ -356,7 +385,24 @@ impl Services for NativeKernel {
             None
         } else {
             let word_result = match (library.as_str(), ordinal) {
-                ("xboxkrnl.exe", 207 | 212 | 213 | 242 | 243 | 253) => Some(
+                ("xboxkrnl.exe", 207)
+                    if content_files::NativeContentFiles::is_file_handle_namespace(
+                        arguments[0],
+                    ) =>
+                {
+                    if !machine.exclusive_single_thread {
+                        return Err(Fault::ServiceUnavailable { target });
+                    }
+                    Some(self.content_files.close(arguments[0]))
+                }
+                ("xboxkrnl.exe", 210 | 223 | 232 | 240 | 247) => {
+                    let inputs = std::array::from_fn(|i| machine.ctx.gpr[3 + i] as u32);
+                    Some(
+                        self.content_files
+                            .service(machine, ordinal, inputs, target)?,
+                    )
+                }
+                ("xboxkrnl.exe", 207 | 212 | 213 | 218 | 242 | 243 | 253) => Some(
                     self.named_objects
                         .service(machine, ordinal, arguments, target)?,
                 ),
@@ -440,6 +486,75 @@ impl Services for NativeKernel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn native_file_dispatch_guards_console_registers_and_routes_owned_close() {
+        let mut content = content_files::tests::Fixture::new();
+        let (_, mut kernel) = fixture();
+        let mut machine = std::mem::take(&mut content.machine);
+        kernel.mount_game_content(&content.root).unwrap();
+        for (target, ordinal) in [(0x2200, 223), (0x2210, 240), (0x2220, 207), (0x2230, 210)] {
+            kernel
+                .imports
+                .insert(target, ("xboxkrnl.exe".into(), ordinal));
+        }
+        for (i, value) in [0x1000_u32, 0x100001, 0x1020, 0x1010, 1, 0x60]
+            .iter()
+            .enumerate()
+        {
+            machine.ctx.gpr[3 + i] = u64::from(*value);
+        }
+        machine.invalidate_gpr(8, 0x1234);
+        assert!(kernel.call(&mut machine, 0x2200).is_err());
+        assert_eq!(kernel.calls.last().unwrap().arguments.len(), 6);
+        assert_eq!(kernel.calls.last().unwrap().arguments[5], None);
+        assert!(kernel.content_files_snapshot().handles.is_empty());
+        machine.mark_gprs_known(1 << 8);
+        machine.invalidate_gpr(9, 0x1234); // Not an NtOpenFile input.
+        kernel.call(&mut machine, 0x2200).unwrap();
+        let handle = machine.memory.load_u32(GuestAddr(0x1000)).unwrap();
+        for (i, value) in [handle, 0, 0, 0, 0x1010, 0x1300, 8, 0].iter().enumerate() {
+            machine.ctx.gpr[3 + i] = u64::from(*value);
+        }
+        machine.mark_gprs_known(0xff << 3);
+        machine.invalidate_gpr(10, 0x5678);
+        assert!(kernel.call(&mut machine, 0x2210).is_err());
+        assert_eq!(kernel.content_files_snapshot().handles[0].position, 0);
+        machine.mark_gprs_known(1 << 10);
+        kernel.call(&mut machine, 0x2210).unwrap();
+        assert_eq!(kernel.calls.last().unwrap().arguments.len(), 8);
+        assert_eq!(
+            machine.memory.read::<8>(GuestAddr(0x1300), 1).unwrap(),
+            *b"original"
+        );
+        machine.ctx.gpr[3] = u64::from(handle);
+        kernel.call(&mut machine, 0x2220).unwrap();
+        assert!(kernel.content_files_snapshot().handles.is_empty());
+        machine.ctx.gpr[3] = u64::from(handle);
+        kernel.call(&mut machine, 0x2220).unwrap();
+        assert_eq!(machine.ctx.gpr[3], 0xc000_0008);
+        assert!(kernel.named_objects_snapshot().handles.is_empty());
+        for (i, value) in [0x1000_u32, 0x100001, 0x1020, 0x1010, 0, 0x80, 1, 1]
+            .iter()
+            .enumerate()
+        {
+            machine.ctx.gpr[3 + i] = u64::from(*value);
+        }
+        machine.mark_gprs_known(0xff << 3);
+        machine.ctx.gpr[1] = 0x1800;
+        machine.memory.store_u32(GuestAddr(0x1854), 0x60).unwrap();
+        machine.invalidate_gpr(1, 0x8765);
+        assert!(kernel.call(&mut machine, 0x2230).is_err());
+        assert_eq!(kernel.calls.last().unwrap().arguments[8], None);
+        machine.mark_gprs_known(1 << 1);
+        kernel.call(&mut machine, 0x2230).unwrap();
+        assert_eq!(kernel.calls.last().unwrap().arguments.len(), 9);
+        assert_eq!(kernel.calls.last().unwrap().arguments[8], Some(0x60));
+        // Close before dropping the Windows temporary fixture.
+        let handle = machine.memory.load_u32(GuestAddr(0x1000)).unwrap();
+        machine.ctx.gpr[3] = u64::from(handle);
+        kernel.call(&mut machine, 0x2220).unwrap();
+    }
+
     fn fixture() -> (Machine, NativeKernel) {
         let mut header = vec![0; 128];
         for (offset, word) in [
@@ -472,9 +587,66 @@ mod tests {
             virtual_memory: Default::default(),
             tls: tls::NativeTls::new(64, 0x4000, 0x5000).unwrap(),
             named_objects: named_objects::NativeNamedObjects::new(0x4000),
+            content_files: content_files::NativeContentFiles::default(),
             calls: Vec::new(),
         };
         (machine, kernel)
+    }
+    #[test]
+    fn current_thread_duplicate_service_guards_consumed_inputs_and_records_real_handle() {
+        let (mut machine, mut kernel) = fixture();
+        kernel.imports.insert(0x20c0, ("xboxkrnl.exe".into(), 218));
+        machine.exclusive_single_thread = true;
+        machine.ctx.gpr[13] = 0x6000;
+        machine
+            .memory
+            .map(GuestAddr(0x6100), 0x4000_u32.to_be_bytes().to_vec())
+            .unwrap();
+        machine.memory.map(GuestAddr(0x6150), vec![0; 4]).unwrap();
+        machine.memory.map(GuestAddr(0x4073), vec![1]).unwrap();
+        machine
+            .memory
+            .map(GuestAddr(0x3000), vec![0xa5; 8])
+            .unwrap();
+        machine.ctx.gpr[3] = 0xffff_ffff_ffff_fffe;
+        machine.ctx.gpr[4] = 0x3000;
+        machine.ctx.gpr[5] = 2;
+        for register in [3, 4, 5, 13] {
+            machine.invalidate_gpr(register, 0x9870);
+            assert!(kernel.call(&mut machine, 0x20c0).is_err());
+            assert!(!kernel.calls.last().unwrap().completed);
+            assert!(kernel.named_objects_snapshot().handles.is_empty());
+            assert_eq!(
+                machine.memory.load_u32(GuestAddr(0x3000)).unwrap(),
+                0xa5a5_a5a5
+            );
+            machine.mark_gprs_known(1 << register);
+        }
+        machine.invalidate_gpr(6, 0x9874);
+        machine.invalidate_gpr(7, 0x9874);
+        kernel.call(&mut machine, 0x20c0).unwrap();
+        let call = kernel.calls.last().unwrap();
+        assert!(call.completed);
+        assert_eq!(
+            call.arguments,
+            [Some(0xffff_fffe), Some(0x3000), Some(2), None, None]
+        );
+        assert_eq!(call.result, Some(0));
+        assert_eq!(machine.ctx.gpr[3], 0);
+        assert_eq!(
+            machine.memory.load_u32(GuestAddr(0x3000)).unwrap(),
+            0x4000_0000
+        );
+        assert_eq!(
+            machine.memory.load_u32(GuestAddr(0x3004)).unwrap(),
+            0xa5a5_a5a5
+        );
+        let snapshot = kernel.named_objects_snapshot();
+        assert_eq!(snapshot.handles[0].object_id, snapshot.objects[0].id);
+        assert_eq!(
+            snapshot.objects[0].state,
+            named_objects::ObjectState::Thread { address: 0x4000 }
+        );
     }
     #[test]
     fn memory_statistics_service_requires_only_known_output_and_records_real_result() {

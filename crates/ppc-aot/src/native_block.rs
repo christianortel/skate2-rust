@@ -8,6 +8,7 @@ pub struct AtomicIncrement {
 }
 pub const WORDS: usize = 7;
 pub const EXCHANGE_WORDS: usize = 6;
+pub const ADD_WORDS: usize = 7;
 #[derive(Clone, Copy)]
 pub struct AtomicExchange {
     pub address: usize,
@@ -17,15 +18,44 @@ pub struct AtomicExchange {
     pub disable: usize,
 }
 #[derive(Clone, Copy)]
+pub struct AtomicAdd {
+    /// Address, loaded old word, source, sum, saved MSR, disabling input.
+    pub registers: [usize; 6],
+}
+#[derive(Clone, Copy)]
+pub enum Kind {
+    Increment,
+    Exchange,
+    Add,
+}
+impl Kind {
+    pub fn words(self) -> usize {
+        match self {
+            Self::Increment => WORDS,
+            Self::Exchange => EXCHANGE_WORDS,
+            Self::Add => ADD_WORDS,
+        }
+    }
+    pub fn recognize(self, words: &[u32]) -> Option<Operation> {
+        match self {
+            Self::Increment => atomic_increment(words).map(Operation::Increment),
+            Self::Exchange => atomic_exchange(words).map(Operation::Exchange),
+            Self::Add => atomic_add(words).map(Operation::Add),
+        }
+    }
+}
+#[derive(Clone, Copy)]
 pub enum Operation {
     Increment(AtomicIncrement),
     Exchange(AtomicExchange),
+    Add(AtomicAdd),
 }
 impl Operation {
     pub fn words(self) -> usize {
         match self {
             Self::Increment(_) => WORDS,
             Self::Exchange(_) => EXCHANGE_WORDS,
+            Self::Add(_) => ADD_WORDS,
         }
     }
     pub fn statement(self, pc: u32) -> String {
@@ -38,8 +68,40 @@ impl Operation {
                 "m.reconstruct_atomic_exchange(0x{pc:08x},{},{},{},{},{})?;",
                 b.address, b.result, b.source, b.saved, b.disable
             ),
+            Self::Add(b) => format!("m.reconstruct_atomic_add(0x{pc:08x},{:?})?;", b.registers),
         }
     }
+}
+pub fn atomic_add(words: &[u32]) -> Option<AtomicAdd> {
+    if words.len() != ADD_WORDS {
+        return None;
+    }
+    let saved = ((words[0] >> 21) & 31) as usize;
+    let disable = ((words[1] >> 21) & 31) as usize;
+    let old = ((words[2] >> 21) & 31) as usize;
+    let address = ((words[2] >> 11) & 31) as usize;
+    let source = ((words[3] >> 16) & 31) as usize;
+    let result = ((words[3] >> 21) & 31) as usize;
+    let registers = [address, old, source, result, saved, disable];
+    if registers
+        .iter()
+        .enumerate()
+        .any(|(i, r)| registers[..i].contains(r))
+    {
+        return None;
+    }
+    let expected = [
+        0x7c0000a6 | (saved as u32) << 21,
+        0x7c010164 | (disable as u32) << 21,
+        0x7c000028 | (old as u32) << 21 | (address as u32) << 11,
+        // Exact non-recording, non-overflow ADD result,source,old. Unlike
+        // ADDI, register zero is an ordinary operand in every role here.
+        0x7c000214 | (result as u32) << 21 | (source as u32) << 16 | (old as u32) << 11,
+        0x7c00012d | (result as u32) << 21 | (address as u32) << 11,
+        0x7c010164 | (saved as u32) << 21,
+        0x4082ffe8,
+    ];
+    (words == expected).then_some(AtomicAdd { registers })
 }
 pub fn atomic_exchange(words: &[u32]) -> Option<AtomicExchange> {
     if words.len() != EXCHANGE_WORDS {

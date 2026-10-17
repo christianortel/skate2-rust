@@ -8,3 +8,5 @@ license.workspace = true
 ppc-runtime = { path = "../ppc-runtime" }
 skate-import = { path = "../skate-import" }
 serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true

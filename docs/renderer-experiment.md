@@ -1,6 +1,23 @@
-# Renderer experiment: native UI asset pass, game parity unproven
+# Renderer experiment: owned world resources and native UI asset pass
 
-Updated 2026-10-13. Renderer milestone D is **not achieved**. The Rust tool now decodes original UI geometry, textures and authored placement and renders a bounded asset pass through native Vulkan and Direct3D 12. It has not reproduced an original full frame, booted the game, or measured sustained renderer performance. There is no temporary Xenos/C++ renderer in the Rust application.
+Updated 2026-10-17. Renderer milestone D is **not achieved**. The Rust tool recovers owned world resources and decodes original UI geometry, textures and authored placement for a bounded asset pass through native Vulkan and Direct3D 12. It has not reproduced an original full frame, booted the game, or measured sustained renderer performance. There is no temporary Xenos/C++ renderer in the Rust application.
+
+## Training Facility world resources
+
+The observed retail BIGF variant now has checked directory support alongside BIG4. The supplied `data/content/worldmisc.big` is 237,804,312 bytes with 405 directory entries. One zero-length wildcard directory marker is retained as metadata and cannot be extracted as a resource. Its actual `data\content\world\stream\DIST_TrainingFacility_AntiHero\cPres_100_2900_high.xsf` entry begins at byte 37,056 and occupies 1,025,152 bytes, with SHA-256 `26378b28fe603a519e89a088120fc66fde3e5ba11b30b08dde0bf904a4039881`.
+
+The new `world_stream::recover_sfil` reads the observed SFIL v3 layout into independently owned RW4 buffers. Each record supplies separate original/stored sizes and compression flags for its header and storage; either block may use RefPack. The implementation checks the platform/version, aligned record extents, reserved fields, padding, duplicate identities, decompressed lengths and aggregate memory budget before returning the complete resource collection. `world_stream::summarize` validates dictionary extents and preserves TOC names, GUIDs and reference bits. Encoded references in world collections remain unresolved instead of being guessed into mesh or material identities.
+
+The actual sector yields **106 resources / 2,411,032 decoded bytes**: 103 texture arenas and three larger collections. Every reconstructed arena hash and size, dictionary type list and identity reference matches a separately executed Python decoder using the pinned MIT research RefPack implementation. Existing base-level texture decoding additionally agrees byte for byte for 27 resources (12 BC1 and 15 format-6 RGBA); the other 76 use format 4 and remain explicitly unsupported. This establishes resource ownership and recovery, not world geometry decoding, complete mip chains, a live game draw or image parity. No scene, camera, draw order or material assignment was invented.
+
+Evidence is in `private/renderer/world-stream-v1/`: `training_100_2900.json`, independently reconstructed arenas and inventory, `recovery-validation-v1.json`, and the explicit supported/unsupported texture results. Six new library tests exercise BIGF directory markers, all four compressed/stored block combinations, ownership, truncation, extent/budget failures, duplicate identities, padding and unresolved references. All 37 library plus two output-safety tests pass on Windows; GPU-enabled all-target Clippy passes with warnings denied. The existing hard-link preservation test was rerun outside the filesystem sandbox after the sandbox denied creation of its temporary hard link.
+
+```text
+cargo run -p render-probe -- inspect-world-stream private/SECTOR.xsf private/REPORT.json
+cargo run -p render-probe -- extract-world-resource private/SECTOR.xsf HEX_RESOURCE_ID private/RESOURCE.rx2
+```
+
+Both commands preserve the source and use the existing private-output restrictions. The public decoder consumes a byte slice and owns returned resource bytes, so a native file read can supply the sector without retaining guest-memory aliases. The remaining game bridge must establish original resource relocation, mesh/vertex/index layouts, materials/constants, transforms/camera and ordered submission from executing Skate 2 code.
 
 ## Executed native UI asset pass
 

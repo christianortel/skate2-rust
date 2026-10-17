@@ -37,20 +37,25 @@ impl<K: Services> Services for UiServices<'_, K> {
                     .map(|b| b[0])
             })
             .collect::<Result<_, _>>()?;
-        let before = json!({"cr":machine.ctx.cr,"xer":machine.ctx.xer,"ctr":machine.ctx.ctr});
+        let before = json!({"cr":machine.ctx.cr,"cr_unknown_mask":machine.ctx.cr_unknown_mask,"xer":machine.ctx.xer,"ctr":machine.ctx.ctr});
         let outcome =
             reconstruct_name_hash(&bytes, machine.ctx.cr, machine.ctx.xer, machine.ctx.ctr)
                 .map_err(|_| unavailable())?;
         machine.ctx.gpr[3] = outcome.result;
         machine.mark_gprs_known(1 << 3);
-        machine.ctx.cr = outcome.cr;
+        // The original tail compare always establishes CR6. Its counted loop
+        // establishes CR0 only when at least one complete12-byte block ran.
+        machine.set_cr_field(6, (outcome.cr >> 4) & 15);
+        if bytes.len() >= 12 {
+            machine.set_cr_field(0, outcome.cr >> 28);
+        }
         machine.ctx.xer = outcome.xer;
         machine.ctx.ctr = outcome.ctr;
         let volatile: Vec<_> = std::iter::once(0).chain(4..=12).collect();
         for &register in &volatile {
             machine.invalidate_gpr(register, target);
         }
-        self.reconstructed_functions.push(json!({"target":target,"kind":"native_ui_name_hash","input_pointer_register":pointer_register,"input_address":address,"input_bytes":length,"input_sha256":sha256(&bytes),"before":before,"after":outcome,"invalidated_gprs":volatile,"callee_saved_gprs_and_lr_preserved":true,"kernel_import":false,"completed":true}));
+        self.reconstructed_functions.push(json!({"target":target,"kind":"native_ui_name_hash","input_pointer_register":pointer_register,"input_address":address,"input_bytes":length,"input_sha256":sha256(&bytes),"before":before,"after":outcome,"after_cr_unknown_mask":machine.ctx.cr_unknown_mask,"invalidated_gprs":volatile,"callee_saved_gprs_and_lr_preserved":true,"kernel_import":false,"completed":true}));
         Ok(())
     }
 }

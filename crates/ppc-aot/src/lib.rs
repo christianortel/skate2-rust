@@ -25,6 +25,9 @@ pub struct EmitOptions<'a> {
     pub native_atomic_blocks: &'a [u32],
     /// Separate exact six-word exchange idiom; never selected by increment opt-in.
     pub native_exchange_blocks: &'a [u32],
+    /// Separate exact seven-word register-add idiom. Increment/exchange
+    /// opt-ins cannot select it, and all six register roles must be distinct.
+    pub native_add_blocks: &'a [u32],
     /// Explicit (BCTR site, same-function code target) pairs. Only exact,
     /// non-linking BCTR is accepted; unlisted dynamic targets fault. This is
     /// native CFG lowering, never a runtime instruction decoder.
@@ -125,17 +128,24 @@ pub fn emit_with_options(
         intervals.push((u64::from(f.address), end));
     }
     let mut native_blocks: BTreeMap<u32, native_block::Operation> = BTreeMap::new();
-    for (pc, exchange) in options
+    for (pc, kind) in options
         .native_atomic_blocks
         .iter()
-        .map(|&pc| (pc, false))
-        .chain(options.native_exchange_blocks.iter().map(|&pc| (pc, true)))
+        .map(|&pc| (pc, native_block::Kind::Increment))
+        .chain(
+            options
+                .native_exchange_blocks
+                .iter()
+                .map(|&pc| (pc, native_block::Kind::Exchange)),
+        )
+        .chain(
+            options
+                .native_add_blocks
+                .iter()
+                .map(|&pc| (pc, native_block::Kind::Add)),
+        )
     {
-        let size = if exchange {
-            native_block::EXCHANGE_WORDS
-        } else {
-            native_block::WORDS
-        } * 4;
+        let size = kind.words() * 4;
         let end = u64::from(pc) + size as u64;
         if !options.allow_untranslated_edges
             || pc % 4 != 0
@@ -172,12 +182,9 @@ pub fn emit_with_options(
             .iter()
             .map(|b| u32::from_be_bytes(*b))
             .collect();
-        let block = if exchange {
-            native_block::atomic_exchange(&words).map(native_block::Operation::Exchange)
-        } else {
-            native_block::atomic_increment(&words).map(native_block::Operation::Increment)
-        }
-        .ok_or_else(|| format!("native atomic pattern mismatch at {pc:08x}"))?;
+        let block = kind
+            .recognize(&words)
+            .ok_or_else(|| format!("native atomic pattern mismatch at {pc:08x}"))?;
         native_blocks.insert(pc, block);
     }
     let interior = |pc: u32| {
@@ -369,6 +376,9 @@ pub fn emit_with_options(
                 3 => format!(
                     "m.trap_word_immediate(m.ctx.gpr[{a}],{imm}_i16,{d},0x{pc:08x},0x{w:08x})?;"
                 ),
+                7 => format!(
+                    "m.ctx.gpr[{d}] = m.ctx.gpr[{a}].wrapping_mul({imm}_i64 as u64);"
+                ),
                 31 if xo == 235 => format!(
                     "m.ctx.gpr[{d}] = m.multiply_word(m.ctx.gpr[{a}],m.ctx.gpr[{b}],{})?;",
                     w & 1 != 0
@@ -386,6 +396,18 @@ pub fn emit_with_options(
                     "m.ctx.gpr[{d}] = m.divide_word(m.ctx.gpr[{a}],m.ctx.gpr[{b}],{})?;",
                     w & 1 != 0
                 ),
+                31 if [8, 10, 136, 138].contains(&xo) => {
+                    let operation = if xo == 8 || xo == 136 {
+                        "subtract_carry"
+                    } else {
+                        "add_carry"
+                    };
+                    format!(
+                        "m.ctx.gpr[{d}] = m.{operation}(m.ctx.gpr[{a}],m.ctx.gpr[{b}],{},{})?;",
+                        xo >= 128,
+                        w & 1 != 0
+                    )
+                }
                 31 if xo == 104 && b == 0 => {
                     let record = if w & 1 != 0 {
                         "m.record_result(value)?;"
@@ -447,6 +469,9 @@ pub fn emit_with_options(
                     format!("m.ctx.gpr[{d}] = {base}.wrapping_add({imm}_i64 as u64);")
                 }
                 32 => format!("m.ctx.gpr[{d}] = u64::from(m.memory.load_u32(m.ea({a},{imm}))?);"),
+                33 if a != 0 && a != d => format!(
+                    "let ea = m.ea({a},{imm}); let value = m.memory.load_u32(ea)?; m.ctx.gpr[{d}] = u64::from(value); m.ctx.gpr[{a}] = u64::from(ea.0);"
+                ),
                 34 => format!(
                     "m.ctx.gpr[{d}] = u64::from(m.memory.read::<1>(m.ea({a},{imm}),1)?[0]);"
                 ),
@@ -583,15 +608,9 @@ pub fn emit_with_options(
                     floating_result(d, &format!("{name}(m.ctx.fpr[{b}],m.ctx.fpscr)"), xo == 815)
                 }
                 63 if xo == 0 && w & 1 == 0 && d & 3 == 0 => {
-                    let shift = 28 - 4 * (d >> 2);
-                    let mask = 15_u32 << shift;
-                    let value = if shift == 0 {
-                        "u32::from(code)".to_owned()
-                    } else {
-                        format!("u32::from(code) << {shift}")
-                    };
+                    let field = d >> 2;
                     format!(
-                        "let (code,status) = bounded_fcmpu(m.ctx.fpr[{a}],m.ctx.fpr[{b}],m.ctx.fpscr)?; m.ctx.cr = (m.ctx.cr & !0x{mask:08x}) | ({value}); m.ctx.fpscr = status; m.ctx.fpscr_unknown_mask &= !0xf000;"
+                        "let (code,status) = bounded_fcmpu(m.ctx.fpr[{a}],m.ctx.fpr[{b}],m.ctx.fpscr)?; m.set_cr_field({field},u32::from(code)); m.ctx.fpscr = status; m.ctx.fpscr_unknown_mask &= !0xf000;"
                     )
                 }
                 63 if [20, 21].contains(&(xo & 31)) && w & 1 == 0 && ((w >> 6) & 31) == 0 => {
@@ -648,6 +667,11 @@ pub fn emit_with_options(
                 31 if (xo == 60 || xo == 316) && w & 1 == 0 => {
                     let op = if xo == 60 { "& !" } else { "^" };
                     format!("m.ctx.gpr[{a}] = m.ctx.gpr[{d}] {op} m.ctx.gpr[{b}];")
+                }
+                31 if xo == 124 => {
+                    let record = if w & 1 != 0 { "m.record_result(value)?;" } else { "" };
+                    let value = if d == b { format!("!m.ctx.gpr[{d}]") } else { format!("!(m.ctx.gpr[{d}] | m.ctx.gpr[{b}])") };
+                    format!("let value = {value}; {record} m.ctx.gpr[{a}] = value;")
                 }
                 31 if xo == 444 && w & 1 != 0 => {
                     format!(

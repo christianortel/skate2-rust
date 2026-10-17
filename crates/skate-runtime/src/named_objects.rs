@@ -13,8 +13,18 @@ const LIMIT: usize = 4096;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind")]
 pub enum ObjectState {
-    Mutant { owner: Option<u32>, recursion: u32 },
-    Semaphore { count: u32, maximum: u32 },
+    Mutant {
+        owner: Option<u32>,
+        recursion: u32,
+    },
+    Semaphore {
+        count: u32,
+        maximum: u32,
+    },
+    /// The existing startup thread stays alive independently of its handles.
+    Thread {
+        address: u32,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -111,7 +121,7 @@ impl NativeNamedObjects {
         let count = match ordinal {
             207 => 1,
             242 => 2,
-            212 | 243 => 3,
+            212 | 218 | 243 => 3,
             213 | 253 => 4,
             _ => return Err(unavailable(target)),
         };
@@ -155,12 +165,73 @@ impl NativeNamedObjects {
                     target,
                 )
             }
+            218 => self.duplicate_current_thread(machine, args, target),
             253 => self.wait(machine, args, target),
             242 => self.release_mutant(machine, args[0], args[1], target),
             243 => self.release_semaphore(machine, args[0], args[1], args[2], target),
             207 => self.close(args[0], target),
             _ => unreachable!(),
         }
+    }
+
+    /// Reached console ABI: current-thread pseudo handle, output word, same
+    /// access. A real handle owns a reference to the existing native thread;
+    /// it is neither a host handle nor a fabricated successful status.
+    fn duplicate_current_thread(
+        &mut self,
+        machine: &mut Machine,
+        args: [u32; 5],
+        target: u32,
+    ) -> Result<u32, Fault> {
+        if args[0] != 0xffff_fffe || args[1] == 0 || args[2] != 2 {
+            return Err(unavailable(target));
+        }
+        let thread = self.thread(machine, target)?;
+        machine.memory.validate_range(GuestAddr(args[1]), 4, 4)?;
+        let existing = self
+            .objects
+            .iter()
+            .position(|object| object.state == ObjectState::Thread { address: thread });
+        if self.handles.len() >= LIMIT || (existing.is_none() && self.objects.len() >= LIMIT) {
+            return Err(unavailable(target));
+        }
+        let next_handle = self
+            .next_handle
+            .checked_add(4)
+            .filter(|next| *next <= 0x5000_0000)
+            .ok_or_else(|| unavailable(target))?;
+        let next_object = if existing.is_none() {
+            self.next_object
+                .checked_add(1)
+                .ok_or_else(|| unavailable(target))?
+        } else {
+            self.next_object
+        };
+        self.handles
+            .try_reserve(1)
+            .map_err(|_| unavailable(target))?;
+        if existing.is_none() {
+            self.objects
+                .try_reserve(1)
+                .map_err(|_| unavailable(target))?;
+        }
+        let handle = self.next_handle;
+        let object_id = existing.map_or(self.next_object, |i| self.objects[i].id);
+        // Every validation and fallible reservation precedes output/state changes.
+        machine.memory.store_u32(GuestAddr(args[1]), handle)?;
+        self.handles.push(ObjectHandle { handle, object_id });
+        self.next_handle = next_handle;
+        if existing.is_none() {
+            self.objects.push(NamedObject {
+                id: object_id,
+                name: None,
+                state: ObjectState::Thread { address: thread },
+            });
+            self.next_object = next_object;
+        }
+        let index = self.index(handle).expect("duplicated current thread");
+        self.record("duplicate_current_thread", handle, index, false);
+        Ok(SUCCESS)
     }
 
     fn create(
@@ -192,6 +263,7 @@ impl NativeNamedObjects {
         let next_handle = self
             .next_handle
             .checked_add(4)
+            .filter(|next| *next <= 0x5000_0000)
             .ok_or_else(|| unavailable(target))?;
         let next_object = self
             .next_object
@@ -286,6 +358,9 @@ impl NativeNamedObjects {
                 }
                 *count -= 1;
             }
+            // This thread is still running. Waiting requires a real scheduler;
+            // it cannot be reported as signaled or completed here.
+            ObjectState::Thread { .. } => return Err(unavailable(target)),
         }
         self.record("acquire", args[0], index, false);
         Ok(SUCCESS)
@@ -387,9 +462,11 @@ impl NativeNamedObjects {
         {
             return Err(unavailable(target));
         }
+        let destroyed =
+            last && !matches!(self.objects[object_index].state, ObjectState::Thread { .. });
         self.handles.remove(handle_index);
-        self.record("close", handle, object_index, last);
-        if last {
+        self.record("close", handle, object_index, destroyed);
+        if destroyed {
             self.objects.remove(object_index);
         }
         Ok(SUCCESS)
@@ -484,6 +561,134 @@ mod tests {
             Ok(SUCCESS)
         );
         machine.memory.load_u32(GuestAddr(OUT)).unwrap()
+    }
+
+    #[test]
+    fn named_handles_stop_before_the_reserved_file_namespace() {
+        let (mut machine, mut objects) = fixture();
+        objects.next_handle = 0x4fff_fffc;
+        assert_eq!(
+            objects.service(&mut machine, 218, [0xffff_fffe, OUT, 2, 0, 0], TARGET),
+            Ok(SUCCESS)
+        );
+        assert_eq!(
+            machine.memory.load_u32(GuestAddr(OUT)).unwrap(),
+            0x4fff_fffc
+        );
+        let before = objects.snapshot();
+        assert!(
+            objects
+                .service(&mut machine, 218, [0xffff_fffe, OUT + 4, 2, 0, 0], TARGET)
+                .is_err()
+        );
+        assert!(
+            objects
+                .service(&mut machine, 212, [OUT + 4, ATTR, 0, 0, 0], TARGET)
+                .is_err()
+        );
+        assert_eq!(objects.snapshot(), before);
+        assert_eq!(
+            machine.memory.load_u32(GuestAddr(OUT + 4)).unwrap(),
+            0xa5a5_a5a5
+        );
+    }
+
+    #[test]
+    fn current_thread_duplicates_share_identity_and_outlive_closed_handles() {
+        let (mut machine, mut objects) = fixture();
+        let mut handles = Vec::new();
+        for output in [OUT, OUT + 4] {
+            assert_eq!(
+                objects.service(&mut machine, 218, [0xffff_fffe, output, 2, 0, 0], TARGET),
+                Ok(SUCCESS)
+            );
+            handles.push(machine.memory.load_u32(GuestAddr(output)).unwrap());
+        }
+        assert_ne!(handles[0], handles[1]);
+        assert!(!handles.contains(&THREAD));
+        let initial = objects.snapshot();
+        assert_eq!(initial.objects.len(), 1);
+        assert_eq!(
+            initial.objects[0].state,
+            ObjectState::Thread { address: THREAD }
+        );
+        assert_eq!(initial.handles[0].object_id, initial.handles[1].object_id);
+        for handle in handles {
+            let before = objects.snapshot();
+            assert!(
+                objects
+                    .service(&mut machine, 253, [handle, 1, 0, 0, 0], TARGET)
+                    .is_err()
+            );
+            assert_eq!(objects.snapshot(), before);
+            assert_eq!(
+                objects.service(&mut machine, 207, [handle, 0, 0, 0, 0], TARGET),
+                Ok(SUCCESS)
+            );
+            assert!(!objects.snapshot().transitions.last().unwrap().destroyed);
+        }
+        let closed = objects.snapshot();
+        assert!(closed.handles.is_empty());
+        assert_eq!(closed.objects, initial.objects);
+        assert_eq!(closed.transitions.last().unwrap().remaining_handles, 0);
+        assert_eq!(
+            objects.service(&mut machine, 218, [0xffff_fffe, OUT + 8, 2, 0, 0], TARGET),
+            Ok(SUCCESS)
+        );
+        let reopened = objects.snapshot();
+        assert_eq!(reopened.objects, initial.objects);
+        assert_eq!(reopened.handles[0].object_id, initial.objects[0].id);
+        assert!(reopened.handles[0].handle > initial.handles[1].handle);
+        assert_eq!(
+            machine.memory.read::<4>(GuestAddr(OUT + 12), 4).unwrap(),
+            [0xa5; 4]
+        );
+    }
+
+    #[test]
+    fn thread_duplicate_rejects_unestablished_context_and_arguments_transactionally() {
+        for variant in 0..18 {
+            let (mut machine, mut objects) = fixture();
+            let mut args = [0xffff_fffe, OUT, 2, 0, 0];
+            match variant {
+                0 => args[0] = u32::MAX,
+                1 => args[0] = 0x4000_0000,
+                2 => args[1] = 0,
+                3 => args[1] = OUT + 1,
+                4 => args[1] = 0x9990,
+                5 => args[2] = 0,
+                6 => args[2] = 1,
+                7 => args[2] = 3,
+                8..=10 => machine.invalidate_gpr(variant - 5, 0x7770),
+                11 => machine.invalidate_gpr(13, 0x7770),
+                12 => machine.memory.store_u32(GuestAddr(0x1100), 0).unwrap(),
+                13 => machine.memory.store_u32(GuestAddr(0x1150), 1).unwrap(),
+                14 => machine.exclusive_single_thread = false,
+                15 => objects.next_handle = 0xffff_fffc,
+                16 => objects.next_object = u32::MAX,
+                17 => objects.handles.resize(
+                    LIMIT,
+                    ObjectHandle {
+                        handle: 0x7770,
+                        object_id: 1,
+                    },
+                ),
+                _ => unreachable!(),
+            }
+            let before = objects.snapshot();
+            let bytes = machine.memory.read::<256>(GuestAddr(OUT), 4).unwrap();
+            let registers = machine.ctx.gpr;
+            assert!(
+                objects.service(&mut machine, 218, args, TARGET).is_err(),
+                "case {variant}"
+            );
+            assert_eq!(objects.snapshot(), before, "case {variant}");
+            assert_eq!(
+                machine.memory.read::<256>(GuestAddr(OUT), 4).unwrap(),
+                bytes
+            );
+            assert_eq!(machine.ctx.gpr, registers);
+        }
     }
 
     #[test]

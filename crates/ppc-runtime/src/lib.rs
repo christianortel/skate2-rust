@@ -175,11 +175,21 @@ impl GuestMemory {
         value: [u8; N],
         alignment: u32,
     ) -> Result<(), Fault> {
+        self.write_slice(address, &value, alignment)
+    }
+    /// Copy an entire host slice into one checked mapping. Validation precedes
+    /// all writes, and no temporary guest-sized allocation is required.
+    pub fn write_slice(
+        &mut self,
+        address: GuestAddr,
+        value: &[u8],
+        alignment: u32,
+    ) -> Result<(), Fault> {
         if !alignment.is_power_of_two() {
             return Err(Fault::InvalidMapping);
         }
-        let (i, offset) = self.locate(address, N, alignment)?;
-        self.regions[i].bytes[offset..offset + N].copy_from_slice(&value);
+        let (i, offset) = self.locate(address, value.len(), alignment)?;
+        self.regions[i].bytes[offset..offset + value.len()].copy_from_slice(value);
         Ok(())
     }
     pub fn load_u32(&self, address: GuestAddr) -> Result<u32, Fault> {
@@ -215,6 +225,9 @@ pub struct Context {
     pub lr: u64,
     pub ctr: u64,
     pub cr: u32,
+    /// CR bits whose value depends on an unestablished integer execution mode.
+    /// Numeric storage for these bits is zero; a consumer must check this mask.
+    pub cr_unknown_mask: u32,
     pub xer: u32,
     pub fpscr: u32,
     /// Bits whose architectural value is undefined. Consumers must not infer
@@ -233,6 +246,7 @@ impl Default for Context {
             lr: 0,
             ctr: 0,
             cr: 0,
+            cr_unknown_mask: 0,
             xer: 0,
             fpscr: 0,
             fpscr_unknown_mask: 0,
@@ -375,7 +389,7 @@ impl Machine {
         self.ctx.gpr[result_register] = result;
         self.mark_gprs_known(1 << result_register);
         self.invalidate_gpr(saved_state_register, pc);
-        self.ctx.cr = (self.ctx.cr & 0x0fff_ffff) | (2 | ((self.ctx.xer >> 31) & 1)) << 28;
+        self.set_cr_field(0, 2 | ((self.ctx.xer >> 31) & 1));
         self.native_block_budget -= 1;
         self.reconstructed_blocks.push(ReconstructedBlock {
             pc,
@@ -430,7 +444,7 @@ impl Machine {
         self.ctx.gpr[result_register] = u64::from(previous);
         self.mark_gprs_known(1 << result_register);
         self.invalidate_gpr(saved_state_register, pc);
-        self.ctx.cr = (self.ctx.cr & 0x0fff_ffff) | (2 | ((self.ctx.xer >> 31) & 1)) << 28;
+        self.set_cr_field(0, 2 | ((self.ctx.xer >> 31) & 1));
         self.native_block_budget -= 1;
         self.reconstructed_blocks.push(ReconstructedBlock {
             pc,
@@ -439,6 +453,56 @@ impl Machine {
             previous,
             result: u64::from(previous),
             stored,
+        });
+        Ok(())
+    }
+    /// Reconstruct only the separately verified seven-word register-add idiom.
+    /// Register order is address, loaded old word, source, sum, saved MSR, disable.
+    /// ADD retains the full wrapping 64-bit sum; STWCX stores its low word.
+    /// Even adding zero performs the checked store and records the operation.
+    pub fn reconstruct_atomic_add(&mut self, pc: u32, registers: [usize; 6]) -> Result<(), Fault> {
+        self.last_pc = Some(pc);
+        if !self.exclusive_single_thread
+            || self.native_block_budget == 0
+            || registers.iter().any(|&r| r >= 32)
+            || registers
+                .iter()
+                .enumerate()
+                .any(|(i, r)| registers[..i].contains(r))
+        {
+            return Err(Fault::NativeReconstructionUnavailable { pc });
+        }
+        let [
+            address_register,
+            old_register,
+            source_register,
+            result_register,
+            saved_register,
+            disable_register,
+        ] = registers;
+        self.require_known_gprs(
+            (1 << address_register) | (1 << source_register) | (1 << disable_register),
+        )?;
+        let address = GuestAddr(self.ctx.gpr[address_register] as u32);
+        let previous = self.memory.load_u32(address)?;
+        let result = self.ctx.gpr[source_register].wrapping_add(u64::from(previous));
+        self.reconstructed_blocks
+            .try_reserve(1)
+            .map_err(|_| Fault::InvalidMapping)?;
+        self.memory.store_u32(address, result as u32)?;
+        self.ctx.gpr[old_register] = u64::from(previous);
+        self.ctx.gpr[result_register] = result;
+        self.mark_gprs_known((1 << old_register) | (1 << result_register));
+        self.invalidate_gpr(saved_register, pc);
+        self.set_cr_field(0, 2 | ((self.ctx.xer >> 31) & 1));
+        self.native_block_budget -= 1;
+        self.reconstructed_blocks.push(ReconstructedBlock {
+            pc,
+            kind: "exclusive_word_add",
+            address,
+            previous,
+            result,
+            stored: result as u32,
         });
         Ok(())
     }
@@ -452,6 +516,13 @@ impl Machine {
         self.instruction_budget -= 1;
         Ok(())
     }
+    /// Replace one fully established CR field without changing other knowledge.
+    pub fn set_cr_field(&mut self, field: usize, value: u32) {
+        let shift = 28 - 4 * field;
+        let mask = 15 << shift;
+        self.ctx.cr = (self.ctx.cr & !mask) | ((value & 15) << shift);
+        self.ctx.cr_unknown_mask &= !mask;
+    }
     pub fn compare_word(&mut self, field: usize, a: u32, b: u32, signed: bool) {
         let order = if signed {
             (a as i32).cmp(&(b as i32))
@@ -463,19 +534,28 @@ impl Machine {
             std::cmp::Ordering::Greater => 4,
             std::cmp::Ordering::Equal => 2,
         } | ((self.ctx.xer >> 31) & 1);
-        let shift = 28 - 4 * field;
-        self.ctx.cr = (self.ctx.cr & !(15 << shift)) | (value << shift);
+        self.set_cr_field(field, value);
     }
-    /// Record only when 32- and 64-bit mode CR0 classifications agree.
+    /// Merge the two architectural CR0 classifications without selecting MSR.SF.
+    /// Only differing bits become unknown. For example, a nonzero pointer can
+    /// establish EQ=0 while its LT/GT bits remain unknown. Future consumers of
+    /// those bits fault; unrelated bits and full-register results remain usable.
     pub fn record_result(&mut self, value: u64) -> Result<(), Fault> {
-        if (value as i64).cmp(&0) != (value as i32).cmp(&0) {
-            return Err(Fault::UnsupportedIntegerState);
-        }
-        self.compare_word(0, value as u32, 0, true);
+        let classify = |order| match order {
+            std::cmp::Ordering::Less => 8_u32,
+            std::cmp::Ordering::Greater => 4,
+            std::cmp::Ordering::Equal => 2,
+        };
+        let word = classify((value as i32).cmp(&0));
+        let doubleword = classify((value as i64).cmp(&0));
+        let unknown = (word ^ doubleword) << 28;
+        let known = ((word & doubleword) | ((self.ctx.xer >> 31) & 1)) << 28;
+        self.ctx.cr = (self.ctx.cr & 0x0fff_ffff) | known;
+        self.ctx.cr_unknown_mask = (self.ctx.cr_unknown_mask & 0x0fff_ffff) | unknown;
         Ok(())
     }
     /// MULLW retains the full signed 64-bit product of the low signed words.
-    /// Record forms still require agreement between 32- and 64-bit CR0 modes.
+    /// Record forms retain per-bit knowledge across both CR0 modes.
     pub fn multiply_word(&mut self, a: u64, b: u64, record: bool) -> Result<u64, Fault> {
         let product = i64::from(a as i32) * i64::from(b as i32);
         let value = product as u64;
@@ -543,6 +623,55 @@ impl Machine {
         self.ctx.xer = (self.ctx.xer & !(1 << 29)) | ((carry as u32) << 29);
         Ok(result)
     }
+    /// Full-register add/subtract with carry. The result is mode-independent;
+    /// CA must agree at both architectural widths before any state is changed.
+    /// OE forms are deliberately not admitted by the translator.
+    fn carrying_sum(&mut self, a: u64, b: u64, carry: u64, record: bool) -> Result<u64, Fault> {
+        let sum = u128::from(a) + u128::from(b) + u128::from(carry);
+        let word_sum = u64::from(a as u32) + u64::from(b as u32) + carry;
+        let carry64 = sum >> 64 != 0;
+        let carry32 = word_sum >> 32 != 0;
+        if carry64 != carry32 {
+            return Err(Fault::UnsupportedIntegerState);
+        }
+        let result = sum as u64;
+        if record {
+            self.record_result(result)?;
+        }
+        self.ctx.xer = (self.ctx.xer & !(1 << 29)) | ((carry64 as u32) << 29);
+        Ok(result)
+    }
+    /// ADDC/ADDE. All register operands, including r0, are ordinary values.
+    pub fn add_carry(
+        &mut self,
+        a: u64,
+        b: u64,
+        extended: bool,
+        record: bool,
+    ) -> Result<u64, Fault> {
+        let carry = if extended {
+            (self.ctx.xer >> 29) & 1
+        } else {
+            0
+        };
+        self.carrying_sum(a, b, u64::from(carry), record)
+    }
+    /// SUBFC/SUBFE compute !a + b + (1 or incoming CA), in that order.
+    /// This retains the full result used by original multiword comparisons.
+    pub fn subtract_carry(
+        &mut self,
+        a: u64,
+        b: u64,
+        extended: bool,
+        record: bool,
+    ) -> Result<u64, Fault> {
+        let carry = if extended {
+            (self.ctx.xer >> 29) & 1
+        } else {
+            1
+        };
+        self.carrying_sum(!a, b, u64::from(carry), record)
+    }
     pub fn shift_right_word(&mut self, value: u64, shift: u32, record: bool) -> Result<u64, Fault> {
         if shift > 31 {
             return Err(Fault::UnsupportedIntegerState);
@@ -562,6 +691,11 @@ impl Machine {
     /// PPC branch options use architectural bit numbering. Callers have
     /// already checked the supported BO form at translation time.
     pub fn branch_condition(&mut self, bo: u8, bi: u8) -> Result<bool, Fault> {
+        // Check the actually consumed bit before any CTR effect. An instruction
+        // whose BO ignores CR is allowed even when the encoded BI is unknown.
+        if bi >= 32 || (bo & 16 == 0 && self.ctx.cr_unknown_mask & (1 << (31 - bi)) != 0) {
+            return Err(Fault::UnsupportedBranchState);
+        }
         let ctr_ok = if bo & 4 != 0 {
             true
         } else {
@@ -1018,6 +1152,44 @@ pub fn fsel_nonnegative(value: f64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn atomic_add_direct_api_rejects_all_aliases_and_out_of_range_registers() {
+        let valid = [11, 8, 3, 7, 6, 13];
+        let mut invalid = Vec::new();
+        for a in 0..6 {
+            for b in a + 1..6 {
+                let mut registers = valid;
+                registers[a] = registers[b];
+                invalid.push(registers);
+            }
+            let mut registers = valid;
+            registers[a] = 32;
+            invalid.push(registers);
+        }
+        for registers in invalid {
+            let mut m = Machine {
+                exclusive_single_thread: true,
+                ..Machine::default()
+            };
+            m.ctx.gpr[11] = 0x2000;
+            m.ctx.gpr[3] = 19;
+            m.ctx.cr = 0x1234_5678;
+            m.ctx.xer = 0xa000_0000;
+            m.memory.map(GuestAddr(0x2000), vec![0x89; 4]).unwrap();
+            let before = m.ctx.clone();
+            assert_eq!(
+                m.reconstruct_atomic_add(0x3000, registers),
+                Err(Fault::NativeReconstructionUnavailable { pc: 0x3000 })
+            );
+            assert_eq!(m.ctx.gpr, before.gpr);
+            assert_eq!((m.ctx.cr, m.ctx.xer), (before.cr, before.xer));
+            assert!((0..32).all(|r| m.gpr_known(r)));
+            assert_eq!(m.memory.load_u32(GuestAddr(0x2000)).unwrap(), 0x8989_8989);
+            assert_eq!(m.native_block_budget, 100_000);
+            assert_eq!(m.instruction_budget, 1_000_000);
+            assert!(m.reconstructed_blocks.is_empty());
+        }
+    }
     #[test]
     fn reconstruction_rejects_zero_result_register_even_when_called_directly() {
         let mut m = Machine {

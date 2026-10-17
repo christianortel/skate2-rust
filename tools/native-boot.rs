@@ -32,9 +32,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let input = fs::read(&args[1])?;
     let mut boot = skate_runtime::BootState::from_xex(&input)?;
+    boot.kernel.mount_game_content(
+        Path::new(&args[1])
+            .parent()
+            .ok_or("missing imported game root")?,
+    )?;
     // Registration alone crosses 1,000 calls; retain a finite diagnostic limit.
     boot.machine.call_budget = 10_000;
-    boot.machine.instruction_budget = 100000;
+    // Complete allocator bindings/pools exceed the preserved 100,000-step probe.
+    let instruction_budget = 250_000;
+    boot.machine.instruction_budget = instruction_budget;
     let outcome =
         game::dispatch_with_services(&mut boot.machine, boot.loader.entry_point, &mut boot.kernel);
     let mut memory: Vec<_> = boot.machine.memory.regions().map(|(address, bytes)| {
@@ -68,7 +75,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         None
     };
     let report = serde_json::json!({
-        "schema_version": 5,
+        "schema_version": 6,
         "scope": "Native Rust AOT startup with explicitly recorded native block reconstruction; unresolved execution is a fault, not a successful game boot",
         "input_sha256": skate_import::digest(&input),
         "compiled_generated_source_sha256": skate_import::digest(include_bytes!("../generated.rs")),
@@ -79,6 +86,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "ppc-runtime/lib.rs": skate_import::digest(include_bytes!("../../../crates/ppc-runtime/src/lib.rs")),
             "skate-runtime/lib.rs": skate_import::digest(include_bytes!("../../../crates/skate-runtime/src/lib.rs")),
             "skate-runtime/counted_strings.rs": skate_import::digest(include_bytes!("../../../crates/skate-runtime/src/counted_strings.rs")),
+            "skate-runtime/content_files.rs": skate_import::digest(include_bytes!("../../../crates/skate-runtime/src/content_files.rs")),
             "skate-runtime/named_objects.rs": skate_import::digest(include_bytes!("../../../crates/skate-runtime/src/named_objects.rs")),
             "skate-runtime/virtual_memory.rs": skate_import::digest(include_bytes!("../../../crates/skate-runtime/src/virtual_memory.rs")),
             "skate-runtime/synchronization.rs": skate_import::digest(include_bytes!("../../../crates/skate-runtime/src/synchronization.rs")),
@@ -97,7 +105,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "gameplay_boot_complete": false,
         "outcome": match &outcome { Ok(())=>"returned".to_owned(), Err(error)=>format!("{error}") },
         "last_pc": boot.machine.last_pc,
-        "instructions_executed": 100000 - boot.machine.instruction_budget,
+        "instructions_executed": instruction_budget - boot.machine.instruction_budget,
         "instruction_count_policy": "Entered individually translated original statements, including a faulting attempt if present; reconstructed blocks are recorded separately and do not add original instruction counts",
         "untranslated_instruction_boundaries": game::UNTRANSLATED_INSTRUCTIONS.iter().map(|(pc,word)| serde_json::json!({"pc":pc,"word":word})).collect::<Vec<_>>(),
         "instruction_fault_policy": "Listed original instructions are compiled unconditional faults with no operand reads or effects; they are unsupported boundaries, not translated coverage. Original supported branches may bypass a boundary. No runtime opcode fetch or decode occurs.",
@@ -109,6 +117,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "calls": boot.machine.calls,
         "services": boot.kernel.calls,
         "named_objects": boot.kernel.named_objects_snapshot(),
+        "content_files": boot.kernel.content_files_snapshot(),
+        "content_file_policy": "Manifest-listed read-only imported files; explicit synchronous operations, owned handles and positions. Unsupported writes, directories, async I/O, APCs and events fault. A mounted root does not establish original game resource loading.",
         "gpr": (0..32).map(|i| boot.machine.gpr_known(i).then_some(boot.machine.ctx.gpr[i])).collect::<Vec<_>>(),
         "gpr_unknown_origins": (0..32).map(|i| boot.machine.gpr_unknown_origin(i)).collect::<Vec<_>>(),
         "fpr_bits": boot.machine.ctx.fpr.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
@@ -124,6 +134,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "lr": boot.machine.ctx.lr,
         "ctr": boot.machine.ctx.ctr,
         "cr": boot.machine.ctx.cr,
+        "cr_unknown_mask": boot.machine.ctx.cr_unknown_mask,
+        "integer_condition_provenance_policy": "CR bits whose 32-bit and 64-bit result classifications disagree remain unknown until overwritten; a condition consumer must establish knowledge of every consumed bit. Stored masked bits are not original-console values. Arithmetic carry still requires agreement between modes.",
         "xer": boot.machine.ctx.xer,
         "layout": boot.layout,
         "loader": boot.loader,

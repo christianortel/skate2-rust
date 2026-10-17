@@ -120,6 +120,7 @@ fn main() {
             fault_unsupported_instructions: false,
             native_atomic_blocks: &[],
             native_exchange_blocks: &[],
+            native_add_blocks: &[],
             local_indirect_edges: &[],
         },
     )
@@ -229,6 +230,7 @@ fn main() {
             fault_unsupported_instructions: false,
             native_atomic_blocks: &[],
             native_exchange_blocks: &[],
+            native_add_blocks: &[],
             local_indirect_edges: &[],
         },
     )
@@ -850,4 +852,184 @@ fn main() {
     .expect("opt-in unsupported-instruction fixtures must emit");
     std::fs::write(out.join("instruction_faults.rs"), source)
         .expect("write instruction fault fixture");
+
+    // Exact register-add idiom, with r0 as each of its six distinct roles.
+    let standard = [5_u32, 6, 4, 7, 8, 13];
+    let mut layouts = vec![standard];
+    for role in 0..6 {
+        let mut registers = standard;
+        registers[role] = 0;
+        layouts.push(registers);
+    }
+    let add_words = |registers: [u32; 6]| {
+        let [address, old, source, result, saved, disable] = registers;
+        [
+            x_form(saved, 0, 0, 83, false),
+            x_form(disable, 1, 0, 178, false),
+            x_form(old, 0, address, 20, false),
+            x_form(result, source, old, 266, false),
+            x_form(result, 0, address, 150, true),
+            x_form(saved, 1, 0, 178, false),
+            0x4082ffe8,
+        ]
+    };
+    let mut image = vec![0; 0x240];
+    let mut functions = Vec::new();
+    let mut blocks = Vec::new();
+    for (i, registers) in layouts.into_iter().enumerate() {
+        let address = 0x90000 + i as u32 * 0x40;
+        let words: Vec<_> = add_words(registers)
+            .into_iter()
+            .chain([0x4e800020])
+            .collect();
+        for (index, word) in words.iter().enumerate() {
+            let offset = (address - 0x90000) as usize + index * 4;
+            image[offset..offset + 4].copy_from_slice(&word.to_be_bytes());
+        }
+        functions.push(emitter::Function {
+            address,
+            instructions: words.len(),
+        });
+        blocks.push(address);
+    }
+    let words: Vec<_> = [0x39600002, 0x7d6903a6]
+        .into_iter()
+        .chain(add_words(standard))
+        .chain([0x4200ffe4, 0x4e800020])
+        .collect();
+    for (i, word) in words.iter().enumerate() {
+        image[0x200 + i * 4..0x204 + i * 4].copy_from_slice(&word.to_be_bytes());
+    }
+    functions.push(emitter::Function {
+        address: 0x90200,
+        instructions: words.len(),
+    });
+    blocks.push(0x90208);
+    let source = emitter::emit_with_options(
+        &image,
+        0x90000,
+        &functions,
+        &emitter::EmitOptions {
+            allow_untranslated_edges: true,
+            native_add_blocks: &blocks,
+            ..emitter::EmitOptions::default()
+        },
+    )
+    .expect("exact synthetic register-add native blocks must translate");
+    std::fs::write(out.join("native_add.rs"), source).expect("write native register-add fixture");
+
+    let mut image = Vec::new();
+    let mut functions = Vec::new();
+    for (d, a) in [(5_u32, 3_u32), (3, 3), (5, 0), (0, 3), (0, 0), (31, 30)] {
+        for immediate in [-32768_i16, -32767, -104, -3, -1, 0, 1, 3, 104, 32766, 32767] {
+            functions.push(emitter::Function {
+                address: 0xa0000 + image.len() as u32,
+                instructions: 2,
+            });
+            let word = (7 << 26) | (d << 21) | (a << 16) | u32::from(immediate as u16);
+            image.extend_from_slice(&word.to_be_bytes());
+            image.extend_from_slice(&0x4e800020_u32.to_be_bytes());
+        }
+    }
+    let source = emitter::emit(&image, 0xa0000, &functions)
+        .expect("strict multiply-immediate fixtures translate");
+    std::fs::write(out.join("multiply_immediate.rs"), source)
+        .expect("write multiply-immediate fixture");
+
+    let mut image = Vec::new();
+    let mut functions = Vec::new();
+    for (d, a) in [(0_u32, 4_u32), (7, 3), (31, 30)] {
+        for immediate in [-32768_i16, -4, 0, 4, 16, 32767] {
+            functions.push(emitter::Function {
+                address: 0xb0000 + image.len() as u32,
+                instructions: 2,
+            });
+            let word = (33 << 26) | (d << 21) | (a << 16) | u32::from(immediate as u16);
+            image.extend_from_slice(&word.to_be_bytes());
+            image.extend_from_slice(&0x4e800020_u32.to_be_bytes());
+        }
+    }
+    let source = emitter::emit(&image, 0xb0000, &functions)
+        .expect("strict load-word-update fixtures translate");
+    std::fs::write(out.join("load_word_update.rs"), source)
+        .expect("write load-word-update fixture");
+
+    let mut image = vec![0; 0x1100];
+    let mut functions = Vec::new();
+    let layouts = [
+        (5, 3, 4),
+        (3, 3, 4),
+        (4, 3, 4),
+        (0, 3, 4),
+        (5, 0, 4),
+        (5, 3, 0),
+    ];
+    for (op, xo) in [8, 10, 136, 138].into_iter().enumerate() {
+        for (layout, &(d, a, b)) in layouts.iter().enumerate() {
+            for record in [false, true] {
+                let offset = (op * 12 + layout * 2 + usize::from(record)) * 8;
+                for (i, word) in [x_form(d, a, b, xo, record), 0x4e800020].iter().enumerate() {
+                    image[offset + i * 4..offset + i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+                }
+                functions.push(emitter::Function {
+                    address: 0xc0000 + offset as u32,
+                    instructions: 2,
+                });
+            }
+        }
+    }
+    for (offset, words) in [
+        (
+            0x1000,
+            vec![
+                0x356a0008_u32,
+                0x4082000c,
+                0x38a00000,
+                0x48000008,
+                0x38a00001,
+                0x4e800020,
+            ],
+        ),
+        (0x1040, vec![0x356a0008, 0x41800008, 0x38a00001, 0x4e800020]),
+        (
+            0x1080,
+            vec![0x356a0008, 0x2c0b0000, 0x41800008, 0x38a00001, 0x4e800020],
+        ),
+        (0x10c0, vec![0x7d0b4810, 0x7d684110, 0x4e800020]),
+    ] {
+        for (i, word) in words.iter().enumerate() {
+            image[offset + i * 4..offset + i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+        }
+        functions.push(emitter::Function {
+            address: 0xc0000 + offset as u32,
+            instructions: words.len(),
+        });
+    }
+    let source = emitter::emit(&image, 0xc0000, &functions)
+        .expect("strict carry and CR knowledge fixtures translate");
+    std::fs::write(out.join("integer_carry.rs"), source).expect("write carry fixture");
+
+    let mut image = Vec::new();
+    let mut functions = Vec::new();
+    for (destination, source, other) in [
+        (10, 5, 5),
+        (5, 3, 4),
+        (3, 3, 4),
+        (4, 3, 4),
+        (0, 3, 4),
+        (5, 0, 4),
+        (5, 3, 0),
+        (0, 0, 0),
+    ] {
+        for record in [false, true] {
+            functions.push(emitter::Function {
+                address: 0xd0000 + image.len() as u32,
+                instructions: 2,
+            });
+            image.extend_from_slice(&x_form(source, destination, other, 124, record).to_be_bytes());
+            image.extend_from_slice(&0x4e800020_u32.to_be_bytes());
+        }
+    }
+    let source = emitter::emit(&image, 0xd0000, &functions).expect("strict NOR fixtures translate");
+    std::fs::write(out.join("nor.rs"), source).expect("write NOR fixture");
 }

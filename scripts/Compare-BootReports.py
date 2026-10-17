@@ -14,8 +14,8 @@ fields = ["input_sha256", "compiled_generated_source_sha256", "outcome", "last_p
           "instructions_executed", "calls", "services", "gpr", "fpr_bits", "vr",
           "lr", "ctr", "cr", "xer", "fpscr", "memory", "layout", "loader"]
 versions = [state.get("schema_version") for state in states]
-if versions[0] not in (2, 3, 4, 5) or versions[0] != versions[1]:
-    raise ValueError("Both inputs must contain complete snapshots of the same supported version (2, 3, 4 or 5)")
+if versions[0] not in (2, 3, 4, 5, 6) or versions[0] != versions[1]:
+    raise ValueError("Both inputs must contain complete snapshots of the same supported version (2, 3, 4, 5 or 6)")
 if versions[0] >= 3:
     fields += ["instruction_count_policy", "exclusive_single_thread", "reconstructed_blocks",
                "gpr_unknown_origins", "system_time_policy", "compiled_harness_source_sha256",
@@ -24,6 +24,8 @@ if versions[0] >= 4:
     fields += ["named_objects"]
 if versions[0] >= 5:
     fields += ["fpscr_unknown_mask", "fpr_integer_mask", "floating_provenance_policy"]
+if versions[0] >= 6:
+    fields += ["cr_unknown_mask", "integer_condition_provenance_policy", "content_files", "content_file_policy"]
 for policy in ("signed_word_division_policy", "physical_memory_policy",
                "untranslated_instruction_boundaries", "instruction_fault_policy"):
     if any(policy in state for state in states):

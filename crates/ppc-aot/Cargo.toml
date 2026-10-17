@@ -3,9 +3,13 @@ name = "ppc-aot"
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
+default-run = "ppc-aot"
 
 [dependencies]
 ppc-runtime = { path = "../ppc-runtime" }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
 
 [dev-dependencies]
 sha2.workspace = true

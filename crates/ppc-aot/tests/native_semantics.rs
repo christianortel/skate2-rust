@@ -414,19 +414,18 @@ fn compiled_static_blocks_and_explicit_holes_never_skip_reached_unknown_bytes() 
 }
 
 #[test]
-fn compiled_carry_and_record_update_preserve_status_and_reject_ambiguous_modes() {
-    for (input, result, carry, cr) in [(0, 8, true, 5), (8, 0, true, 3), (9, u64::MAX, false, 9)] {
+fn compiled_carry_and_record_update_preserve_status_and_track_unknown_sign() {
+    for (input, result, carry, cr) in [(0, 8, true, 5), (8, 0, true, 3), (9, u64::MAX, false, 1)] {
         let mut m = machine();
         m.ctx.gpr[3] = input;
         m.ctx.xer = 0xdfabcdef;
         m.ctx.cr = 0x01234567;
-        let status = bounded::dispatch(&mut m, 0x1580);
-        if input == 9 {
-            assert_eq!(status, Err(Fault::UnsupportedIntegerState));
-        } else {
-            status.unwrap();
-            assert_eq!(m.ctx.cr, (cr << 28) | 0x01234567);
-        }
+        bounded::dispatch(&mut m, 0x1580).unwrap();
+        assert_eq!(m.ctx.cr, (cr << 28) | 0x01234567);
+        assert_eq!(
+            m.ctx.cr_unknown_mask,
+            if input == 9 { 0xc000_0000 } else { 0 }
+        );
         assert_eq!(m.ctx.gpr[4], result);
         assert_eq!(
             m.ctx.xer,
@@ -492,6 +491,16 @@ fn compiled_addic_record_carry_and_halfword_store_match_exact_results() {
     }
     let mut m = machine();
     m.ctx.gpr[3] = u64::from(u32::MAX);
+    m.ctx.gpr[6] = 0x2000;
+    m.ctx.xer = 0x12345678;
+    m.ctx.cr = 0xabcdef12;
+    bounded::dispatch(&mut m, 0x15c0).unwrap();
+    assert_eq!(
+        (m.ctx.gpr[4], m.ctx.cr, m.ctx.cr_unknown_mask, m.ctx.xer),
+        (0xffff_fffe, 0x0bcdef12, 0xc000_0000, 0x32345678)
+    );
+    let mut m = machine();
+    m.ctx.gpr[3] = 1_u64 << 32;
     m.ctx.xer = 0x12345678;
     m.ctx.cr = 0xabcdef12;
     assert_eq!(
@@ -609,7 +618,7 @@ fn compiled_unsigned_division_ignores_upper_words_and_rejects_zero_divisor() {
 }
 
 #[test]
-fn compiled_signed_multiply_records_results_only_when_mode_classifications_agree() {
+fn compiled_signed_multiply_records_only_agreed_condition_bits() {
     for (a, b, product, cr) in [(1, 196, 196, 5), (-7, 9, -63, 9), (0, -5, 0, 3)] {
         let mut m = machine();
         m.ctx.gpr[3] = a as i64 as u64;
@@ -626,11 +635,11 @@ fn compiled_signed_multiply_records_results_only_when_mode_classifications_agree
     m.ctx.gpr[4] = 2;
     m.ctx.gpr[5] = 0xabcd;
     m.ctx.cr = 0x12345678;
+    bounded::dispatch(&mut m, 0x16b0).unwrap();
     assert_eq!(
-        bounded::dispatch(&mut m, 0x16b0),
-        Err(Fault::UnsupportedIntegerState)
+        (m.ctx.gpr[5], m.ctx.cr, m.ctx.cr_unknown_mask),
+        (0xffff_fffe, 0x02345678, 0xc000_0000)
     );
-    assert_eq!((m.ctx.gpr[5], m.ctx.cr), (0xabcd, 0x12345678));
     for (a, b, expected, cr) in [
         (0x4000_0001_u32, 8_u32, 0x0000_0002_0000_0008_u64, 5),
         (0xbfff_ffff, 8, 0xffff_fffd_ffff_fff8, 9),
@@ -645,7 +654,15 @@ fn compiled_signed_multiply_records_results_only_when_mode_classifications_agree
         assert_eq!(m.ctx.cr, (cr << 28) | 0x0234_5678);
         assert_eq!(m.ctx.xer, 0x8000_0000);
     }
-    for (a, b) in [(0x8000_0000_u32, 2_u32), (0x8000_0000, 0x8000_0000)] {
+    for (a, b, product, unknown) in [
+        (
+            0x8000_0000_u32,
+            2_u32,
+            0xffff_ffff_0000_0000_u64,
+            0xa000_0000,
+        ),
+        (0x8000_0000, 0x8000_0000, 0x4000_0000_0000_0000, 0x6000_0000),
+    ] {
         let mut m = machine();
         m.ctx.gpr[3] = u64::from(a);
         m.ctx.gpr[4] = u64::from(b);
@@ -653,15 +670,13 @@ fn compiled_signed_multiply_records_results_only_when_mode_classifications_agree
         m.ctx.cr = 0x1234_5678;
         m.ctx.xer = 0xa000_0000;
         m.invalidate_gpr(5, 0x9990);
-        assert_eq!(
-            bounded::dispatch(&mut m, 0x16b0),
-            Err(Fault::UnsupportedIntegerState)
-        );
+        bounded::dispatch(&mut m, 0x16b0).unwrap();
         assert_eq!(
             (m.ctx.gpr[5], m.ctx.cr, m.ctx.xer),
-            (0xfeed_beef, 0x1234_5678, 0xa000_0000)
+            (product, 0x1234_5678, 0xa000_0000)
         );
-        assert!(!m.gpr_known(5));
+        assert_eq!(m.ctx.cr_unknown_mask, unknown);
+        assert!(m.gpr_known(5));
     }
 }
 
@@ -742,7 +757,7 @@ fn compiled_trap_checks_word_condition_and_never_executes_the_successor_on_trap(
 }
 
 #[test]
-fn compiled_recorded_or_and_subtract_preserve_status_and_reject_ambiguous_width() {
+fn compiled_recorded_or_and_subtract_preserve_status_and_track_ambiguous_width() {
     let mut m = machine();
     m.ctx.gpr[3] = 7;
     m.ctx.gpr[4] = 12;
@@ -763,11 +778,11 @@ fn compiled_recorded_or_and_subtract_preserve_status_and_reject_ambiguous_width(
         m.ctx.gpr[4] = 0x80000000;
         m.ctx.gpr[5] = 0xabcd;
         m.ctx.cr = 0x12345678;
+        bounded::dispatch(&mut m, address).unwrap();
         assert_eq!(
-            bounded::dispatch(&mut m, address),
-            Err(Fault::UnsupportedIntegerState)
+            (m.ctx.gpr[5], m.ctx.cr, m.ctx.cr_unknown_mask),
+            (0x8000_0000, 0x12345678, 0xc000_0000)
         );
-        assert_eq!((m.ctx.gpr[5], m.ctx.cr), (0xabcd, 0x12345678));
     }
 }
 
@@ -881,6 +896,7 @@ fn atomic_machine(value: u32) -> Machine {
     m.ctx.gpr[7] = 0xfeedface; // Deliberately not an assumed MSR.
     m.ctx.gpr[13] = 0x70090000;
     m.ctx.cr = 0x12345678;
+    m.ctx.cr_unknown_mask = 0xf0f0_f0f0;
     m.ctx.xer = 0xa0000000;
     m.memory.store_u32(GuestAddr(0x2004), value).unwrap();
     m
@@ -897,6 +913,7 @@ fn native_atomic_block_is_opt_in_indivisible_and_accounts_separately() {
         assert_eq!(m.memory.load_u32(GuestAddr(0x2000)).unwrap(), 0);
         assert_eq!(m.memory.load_u64(GuestAddr(0x2008)).unwrap(), 0);
         assert_eq!((m.ctx.cr, m.ctx.xer), (0x32345678, 0xa0000000));
+        assert_eq!(m.ctx.cr_unknown_mask, 0x00f0_f0f0);
         assert_eq!(m.gpr_unknown_origin(7), Some(0x2000));
         assert_eq!(
             m.ctx.gpr[7], 0xfeedface,
@@ -960,6 +977,7 @@ fn native_block_rejections_leave_memory_registers_and_knowledge_unchanged() {
         );
         assert_eq!(m.memory.load_u32(GuestAddr(0x2004)).unwrap(), 0x12345678);
         assert_eq!((m.ctx.cr, m.ctx.xer), (0x12345678, 0xa0000000));
+        assert_eq!(m.ctx.cr_unknown_mask, 0xf0f0_f0f0);
         assert_eq!(m.instruction_budget, 1_000_000);
         assert!(m.reconstructed_blocks.is_empty());
     }
@@ -999,7 +1017,7 @@ fn native_block_fallthrough_preserves_surrounding_translated_loop() {
 }
 
 #[test]
-fn compiled_negation_preserves_full_width_and_guards_ambiguous_record_result() {
+fn compiled_negation_preserves_full_width_and_tracks_ambiguous_record_result() {
     for (input, expected) in [
         (0, 0),
         (1, u64::MAX),
@@ -1022,11 +1040,12 @@ fn compiled_negation_preserves_full_width_and_guards_ambiguous_record_result() {
     assert_eq!((m.ctx.gpr[4], m.ctx.cr), (u64::MAX, 0x92345678));
     m.ctx.gpr[3] = 1_u64 << 63;
     m.invalidate_gpr(4, 0x9000);
+    native_blocks::dispatch(&mut m, 0x20e0).unwrap();
     assert_eq!(
-        native_blocks::dispatch(&mut m, 0x20e0),
-        Err(Fault::UnsupportedIntegerState)
+        (m.ctx.gpr[4], m.ctx.cr_unknown_mask),
+        (1_u64 << 63, 0xa000_0000)
     );
-    assert!(!m.gpr_known(4));
+    assert!(m.gpr_known(4));
 }
 
 #[test]
@@ -1050,6 +1069,7 @@ fn exchange_returns_zero_extended_previous_and_stores_source_lowword_without_inc
             assert_eq!(m.memory.load_u32(GuestAddr(0x2000)).unwrap(), 0);
             assert_eq!(m.memory.load_u64(GuestAddr(0x2008)).unwrap(), 0);
             assert_eq!((m.ctx.cr, m.ctx.xer), (0x32345678, 0xa0000000));
+            assert_eq!(m.ctx.cr_unknown_mask, 0x00f0_f0f0);
             assert_eq!(m.gpr_unknown_origin(7), Some(entry));
             assert_eq!(m.instruction_budget, 1_000_000 - 1);
             assert_eq!(m.native_block_budget, 100_000 - 1);
@@ -1092,6 +1112,7 @@ fn exchange_unknown_sources_and_failed_preconditions_cannot_mutate_machine_data(
             knowledge
         );
         assert_eq!((m.ctx.cr, m.ctx.xer), (0x12345678, 0xa0000000));
+        assert_eq!(m.ctx.cr_unknown_mask, 0xf0f0_f0f0);
         assert_eq!(m.memory.load_u32(GuestAddr(0x2004)).unwrap(), 0x87654321);
         assert!(m.reconstructed_blocks.is_empty());
         assert_eq!(m.instruction_budget, 1_000_000);

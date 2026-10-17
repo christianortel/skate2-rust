@@ -7,6 +7,25 @@ mod private_output;
 fn run() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
+        Some("inspect-world-stream") if args.len()==3 => {
+            let input=read_bounded(Path::new(&args[1]),MAX_DECODED)?;
+            let resources=world_stream::recover_sfil(&input)?;
+            let summaries=resources.iter().map(world_stream::summarize).collect::<Result<Vec<_>>>()?;
+            let report=serde_json::json!({"schema_version":1,"status":"owned-world-resources-no-draw-submission","source_sha256":sha256(&input),"source_bytes":input.len(),"resources":summaries,"decoded_bytes":resources.iter().map(|r|r.arena.len()).sum::<usize>(),"geometry_semantics_verified":false,"live_game_submission":false});
+            let output=private_output::prepare(&std::env::current_dir().map_err(|e|e.to_string())?,Path::new(&args[2]),"json").map_err(|e|e.to_string())?;
+            private_output::replace_atomically(&output,&serde_json::to_vec_pretty(&report).map_err(|e|e.to_string())?).map_err(|e|e.to_string())?;
+            println!("{}",serde_json::json!({"status":report["status"],"resources":resources.len(),"decoded_bytes":report["decoded_bytes"]}));
+        }
+        Some("extract-world-resource") if args.len()==4 => {
+            let input=read_bounded(Path::new(&args[1]),MAX_DECODED)?;
+            let id=u64::from_str_radix(args[2].trim_start_matches("0x"),16).map_err(|_|"invalid resource identity")?;
+            let resources=world_stream::recover_sfil(&input)?;
+            let resource=resources.iter().find(|r|r.id==id).ok_or("resource identity not present")?;
+            let summary=world_stream::summarize(resource)?;
+            let output=private_output::prepare(&std::env::current_dir().map_err(|e|e.to_string())?,Path::new(&args[3]),"rx2").map_err(|e|e.to_string())?;
+            private_output::replace_atomically(&output,&resource.arena).map_err(|e|e.to_string())?;
+            println!("{}",serde_json::to_string_pretty(&summary).map_err(|e|e.to_string())?);
+        }
         Some("inspect-native-flow") if args.len()==3=>{
             let input=read_bounded(Path::new(&args[1]),MAX_DECODED)?;
             let report=ui_native::inspect_flow(&input)?;
@@ -95,6 +114,7 @@ fn run() -> Result<()> {
             let bytes = read_bounded(Path::new(&args[1]), MAX_ARCHIVE)?;
             let entries = big4_entries(&bytes)?;
             let entry = entries.iter().find(|e| e.name == args[2]).ok_or("entry not found")?;
+            if entry.is_directory_marker(){return Err("archive directory marker has no extractable payload".into());}
             let decoded = payload(&bytes[entry.offset..entry.offset + entry.stored_bytes])?;
             let requested=Path::new(&args[3]);
             let extension=requested.extension().and_then(|s|s.to_str()).ok_or("asset output requires an extension")?;
@@ -119,7 +139,7 @@ fn run() -> Result<()> {
             let frames: Vec<FrameSample> = serde_json::from_slice(&read_bounded(Path::new(&args[1]),64*1024*1024)?).map_err(|e| e.to_string())?;
             println!("{}",serde_json::to_string_pretty(&summarize_timing(&frames)?).map_err(|e| e.to_string())?);
         }
-        _ => return Err("usage: render-probe inspect-native-flow IMAGE private/REPORT.json | probe-template-registration APT CONST IMAGE private/REPORT.json | execute-screenmanager APT CONST private/REPORT.json | execute-ui-constructor APT CONST GEO RX2 hd|sd pal|ntsc private/REPORT.json | add-ui-text SCENE LABELS VALUES BMPFONT RX2 private/SCENE.json | inspect-actions APT CONST OFFSET private/REPORT.json | inspect-language LABELS VALUES private/REPORT.json | inspect-font BMPFONT RX2 private/REPORT.json | inspect-big ARCHIVE | extract-big ARCHIVE ENTRY OUTPUT | recover-ui APT CONST GEO RX2 private/SCENE.json FRAME | render-ui SCENE.json private/OUTPUT.png vulkan|dx12 (gpu feature) | validate-workload MANIFEST.json | accept-workload MANIFEST.json | summarize-timing SAMPLES.json".into()),
+        _ => return Err("usage: render-probe inspect-world-stream SFIL private/REPORT.json | extract-world-resource SFIL GUID private/RESOURCE.rx2 | inspect-native-flow IMAGE private/REPORT.json | probe-template-registration APT CONST IMAGE private/REPORT.json | execute-screenmanager APT CONST private/REPORT.json | execute-ui-constructor APT CONST GEO RX2 hd|sd pal|ntsc private/REPORT.json | add-ui-text SCENE LABELS VALUES BMPFONT RX2 private/SCENE.json | inspect-actions APT CONST OFFSET private/REPORT.json | inspect-language LABELS VALUES private/REPORT.json | inspect-font BMPFONT RX2 private/REPORT.json | inspect-big ARCHIVE | extract-big ARCHIVE ENTRY OUTPUT | recover-ui APT CONST GEO RX2 private/SCENE.json FRAME | render-ui SCENE.json private/OUTPUT.png vulkan|dx12 (gpu feature) | validate-workload MANIFEST.json | accept-workload MANIFEST.json | summarize-timing SAMPLES.json".into()),
     }
     Ok(())
 }

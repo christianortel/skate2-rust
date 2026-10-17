@@ -15,6 +15,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut excluded = Vec::new();
     let mut native_atomic = Vec::new();
     let mut native_exchange = Vec::new();
+    let mut native_add = Vec::new();
     let mut local_indirect = Vec::new();
     for arg in &args[5..] {
         if arg == "--bounded" {
@@ -30,6 +31,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             native_atomic.push(hex(value)?);
         } else if let Some(value) = arg.strip_prefix("--native-exchange=") {
             native_exchange.push(hex(value)?);
+        } else if let Some(value) = arg.strip_prefix("--native-add=") {
+            native_add.push(hex(value)?);
         } else if let Some(value) = arg.strip_prefix("--local-target=") {
             let (site, target) = value
                 .split_once(':')
@@ -43,6 +46,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     options.excluded_ranges = &excluded;
     options.native_atomic_blocks = &native_atomic;
     options.native_exchange_blocks = &native_exchange;
+    options.native_add_blocks = &native_add;
     options.local_indirect_edges = &local_indirect;
     let output = private_output::prepare(&std::env::current_dir()?, Path::new(&args[4]), "rs")?;
     let image = std::fs::read(&args[1])?;

@@ -9,6 +9,7 @@ pub mod ui_hash;
 pub mod ui_native;
 pub mod ui_script;
 pub mod ui_text;
+pub mod world_stream;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -29,17 +30,22 @@ pub struct Entry {
     pub offset: usize,
     pub stored_bytes: usize,
 }
+impl Entry {
+    pub fn is_directory_marker(&self) -> bool {
+        self.offset == 0 && self.stored_bytes == 0 && self.name.contains('*')
+    }
+}
 
 fn be32(bytes: &[u8], at: usize) -> Result<usize> {
     let slice = bytes.get(at..at + 4).ok_or("truncated 32-bit field")?;
     Ok(u32::from_be_bytes(slice.try_into().unwrap()) as usize)
 }
 
-/// The observed BIG4 uses LE total length and BE count/directory end/records.
+/// The observed retail BIG4 and BIGF use LE total length and BE directory fields.
 /// Unknown variants fail closed; entries are never treated as output paths.
 pub fn big4_entries(bytes: &[u8]) -> Result<Vec<Entry>> {
-    if bytes.len() > MAX_ARCHIVE || bytes.len() < 16 || &bytes[..4] != b"BIG4" {
-        return Err("expected bounded BIG4 archive".into());
+    if bytes.len() > MAX_ARCHIVE || bytes.len() < 16 || !matches!(&bytes[..4], b"BIG4" | b"BIGF") {
+        return Err("expected bounded retail BIG4/BIGF archive".into());
     }
     let total = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
     if total != bytes.len() {
@@ -83,7 +89,8 @@ pub fn big4_entries(bytes: &[u8]) -> Result<Vec<Entry>> {
         if !names.insert(name.clone()) {
             return Err("duplicate archive name".into());
         }
-        if offset < end || offset.checked_add(size).is_none_or(|v| v > bytes.len()) {
+        let marker = &bytes[..4] == b"BIGF" && offset == 0 && size == 0 && name.contains('*');
+        if !marker && (offset < end || offset.checked_add(size).is_none_or(|v| v > bytes.len())) {
             return Err(format!("payload out of bounds: {name}"));
         }
         entries.push(Entry {
@@ -218,6 +225,7 @@ pub fn inspect_big4(bytes: &[u8]) -> Result<ArchiveReport> {
     let mut entries = Vec::new();
     let mut extension_counts = BTreeMap::new();
     for entry in big4_entries(bytes)? {
+        let directory_marker = entry.is_directory_marker();
         let data = &bytes[entry.offset..entry.offset + entry.stored_bytes];
         let decoded = payload(data).map_err(|e| format!("{}: {e}", entry.name))?;
         let ext = entry
@@ -230,7 +238,9 @@ pub fn inspect_big4(bytes: &[u8]) -> Result<ArchiveReport> {
         entries.push(InspectedEntry {
             entry,
             stored_sha256: sha256(data),
-            encoding: if data.starts_with(&[0x10, 0xfb]) {
+            encoding: if directory_marker {
+                "directory-marker-no-payload"
+            } else if data.starts_with(&[0x10, 0xfb]) {
                 "refpack-10fb"
             } else {
                 "stored-or-unrecognized"
@@ -501,10 +511,32 @@ mod tests {
         archive.extend_from_slice(&4u32.to_be_bytes());
         archive.extend_from_slice(b"a\0\0\0data");
         assert_eq!(big4_entries(&archive).unwrap().len(), 1);
+        archive[..4].copy_from_slice(b"BIGF");
+        assert_eq!(big4_entries(&archive).unwrap().len(), 1);
         archive[20..24].copy_from_slice(&5u32.to_be_bytes());
         assert!(big4_entries(&archive).is_err());
         archive[20..24].copy_from_slice(&4u32.to_be_bytes());
         archive[24..28].copy_from_slice(b"../\0");
+        assert!(big4_entries(&archive).is_err());
+    }
+    #[test]
+    fn retail_bigf_directory_marker_retains_identity_without_payload() {
+        let mut archive = b"BIGF".to_vec();
+        archive.extend_from_slice(&28u32.to_le_bytes());
+        archive.extend_from_slice(&1u32.to_be_bytes());
+        archive.extend_from_slice(&28u32.to_be_bytes());
+        archive.extend_from_slice(&[0; 8]);
+        archive.extend_from_slice(b"*.*\0");
+        let entries = big4_entries(&archive).unwrap();
+        assert!(entries[0].is_directory_marker());
+        assert_eq!(
+            inspect_big4(&archive).unwrap().entries[0].encoding,
+            "directory-marker-no-payload"
+        );
+        archive[..4].copy_from_slice(b"BIG4");
+        assert!(big4_entries(&archive).is_err());
+        archive[..4].copy_from_slice(b"BIGF");
+        archive[20..24].copy_from_slice(&1u32.to_be_bytes());
         assert!(big4_entries(&archive).is_err());
     }
     #[test]

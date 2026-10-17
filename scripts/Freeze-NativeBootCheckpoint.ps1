@@ -20,13 +20,18 @@ if (!$reportPath.StartsWith($bootPrefix, [StringComparison]::OrdinalIgnoreCase))
     throw 'The execution report must be inside private/boot.'
 }
 $state = Get-Content -LiteralPath $reportPath -Raw | ConvertFrom-Json
-if ($state.schema_version -notin @(3,4,5) -or !$state.native_execution -or $state.host_os -ne 'windows') {
-    throw 'A schema 3, 4 or 5 executed Windows checkpoint is required.'
+if ($state.schema_version -notin @(3,4,5,6) -or !$state.native_execution -or $state.host_os -ne 'windows') {
+    throw 'A schema 3, 4, 5 or 6 executed Windows checkpoint is required.'
 }
 if ($state.schema_version -ge 4 -and $null -eq $state.named_objects) { throw 'Schema 4 or later requires the native object snapshot.' }
 if ($state.schema_version -ge 5 -and
     ($null -eq $state.fpscr_unknown_mask -or $null -eq $state.fpr_integer_mask -or !$state.floating_provenance_policy)) {
     throw 'Schema 5 requires floating-point provenance and undefined-status metadata.'
+}
+if ($state.schema_version -ge 6 -and
+    ($null -eq $state.cr_unknown_mask -or !$state.integer_condition_provenance_policy -or
+     $null -eq $state.content_files -or !$state.content_file_policy)) {
+    throw 'Schema 6 requires integer condition provenance and native content-file state.'
 }
 $destination = Join-Path $privateRoot "boot/checkpoints/$Name"
 if (Test-Path -LiteralPath $destination) { throw 'Refusing to replace a checkpoint.' }
