@@ -711,9 +711,16 @@ pub fn emit_with_options(
                         _ => return Err(InstructionError::Unsupported),
                     }
                 }
-                // A deliberately narrow MD-form: rldicl RA,RS,0,32 (clrldi).
-                30 if (w & 0x0000_ffff) == 0x20 => {
-                    format!("m.ctx.gpr[{a}] = m.ctx.gpr[{d}] & 0xffff_ffff;")
+                // MD-form RLDICL. The high SH and MB bits are split from
+                // their low five bits; bit numbering in MASK is MSB-first.
+                30 if w & 0x1c == 0 => {
+                    let shift = ((w >> 11) & 31) | ((w & 2) << 4);
+                    let begin = ((w >> 6) & 31) | (w & 32);
+                    let mask = u64::MAX >> begin;
+                    let record = if w & 1 != 0 { "m.record_result(value)?;" } else { "" };
+                    let rotated = format!("m.ctx.gpr[{d}].rotate_left({shift})");
+                    let value = if mask == u64::MAX { rotated } else { format!("{rotated} & 0x{mask:016x}_u64") };
+                    format!("let value = {value}; {record} m.ctx.gpr[{a}] = value;")
                 }
                 // MD-form RLDICR, Rc=0. SH/ME each have a separately encoded
                 // high bit; all arithmetic here is explicitly 64-bit.

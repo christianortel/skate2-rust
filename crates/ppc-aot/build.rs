@@ -1032,4 +1032,61 @@ fn main() {
     }
     let source = emitter::emit(&image, 0xd0000, &functions).expect("strict NOR fixtures translate");
     std::fs::write(out.join("nor.rs"), source).expect("write NOR fixture");
+
+    let mut pairs = std::collections::BTreeSet::new();
+    for n in 0..64 {
+        for boundary in [0, 31, 32, 63] {
+            pairs.insert((n, boundary));
+            pairs.insert((boundary, n));
+        }
+    }
+    pairs.extend([
+        (21, 43),
+        (56, 8),
+        (26, 38),
+        (59, 5),
+        (29, 35),
+        (53, 11),
+        (52, 12),
+        (42, 22),
+    ]);
+    let mut cases: Vec<_> = pairs
+        .into_iter()
+        .map(|(shift, begin)| (3, 5, shift, begin))
+        .collect();
+    for (source, destination) in [(3, 3), (0, 5), (3, 0), (0, 0)] {
+        for (shift, begin) in [(0, 0), (0, 32), (32, 0), (63, 63), (21, 43), (56, 8)] {
+            cases.push((source, destination, shift, begin));
+        }
+    }
+    let mut image = Vec::new();
+    let mut functions = Vec::new();
+    let mut metadata = String::from("pub const CASES: &[(usize,usize,u32,u32,bool,u32)] = &[\n");
+    for (source, destination, shift, begin) in cases {
+        for record in [false, true] {
+            let address = 0xf0000 + image.len() as u32;
+            functions.push(emitter::Function {
+                address,
+                instructions: 2,
+            });
+            let word = (30_u32 << 26)
+                | (source << 21)
+                | (destination << 16)
+                | ((shift & 31) << 11)
+                | ((begin & 31) << 6)
+                | (begin & 32)
+                | ((shift & 32) >> 4)
+                | u32::from(record);
+            image.extend_from_slice(&word.to_be_bytes());
+            image.extend_from_slice(&0x4e800020_u32.to_be_bytes());
+            metadata.push_str(&format!(
+                "({source},{destination},{shift},{begin},{record},{address}),\n"
+            ));
+        }
+    }
+    metadata.push_str("];\n");
+    let mut source =
+        emitter::emit(&image, 0xf0000, &functions).expect("strict RLDICL fixtures translate");
+    source.push_str(&metadata);
+    std::fs::write(out.join("rldicl.rs"), source).expect("write RLDICL fixture");
 }

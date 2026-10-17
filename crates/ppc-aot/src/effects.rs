@@ -15,7 +15,7 @@ pub fn gprs(word: u32) -> Option<(u32, u32)> {
         14 | 15 => (ea, rd),
         20 => (rd | ra, ra),
         21 | 24..=26 | 28 => (rd, ra),
-        30 if word & 0xffff == 0x20 || word & 0x1d == 4 => (rd, ra),
+        30 if word & 0x1c == 0 || word & 0x1d == 4 => (rd, ra),
         30 if word & 0x1d == 12 => (rd | ra, ra),
         32 | 34 | 40 => (ea, rd),
         33 | 35 => (ra, rd | ra),
