@@ -342,7 +342,7 @@ impl NativeContentFiles {
             || access & (0x8000_0000 | 1) == 0
             || access & 0x0010_0000 == 0
             || share & !7 != 0
-            || options & !0x68 != 0
+            || options & !0x60 != 0
             || options & 0x20 == 0
         {
             return Err(unavailable(target));
@@ -726,6 +726,40 @@ pub(crate) mod tests {
         assert_eq!(f.files.close(h), INVALID_HANDLE);
         assert_eq!(f.read(h, 1, None), INVALID_HANDLE);
         assert_eq!(fs::read(f.root.join("data/Packet.BIN")).unwrap(), CONTENT);
+    }
+
+    #[test]
+    fn buffering_and_sequential_flags_are_rejected_before_handle_or_output_changes() {
+        let mut f = Fixture::new();
+        let snapshot = f.files.snapshot();
+        let outputs = f.machine.memory.read::<32>(GuestAddr(0x1000), 1).unwrap();
+        // 0x08 means NO_INTERMEDIATE_BUFFERING, requiring unimplemented
+        // alignment/cache semantics. 0x04 is SEQUENTIAL_ONLY and is also
+        // outside this deliberately narrow supported option set.
+        for options in [0x68, 0x64] {
+            assert!(
+                f.files
+                    .service(
+                        &mut f.machine,
+                        223,
+                        [0x1000, 0x100001, 0x1020, 0x1010, 1, options, 0, 0],
+                        TARGET,
+                    )
+                    .is_err()
+            );
+            assert_eq!(f.files.snapshot(), snapshot);
+            assert_eq!(
+                f.machine.memory.read::<32>(GuestAddr(0x1000), 1).unwrap(),
+                outputs
+            );
+        }
+        let handle = f.open();
+        assert_eq!(handle, HANDLE_BASE);
+        assert_eq!(f.read(handle, 8, None), SUCCESS);
+        assert_eq!(
+            f.machine.memory.read::<8>(GuestAddr(0x1300), 1).unwrap(),
+            *b"original"
+        );
     }
 
     #[test]
