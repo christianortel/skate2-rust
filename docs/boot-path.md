@@ -95,6 +95,9 @@ The initial function leads came from the read-only earlier analysis. Their bytes
 | `private/analysis/container-registration-prediction-v2.json` | Explicit post-execution corrections derived again from startup 28 and original instruction contracts |
 | `private/analysis/registration-call-limit-prefix-comparison.json` | Checkpoint 29 complete state and artifact verification at its 1,000-call harness limit |
 | `private/analysis/container-registration-independent-comparison.json` | Checkpoint 30 complete state/artifact comparison against the original prediction plus documented corrections |
+| `private/analysis/descriptor-batch-contract-v1.json` | Original descriptor append, six-word inline switch table, parent loop and installed accessor contracts |
+| `private/analysis/descriptor-prediction-review-v1.json` | Pre-execution review of 208 original code words, 347 ordered writes, 155 independent object writes and exact branch counts |
+| `private/analysis/descriptor-independent-comparison.json` | Checkpoint 31 complete state/artifact match to the unchanged immutable descriptor prediction |
 
 ## Startup sequence and first boundaries
 
@@ -326,5 +329,13 @@ Checkpoint 30 reaches 33,889 original statement entries, 1,093 calls, 84 complet
 This final comparison uses the preserved pre-execution prediction plus explicit post-execution corrections. The prediction and its first review counted a move skipped by the original capacity comparison, producing a one-statement overcount. They also sign-extended truncated hash products when predicting saved registers, overlooking the already established full signed 64-bit `MULLW` contract. Recalculation from the prior checkpoint and original instructions corrects those intermediate values and three final stack bytes; the original low-word hashes, object/image/heap expectations, final registers, calls and service results remain unchanged. Empty service output arrays are normalized to the report's omitted-empty representation. These are documented prediction errors, not changes to the executed game code, and are not presented as an untouched pre-execution match.
 
 The completed C++ callback count remains 95 because the outer allocator manager constructor is still active. This establishes native registry initialization and return to allocator setup; connected game rendering, a completed allocator manager and playable gameplay remain unfinished.
+
+## Allocator descriptors in existing inline storage
+
+The original parent loop now appends all twelve allocator descriptors to its existing sixteen-record buffer. A six-word inline table selects between two local labels; its bytes remain excluded from executable code. The reached selectors initialize the original flag field, and a ten-iteration word-copy loop copies each complete forty-byte descriptor. Capacity and null checks remain active. The already-installed registry accessor returns through its original short branch, and the parent advances the source cursor to twelve before entering the next backing-allocation helper.
+
+Checkpoint 31 executes a 225-range slice to 35,369 original statement entries and 1,117 calls, with the same 84 completed services and eleven native atomic blocks. The unchanged immutable pre-execution prediction matches all 347 ordered writes, all 270 complete mapped regions, every register and control field, all calls and unchanged service/block records. The comparison includes the overlapping descriptor/accessor stack frames, original floating unknown/provenance masks and all twelve full descriptor records. All 23 frozen artifacts and 17 execution-linked digests validate, with only the exact audited clock output varying between fresh processes. No post-execution prediction correction is needed for this checkpoint.
+
+Four inline slots remain unused, and no mapping or descriptor-specific backing allocation occurs. The descriptors identify later memory requirements; their construction does not implement those allocations or graphics rendering. The next original backing helper, outer manager construction and game boot remain incomplete, with 95 completed C++ callbacks unchanged.
 
 No emulator process or emulator library is invoked by this path. Reference code supplies format and API behavior evidence; native services, checked memory and translated execution are Rust implementations. A meaningful next result must retain the exact stop/fault, calls, initialized state and remaining dependency rather than describe an incomplete startup run as a booted game.
