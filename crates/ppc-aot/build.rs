@@ -117,6 +117,7 @@ fn main() {
             external_targets: &[0x1200],
             excluded_ranges: &[],
             allow_untranslated_edges: false,
+            fault_unsupported_instructions: false,
             native_atomic_blocks: &[],
             native_exchange_blocks: &[],
             local_indirect_edges: &[],
@@ -225,6 +226,7 @@ fn main() {
             external_targets: &[],
             excluded_ranges: &[(0x1508, 0x1510), (0x1528, 0x1530), (0x1544, 0x1548)],
             allow_untranslated_edges: true,
+            fault_unsupported_instructions: false,
             native_atomic_blocks: &[],
             native_exchange_blocks: &[],
             local_indirect_edges: &[],
@@ -793,4 +795,59 @@ fn main() {
         .expect("native signed word division fixtures must translate");
     std::fs::write(out.join("signed_word_division.rs"), source)
         .expect("write signed word division fixture");
+
+    // Complete synthetic functions with deliberately unsupported words in
+    // reachable and bypassed paths. These are compiled fault boundaries.
+    let programs: &[(u32, &[u32])] = &[
+        (
+            0x80000,
+            &[
+                0x38600007, 0x90640000, 0x2c230000, 0x38600063, 0x90640000, 0x4e800020,
+            ],
+        ),
+        (0x80040, &[0x7ca322d2, 0x38a00063, 0x4e800020]), // unsupported DIVD
+        (
+            0x80100,
+            &[
+                0x2c030000, 0x4182000c, 0x2c230000, 0x38a00063, 0x38a00007, 0x4e800020,
+            ],
+        ),
+        (
+            0x80140,
+            &[
+                0x38a00000, 0x38a50001, 0x2c050003, 0x4180fff8, 0x48000008, 0x2c230000, 0x4e800020,
+            ],
+        ),
+        (0x80200, &[0x4e800420, 0x2c230000, 0x38a00009, 0x4e800020]),
+        (0x80300, &[0x42000005, 0x38a00063, 0x4e800020]), // unsupported linked conditional
+        (0x80400, &[0x7ca102a6, 0x38a00063, 0x4e800020]), // unsupported MFSPR XER
+    ];
+    let mut image = vec![0; 0x420];
+    let functions: Vec<_> = programs
+        .iter()
+        .map(|(address, words)| {
+            let offset = (address - 0x80000) as usize;
+            for (i, word) in words.iter().enumerate() {
+                image[offset + 4 * i..offset + 4 * i + 4].copy_from_slice(&word.to_be_bytes());
+            }
+            emitter::Function {
+                address: *address,
+                instructions: words.len(),
+            }
+        })
+        .collect();
+    let source = emitter::emit_with_options(
+        &image,
+        0x80000,
+        &functions,
+        &emitter::EmitOptions {
+            allow_untranslated_edges: true,
+            fault_unsupported_instructions: true,
+            local_indirect_edges: &[(0x80200, 0x80204), (0x80200, 0x80208)],
+            ..emitter::EmitOptions::default()
+        },
+    )
+    .expect("opt-in unsupported-instruction fixtures must emit");
+    std::fs::write(out.join("instruction_faults.rs"), source)
+        .expect("write instruction fault fixture");
 }

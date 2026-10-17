@@ -118,6 +118,17 @@ impl GuestMemory {
         });
         Ok(())
     }
+    /// Remove exactly one complete mapping. Missing, interior and partial
+    /// requests fail before mutation; ownership is checked by the native service.
+    pub fn unmap_exact(&mut self, address: GuestAddr, length: usize) -> Result<(), Fault> {
+        let index = self
+            .regions
+            .iter()
+            .position(|region| region.base == address.0 && region.bytes.len() == length)
+            .ok_or(Fault::InvalidMapping)?;
+        self.regions.remove(index);
+        Ok(())
+    }
     fn locate(
         &self,
         address: GuestAddr,
@@ -1157,5 +1168,49 @@ mod tests {
             [0x2000, 0x1000, 0x3000]
         );
         assert_eq!(regions[0].1, [0xab; 16]);
+    }
+    #[test]
+    fn exact_unmap_rejects_partial_or_missing_regions_and_preserves_neighbors() {
+        let mut memory = GuestMemory::default();
+        for (address, value) in [(0x1000, 0xa1), (0x1010, 0xb2), (0xffff_fff0, 0xc3)] {
+            memory.map(GuestAddr(address), vec![value; 16]).unwrap();
+        }
+        let snapshot = |m: &GuestMemory| {
+            m.regions()
+                .map(|(address, bytes)| (address, bytes.to_vec()))
+                .collect::<Vec<_>>()
+        };
+        let before = snapshot(&memory);
+        for (address, size) in [
+            (0x1000, 0),
+            (0x1000, 8),
+            (0x1000, 32),
+            (0x1008, 8),
+            (0x2000, 16),
+            (0xffff_fff0, 17),
+        ] {
+            assert_eq!(
+                memory.unmap_exact(GuestAddr(address), size),
+                Err(Fault::InvalidMapping)
+            );
+            assert_eq!(snapshot(&memory), before);
+        }
+        memory.unmap_exact(GuestAddr(0x1010), 16).unwrap();
+        assert!(memory.read::<1>(GuestAddr(0x1010), 1).is_err());
+        assert_eq!(memory.read::<16>(GuestAddr(0x1000), 1).unwrap(), [0xa1; 16]);
+        assert_eq!(
+            memory.read::<16>(GuestAddr(0xffff_fff0), 1).unwrap(),
+            [0xc3; 16]
+        );
+        let after = snapshot(&memory);
+        assert_eq!(
+            memory.unmap_exact(GuestAddr(0x1010), 16),
+            Err(Fault::InvalidMapping)
+        );
+        assert_eq!(snapshot(&memory), after);
+        memory.map(GuestAddr(0x1010), vec![0; 16]).unwrap();
+        assert_eq!(memory.read::<16>(GuestAddr(0x1010), 1).unwrap(), [0; 16]);
+        memory.unmap_exact(GuestAddr(0xffff_fff0), 16).unwrap();
+        assert!(memory.range_is_unmapped(GuestAddr(0xffff_fff0), 16));
     }
 }

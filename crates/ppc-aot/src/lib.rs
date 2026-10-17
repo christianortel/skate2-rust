@@ -16,6 +16,10 @@ pub struct EmitOptions<'a> {
     /// Missing statically known code produces an explicit execution fault.
     /// This is only for reviewable, deliberately bounded boot inventories.
     pub allow_untranslated_edges: bool,
+    /// In bounded mode only, an unsupported instruction becomes an unconditional
+    /// fault at its original PC. No instruction effects or operand reads occur.
+    /// Structural inventory/control errors remain generation errors.
+    pub fault_unsupported_instructions: bool,
     /// Explicit starts of exact seven-word native atomic-increment blocks.
     /// Generic MSR/reservation opcodes remain unsupported.
     pub native_atomic_blocks: &'a [u32],
@@ -35,6 +39,11 @@ pub struct Function {
 
 fn error(pc: u32, word: u32) -> String {
     format!("unsupported instruction at {pc:08x}: {word:08x}; no output emitted")
+}
+
+enum InstructionError {
+    Unsupported,
+    InvalidControl(String),
 }
 
 fn floating_result(destination: usize, call: &str, integer_result: bool) -> String {
@@ -81,6 +90,9 @@ pub fn emit_with_options(
         return Err("empty or duplicate function inventory".into());
     }
     let external: BTreeSet<_> = options.external_targets.iter().copied().collect();
+    if options.fault_unsupported_instructions && !options.allow_untranslated_edges {
+        return Err("instruction fault boundaries require bounded mode".into());
+    }
     if !options.excluded_ranges.is_empty() && !options.allow_untranslated_edges {
         return Err("excluded code ranges require bounded mode".into());
     }
@@ -95,6 +107,7 @@ pub fn emit_with_options(
         return Err("invalid external target inventory".into());
     }
     let mut intervals = Vec::new();
+    let mut untranslated_instructions = BTreeMap::new();
     for f in functions {
         let length = f
             .instructions
@@ -351,7 +364,8 @@ pub fn emit_with_options(
             let xo = (w >> 1) & 1023;
             writeln!(output, " // {pc:08x}: {w:08x}").unwrap();
             writeln!(output, " m.step(0x{pc:08x})?;").unwrap();
-            let line = match w >> 26 {
+            let lowered = (|| -> Result<String, InstructionError> {
+                Ok(match w >> 26 {
                 3 => format!(
                     "m.trap_word_immediate(m.ctx.gpr[{a}],{imm}_i16,{d},0x{pc:08x},0x{w:08x})?;"
                 ),
@@ -662,7 +676,7 @@ pub fn emit_with_options(
                     match spr {
                         8 => format!("m.ctx.gpr[{d}] = m.ctx.lr;"),
                         9 => format!("m.ctx.gpr[{d}] = m.ctx.ctr;"),
-                        _ => return Err(error(pc, w)),
+                        _ => return Err(InstructionError::Unsupported),
                     }
                 }
                 31 if xo == 467 && w & 1 == 0 => {
@@ -670,7 +684,7 @@ pub fn emit_with_options(
                     match spr {
                         8 => format!("m.ctx.lr = m.ctx.gpr[{d}];"),
                         9 => format!("m.ctx.ctr = m.ctx.gpr[{d}];"),
-                        _ => return Err(error(pc, w)),
+                        _ => return Err(InstructionError::Unsupported),
                     }
                 }
                 // A deliberately narrow MD-form: rldicl RA,RS,0,32 (clrldi).
@@ -729,9 +743,9 @@ pub fn emit_with_options(
                             && !external.contains(&target)
                             && !options.allow_untranslated_edges
                         {
-                            return Err(format!(
+                            return Err(InstructionError::InvalidControl(format!(
                                 "unresolved direct target {target:08x} at {pc:08x}"
-                            ));
+                            )));
                         }
                         if w & 1 == 1 {
                             format!(
@@ -760,7 +774,7 @@ pub fn emit_with_options(
                     ]
                     .contains(&bo)
                     {
-                        return Err(error(pc, w));
+                        return Err(InstructionError::Unsupported);
                     }
                     let target = control::branch_target(pc, w);
                     let edge = if layout.is_code(target) {
@@ -768,7 +782,9 @@ pub fn emit_with_options(
                     } else if options.allow_untranslated_edges {
                         format!("return Err(Fault::UntranslatedCode(0x{target:08x}));")
                     } else {
-                        return Err(format!("conditional target outside function at {pc:08x}"));
+                        return Err(InstructionError::InvalidControl(format!(
+                            "conditional target outside function at {pc:08x}"
+                        )));
                     };
                     format!("if m.branch_condition({bo},{bi})? {{ {edge} }}")
                 }
@@ -855,10 +871,29 @@ pub fn emit_with_options(
                         "let word = ({immediate}_i32).to_be_bytes(); m.ctx.vr[{destination}] = std::array::from_fn(|i| word[i % 4]);"
                     )
                 }
-                _ => return Err(error(pc, w)),
+                _ => return Err(InstructionError::Unsupported),
+                })
+            })();
+            let (line, unsupported) = match lowered {
+                Ok(line) => (line, false),
+                Err(InstructionError::Unsupported) if options.fault_unsupported_instructions => {
+                    untranslated_instructions.insert(pc, w);
+                    (
+                        format!("return Err(Fault::UntranslatedCode(0x{pc:08x}));"),
+                        true,
+                    )
+                }
+                Err(InstructionError::Unsupported) => return Err(error(pc, w)),
+                Err(InstructionError::InvalidControl(message)) => return Err(message),
             };
-            let (reads, writes) =
-                effects::gprs(w).ok_or_else(|| format!("missing GPR effects at {pc:08x}"))?;
+            // An unsupported word has no inferred effects, including no GPR
+            // knowledge requirement. Its emitted return cannot fall through;
+            // later code remains available only through original known edges.
+            let (reads, writes) = if unsupported {
+                (0, 0)
+            } else {
+                effects::gprs(w).ok_or_else(|| format!("missing GPR effects at {pc:08x}"))?
+            };
             if reads != 0 {
                 writeln!(output, " m.require_known_gprs(0x{reads:08x})?;").unwrap();
             }
@@ -884,6 +919,13 @@ pub fn emit_with_options(
             .unwrap();
         }
         output.push_str("}\n");
+    }
+    if options.fault_unsupported_instructions {
+        output.push_str("// Static unsupported-instruction boundaries, not translated coverage.\npub const UNTRANSLATED_INSTRUCTIONS: &[(u32,u32)] = &[\n");
+        for (pc, word) in untranslated_instructions {
+            writeln!(output, " (0x{pc:08x},0x{word:08x}),").unwrap();
+        }
+        output.push_str("];\n");
     }
     Ok(output)
 }

@@ -8,7 +8,7 @@ fn hex(value: &str) -> Result<u32, Box<dyn std::error::Error>> {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args().collect();
     if args.len() < 5 {
-        return Err("usage: ppc-aot MAPPED_IMAGE BASE_HEX FUNCTION_SPEC PRIVATE_OUTPUT.rs [--bounded] [--extern=ADDRESS_HEX]\nSpec lines: ADDRESS_HEX INSTRUCTION_COUNT; # comments allowed".into());
+        return Err("usage: ppc-aot MAPPED_IMAGE BASE_HEX FUNCTION_SPEC PRIVATE_OUTPUT.rs [--bounded] [--fault-unsupported-instructions] [--extern=ADDRESS_HEX]\nSpec lines: ADDRESS_HEX INSTRUCTION_COUNT; # comments allowed".into());
     }
     let mut options = EmitOptions::default();
     let mut external = Vec::new();
@@ -19,6 +19,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for arg in &args[5..] {
         if arg == "--bounded" {
             options.allow_untranslated_edges = true;
+        } else if arg == "--fault-unsupported-instructions" {
+            options.fault_unsupported_instructions = true;
         } else if let Some(value) = arg.strip_prefix("--extern=") {
             external.push(hex(value)?);
         } else if let Some(value) = arg.strip_prefix("--exclude=") {
@@ -66,5 +68,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "Emitted {} bounded functions; compile generated source separately. No game execution performed.",
         functions.len()
     );
+    if options.fault_unsupported_instructions {
+        println!(
+            "Unsupported instructions are explicit fault boundaries; inspect UNTRANSLATED_INSTRUCTIONS in private generated source. Emitted bodies do not imply complete translation."
+        );
+    }
     Ok(())
 }

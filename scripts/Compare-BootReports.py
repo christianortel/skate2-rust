@@ -24,6 +24,12 @@ if versions[0] >= 4:
     fields += ["named_objects"]
 if versions[0] >= 5:
     fields += ["fpscr_unknown_mask", "fpr_integer_mask", "floating_provenance_policy"]
+for policy in ("signed_word_division_policy", "physical_memory_policy",
+               "untranslated_instruction_boundaries", "instruction_fault_policy"):
+    if any(policy in state for state in states):
+        if not all(policy in state for state in states):
+            raise ValueError("Both reports must include the same explicit policy metadata")
+        fields.append(policy)
 if any(not state.get("native_execution") for state in states):
     raise ValueError("Both inputs must record native execution")
 differences = [field for field in fields if states[0][field] != states[1][field]]

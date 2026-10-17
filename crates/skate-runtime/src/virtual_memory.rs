@@ -1,8 +1,9 @@
-//! Native ownership of the observed large-page heap reservation/commit subset.
+//! Native ownership of observed virtual and physical allocation subsets.
 //! Reserved pages have no GuestMemory mapping until committed. Statistics
 //! describe this runtime's enforced budget, never host RAM or console counters.
-//! This does not implement protect/free, arbitrary flags or a complete NT VM API.
+//! This does not implement virtual protect/free, aliases or a complete NT VM API.
 use ppc_runtime::{Fault, GuestAddr, Machine};
+use serde::Serialize;
 
 const PAGE_BYTES: u32 = 64 * 1024;
 const ARENA_START: u32 = 0x1000_0000;
@@ -15,6 +16,20 @@ const PAGE_READWRITE: u32 = 4;
 const STATUS_SUCCESS: u32 = 0;
 const STATUS_INVALID_PARAMETER: u32 = 0xc000_000d;
 const STATUS_NO_MEMORY: u32 = 0xc000_0017;
+const PHYSICAL_CPU_BASE: u32 = 0xa000_0000;
+const PHYSICAL_SPAN: u32 = 0x2000_0000;
+const PHYSICAL_PROTECTION: u32 = 0x2000_0404;
+
+/// A native allocation identity, not a host physical address or an alias.
+/// Reusing a freed CPU address produces a new monotonically increasing ID.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct PhysicalAllocationSnapshot {
+    pub id: u64,
+    pub cpu_base: u32,
+    pub logical_offset: u32,
+    pub size: u32,
+    pub protection: u32,
+}
 
 #[derive(Debug)]
 struct Reservation {
@@ -29,6 +44,8 @@ struct Reservation {
 #[derive(Debug)]
 pub struct NativeVirtualMemory {
     reservations: Vec<Reservation>,
+    physical_allocations: Vec<PhysicalAllocationSnapshot>,
+    next_physical_id: u64,
     reserved_bytes: u64,
     committed_bytes: u64,
     reserve_limit: u64,
@@ -41,6 +58,8 @@ impl Default for NativeVirtualMemory {
     fn default() -> Self {
         Self {
             reservations: Vec::new(),
+            physical_allocations: Vec::new(),
+            next_physical_id: 1,
             reserved_bytes: 0,
             committed_bytes: 0,
             // Explicit research resource limits, not the console's limits.
@@ -63,8 +82,8 @@ impl NativeVirtualMemory {
 
     // The sparse module/thread fields can share pages. Charge their union,
     // rather than rounding each individual mapping and counting it twice.
-    // Counts are image, stack, flagged heap and other native virtual pages.
-    fn mapped_page_counts(&self, machine: &Machine) -> Option<[u32; 4]> {
+    // Counts are image, stack, flagged heap, other virtual and physical pages.
+    fn mapped_page_counts(&self, machine: &Machine) -> Option<[u32; 5]> {
         let mut intervals = Vec::new();
         intervals
             .try_reserve_exact(machine.memory.regions().count())
@@ -79,7 +98,7 @@ impl NativeVirtualMemory {
             intervals.push((first, end as u32));
         }
         intervals.sort_unstable();
-        let mut counts = [0; 4];
+        let mut counts = [0; 5];
         let mut next = 0;
         for (first, end) in intervals {
             // Sorted intervals visit every mapped page exactly once, without
@@ -89,7 +108,13 @@ impl NativeVirtualMemory {
                 let in_range = |range: Option<(u32, u64)>| {
                     range.is_some_and(|(base, end)| address >= base && u64::from(address) < end)
                 };
-                let category = if in_range(self.image_range) {
+                let category = if self.physical_allocations.iter().any(|allocation| {
+                    address >= allocation.cpu_base
+                        && u64::from(address)
+                            < u64::from(allocation.cpu_base) + u64::from(allocation.size)
+                }) {
+                    4
+                } else if in_range(self.image_range) {
                     0
                 } else if in_range(self.stack_range) {
                     1
@@ -143,6 +168,7 @@ impl NativeVirtualMemory {
         words[3] = available;
         words[4] = virtual_limit;
         words[5] = reserved;
+        words[6] = counts[4];
         words[8] = counts[1];
         words[9] = counts[0];
         words[10] = counts[2];
@@ -156,6 +182,135 @@ impl NativeVirtualMemory {
         }
         machine.memory.write(GuestAddr(output), bytes, 4)?;
         Ok(STATUS_SUCCESS)
+    }
+
+    pub fn physical_allocation_snapshot(
+        &self,
+        cpu_base: u32,
+    ) -> Option<PhysicalAllocationSnapshot> {
+        self.physical_allocations
+            .iter()
+            .find(|allocation| allocation.cpu_base == cpu_base)
+            .copied()
+    }
+
+    /// Own one zeroed buffer for the observed 64 KiB physical allocation form.
+    /// Arguments are type, size, protection, lowest logical address, highest
+    /// inclusive logical address and alignment. Alignment zero uses 64 KiB.
+    /// The canonical CPU aperture is A0000000..C0000000; logical offsets are
+    /// separate from those CPU addresses. No physical mirror is fabricated.
+    /// A null result means genuine budget/address/storage exhaustion. Other
+    /// unsupported forms fault before mutating mappings or ownership metadata.
+    pub fn allocate_physical(
+        &mut self,
+        machine: &mut Machine,
+        args: [u32; 6],
+        target: u32,
+    ) -> Result<u64, Fault> {
+        let [kind, size, protection, lower, upper, alignment] = args;
+        if kind != 0
+            || protection != PHYSICAL_PROTECTION
+            || !matches!(alignment, 0 | PAGE_BYTES)
+            || size == 0
+            || !size.is_multiple_of(PAGE_BYTES)
+            || lower > upper
+        {
+            return Err(Fault::ServiceUnavailable { target });
+        }
+        let Some(counts) = self.mapped_page_counts(machine) else {
+            return Ok(0);
+        };
+        let mapped_bytes = u64::from(counts.iter().sum::<u32>()) * u64::from(ACCOUNTING_PAGE_BYTES);
+        if mapped_bytes + u64::from(size) > self.commit_limit {
+            return Ok(0);
+        }
+        let first = u64::from(lower).div_ceil(u64::from(PAGE_BYTES)) * u64::from(PAGE_BYTES);
+        let last = u64::from(upper.min(PHYSICAL_SPAN - 1));
+        let mut chosen = None;
+        for logical in (first..=last).step_by(PAGE_BYTES as usize) {
+            let end = logical + u64::from(size);
+            if end > last + 1 {
+                break;
+            }
+            if self.physical_allocations.iter().any(|allocation| {
+                logical < u64::from(allocation.logical_offset) + u64::from(allocation.size)
+                    && end > u64::from(allocation.logical_offset)
+            }) {
+                continue;
+            }
+            let cpu_base = PHYSICAL_CPU_BASE + logical as u32;
+            if machine
+                .memory
+                .range_is_unmapped(GuestAddr(cpu_base), size as usize)
+            {
+                chosen = Some((cpu_base, logical as u32));
+                break;
+            }
+        }
+        let Some((cpu_base, logical_offset)) = chosen else {
+            return Ok(0);
+        };
+        let Some(next_id) = self.next_physical_id.checked_add(1) else {
+            return Ok(0);
+        };
+        // Reserve all metadata and backing before installing anything. A whole
+        // buffer also keeps checked scalar reads valid across 64 KiB boundaries.
+        if self.physical_allocations.try_reserve(1).is_err() {
+            return Ok(0);
+        }
+        let mut bytes = Vec::new();
+        if bytes.try_reserve_exact(size as usize).is_err() {
+            return Ok(0);
+        }
+        bytes.resize(size as usize, 0);
+        let mut mappings = Vec::new();
+        if mappings.try_reserve_exact(1).is_err() {
+            return Ok(0);
+        }
+        mappings.push((GuestAddr(cpu_base), bytes));
+        if machine.memory.map_regions_atomic(mappings).is_err() {
+            return Ok(0);
+        }
+        self.physical_allocations.push(PhysicalAllocationSnapshot {
+            id: self.next_physical_id,
+            cpu_base,
+            logical_offset,
+            size,
+            protection,
+        });
+        self.next_physical_id = next_id;
+        // Native pointer policy: preserve the signed word address in the full
+        // register. The following original MR. therefore sees a negative value
+        // under either word or doubleword sign classification, and never zero.
+        Ok(cpu_base as i32 as i64 as u64)
+    }
+
+    /// Release exactly one complete owned physical allocation. Interior,
+    /// unknown and duplicate frees fault; failure preserves ownership metadata.
+    /// The reached original caller consumes no return value.
+    pub fn free_physical(
+        &mut self,
+        machine: &mut Machine,
+        args: [u32; 2],
+        target: u32,
+    ) -> Result<(), Fault> {
+        let [kind, cpu_base] = args;
+        if kind != 0 {
+            return Err(Fault::ServiceUnavailable { target });
+        }
+        let Some(index) = self
+            .physical_allocations
+            .iter()
+            .position(|allocation| allocation.cpu_base == cpu_base)
+        else {
+            return Err(Fault::ServiceUnavailable { target });
+        };
+        let allocation = self.physical_allocations[index];
+        machine
+            .memory
+            .unmap_exact(GuestAddr(cpu_base), allocation.size as usize)?;
+        self.physical_allocations.remove(index);
+        Ok(())
     }
 
     /// Arguments are BaseAddress*, RegionSize*, AllocationType, Protect,
@@ -679,7 +834,7 @@ mod tests {
             u64::from(PAGE_BYTES * 2 + 16 * 1024 * 1024)
         );
         assert_eq!(vm.committed_bytes, u64::from(PAGE_BYTES + 16 * 1024 * 1024));
-        assert_eq!(vm.mapped_page_counts(&machine), Some([0, 0, 16, 4097]));
+        assert_eq!(vm.mapped_page_counts(&machine), Some([0, 0, 16, 4097, 0]));
     }
 
     #[test]
@@ -709,5 +864,275 @@ mod tests {
             machine.memory.load_u32(GuestAddr(CELLS + 4)).unwrap(),
             PAGE_BYTES
         );
+    }
+
+    fn physical(
+        machine: &mut Machine,
+        vm: &mut NativeVirtualMemory,
+        size: u32,
+        lower: u32,
+        upper: u32,
+    ) -> Result<u64, Fault> {
+        vm.allocate_physical(
+            machine,
+            [0, size, PHYSICAL_PROTECTION, lower, upper, PAGE_BYTES],
+            TARGET,
+        )
+    }
+
+    #[test]
+    fn physical_buffer_is_zeroed_contiguous_and_reuse_has_a_new_identity() {
+        let (mut machine, mut vm) = fixture();
+        let args = [0, PAGE_BYTES * 2, PHYSICAL_PROTECTION, 0, u32::MAX, 0];
+        assert_eq!(
+            vm.allocate_physical(&mut machine, args, TARGET),
+            Ok(0xffff_ffff_a000_0000)
+        );
+        let base = PHYSICAL_CPU_BASE;
+        let first = vm.physical_allocation_snapshot(base).unwrap();
+        assert_eq!(
+            first,
+            PhysicalAllocationSnapshot {
+                id: 1,
+                cpu_base: base,
+                logical_offset: 0,
+                size: PAGE_BYTES * 2,
+                protection: PHYSICAL_PROTECTION,
+            }
+        );
+        let data = machine
+            .memory
+            .regions()
+            .find(|(address, _)| address.0 == base)
+            .unwrap()
+            .1;
+        assert_eq!(data.len(), PAGE_BYTES as usize * 2);
+        assert!(data.iter().all(|&byte| byte == 0));
+        let crossing = GuestAddr(base + PAGE_BYTES - 8);
+        machine.memory.write(crossing, [0xa5; 16], 8).unwrap();
+        assert_eq!(machine.memory.read::<16>(crossing, 8).unwrap(), [0xa5; 16]);
+        assert!(
+            machine
+                .memory
+                .load_u32(GuestAddr(base + PAGE_BYTES * 2))
+                .is_err()
+        );
+        vm.free_physical(&mut machine, [0, base], TARGET).unwrap();
+        assert!(vm.physical_allocation_snapshot(base).is_none());
+        assert!(machine.memory.load_u32(GuestAddr(base)).is_err());
+        assert_eq!(
+            vm.free_physical(&mut machine, [0, base], TARGET),
+            Err(Fault::ServiceUnavailable { target: TARGET })
+        );
+        assert_eq!(
+            vm.allocate_physical(&mut machine, args, TARGET),
+            Ok(0xffff_ffff_a000_0000)
+        );
+        let second = vm.physical_allocation_snapshot(base).unwrap();
+        assert_eq!(second.id, first.id + 1);
+        assert_eq!(machine.memory.read::<16>(crossing, 8).unwrap(), [0; 16]);
+    }
+
+    #[test]
+    fn physical_bounds_use_logical_offsets_and_skip_all_existing_mappings() {
+        let (mut machine, mut vm) = fixture();
+        machine
+            .memory
+            .map(GuestAddr(PHYSICAL_CPU_BASE + 7), vec![0xab])
+            .unwrap();
+        assert_eq!(
+            physical(&mut machine, &mut vm, PAGE_BYTES, 0, PAGE_BYTES * 2 - 1),
+            Ok(0xffff_ffff_a001_0000)
+        );
+        let receipt = vm
+            .physical_allocation_snapshot(PHYSICAL_CPU_BASE + PAGE_BYTES)
+            .unwrap();
+        assert_eq!(receipt.logical_offset, PAGE_BYTES);
+        assert_eq!(
+            physical(&mut machine, &mut vm, PAGE_BYTES, 0, PAGE_BYTES * 2 - 1),
+            Ok(0)
+        );
+        // The original bounded wrapper passes a one-past upper bound. A fully
+        // contained extent also satisfies the inclusive service contract.
+        assert_eq!(
+            physical(
+                &mut machine,
+                &mut vm,
+                PAGE_BYTES,
+                PAGE_BYTES * 4,
+                PAGE_BYTES * 5
+            ),
+            Ok(0xffff_ffff_a004_0000)
+        );
+        assert_eq!(
+            physical(&mut machine, &mut vm, PAGE_BYTES, u32::MAX, u32::MAX),
+            Ok(0)
+        );
+        assert_eq!(
+            physical(
+                &mut machine,
+                &mut vm,
+                PAGE_BYTES,
+                PHYSICAL_SPAN - PAGE_BYTES,
+                u32::MAX
+            ),
+            Ok(0xffff_ffff_bfff_0000)
+        );
+        assert_eq!(
+            machine
+                .memory
+                .read::<1>(GuestAddr(PHYSICAL_CPU_BASE + 7), 1)
+                .unwrap(),
+            [0xab]
+        );
+        assert!(machine.memory.load_u32(GuestAddr(0xc000_0000)).is_err());
+        assert_eq!(vm.next_physical_id, 4);
+    }
+
+    #[test]
+    fn virtual_and_physical_allocations_share_budget_and_free_restores_it() {
+        let (mut machine, mut vm) = fixture();
+        vm.commit_limit = u64::from(ACCOUNTING_PAGE_BYTES + PAGE_BYTES * 2);
+        assert_eq!(
+            call(&mut machine, &mut vm, 0, PAGE_BYTES, COMMIT_LARGE),
+            Ok(0)
+        );
+        assert_eq!(
+            physical(&mut machine, &mut vm, PAGE_BYTES, 0, u32::MAX),
+            Ok(0xffff_ffff_a000_0000)
+        );
+        assert_eq!(
+            call(&mut machine, &mut vm, 0, PAGE_BYTES, COMMIT_LARGE),
+            Ok(STATUS_NO_MEMORY)
+        );
+        assert_eq!(vm.reserved_bytes, u64::from(PAGE_BYTES));
+        assert_eq!(vm.committed_bytes, u64::from(PAGE_BYTES));
+        assert_eq!(
+            physical(&mut machine, &mut vm, PAGE_BYTES, 0, u32::MAX),
+            Ok(0)
+        );
+        assert_eq!(vm.next_physical_id, 2);
+        assert_eq!(vm.physical_allocations.len(), 1);
+        vm.free_physical(&mut machine, [0, PHYSICAL_CPU_BASE], TARGET)
+            .unwrap();
+        assert_eq!(
+            call(&mut machine, &mut vm, 0, PAGE_BYTES, COMMIT_LARGE),
+            Ok(0)
+        );
+        assert_eq!(vm.reserved_bytes, u64::from(PAGE_BYTES * 2));
+        assert_eq!(vm.committed_bytes, u64::from(PAGE_BYTES * 2));
+        assert_eq!(
+            physical(&mut machine, &mut vm, PAGE_BYTES, 0, u32::MAX),
+            Ok(0)
+        );
+        assert!(vm.physical_allocations.is_empty());
+    }
+
+    #[test]
+    fn physical_free_rejects_unknown_interior_and_missing_complete_mapping() {
+        let (mut machine, mut vm) = fixture();
+        physical(&mut machine, &mut vm, PAGE_BYTES * 2, 0, u32::MAX).unwrap();
+        machine
+            .memory
+            .store_u32(GuestAddr(PHYSICAL_CPU_BASE), 0x12345678)
+            .unwrap();
+        for args in [
+            [1, PHYSICAL_CPU_BASE],
+            [0, PHYSICAL_CPU_BASE + PAGE_BYTES],
+            [0, PHYSICAL_CPU_BASE + PAGE_BYTES * 3],
+            [0, 0],
+        ] {
+            assert_eq!(
+                vm.free_physical(&mut machine, args, TARGET),
+                Err(Fault::ServiceUnavailable { target: TARGET })
+            );
+            assert_eq!(vm.physical_allocations.len(), 1);
+            assert_eq!(
+                machine
+                    .memory
+                    .load_u32(GuestAddr(PHYSICAL_CPU_BASE))
+                    .unwrap(),
+                0x12345678
+            );
+        }
+        // An externally disturbed map must not erase the ownership ledger on
+        // a failed exact unmap or accidentally remove its replacement neighbor.
+        machine
+            .memory
+            .unmap_exact(GuestAddr(PHYSICAL_CPU_BASE), PAGE_BYTES as usize * 2)
+            .unwrap();
+        machine
+            .memory
+            .map(GuestAddr(PHYSICAL_CPU_BASE), vec![0xab; 4])
+            .unwrap();
+        assert_eq!(
+            vm.free_physical(&mut machine, [0, PHYSICAL_CPU_BASE], TARGET),
+            Err(Fault::InvalidMapping)
+        );
+        assert_eq!(vm.physical_allocations.len(), 1);
+        assert_eq!(vm.next_physical_id, 2);
+        assert_eq!(
+            machine
+                .memory
+                .load_u32(GuestAddr(PHYSICAL_CPU_BASE))
+                .unwrap(),
+            0xabababab
+        );
+    }
+
+    #[test]
+    fn unsupported_physical_forms_leave_all_state_unchanged() {
+        let (mut machine, mut vm) = fixture();
+        let supported = [0, PAGE_BYTES, PHYSICAL_PROTECTION, 0, u32::MAX, 0];
+        for (index, value) in [
+            (0, 1),
+            (1, 0),
+            (1, PAGE_BYTES - 1),
+            (1, u32::MAX),
+            (2, PAGE_READWRITE),
+            (5, PAGE_BYTES / 2),
+        ] {
+            let mut args = supported;
+            args[index] = value;
+            assert_eq!(
+                vm.allocate_physical(&mut machine, args, TARGET),
+                Err(Fault::ServiceUnavailable { target: TARGET })
+            );
+            assert!(vm.physical_allocations.is_empty());
+            assert_eq!(vm.next_physical_id, 1);
+            assert_eq!(machine.memory.regions().count(), 1);
+        }
+        assert_eq!(
+            physical(&mut machine, &mut vm, PAGE_BYTES, PAGE_BYTES, 0),
+            Err(Fault::ServiceUnavailable { target: TARGET })
+        );
+        assert_eq!(machine.memory.regions().count(), 1);
+    }
+
+    #[test]
+    fn statistics_distinguish_physical_pages_without_virtual_reservation_charge() {
+        let (mut machine, mut vm) = fixture();
+        machine.memory.map(GuestAddr(0x1800), vec![0; 104]).unwrap();
+        physical(&mut machine, &mut vm, PAGE_BYTES * 2, 0, u32::MAX).unwrap();
+        assert_eq!(vm.reserved_bytes, 0);
+        assert_eq!(vm.committed_bytes, 0);
+        assert_eq!(vm.mapped_page_counts(&machine), Some([0, 0, 0, 1, 32]));
+        machine.memory.store_u32(GuestAddr(0x1800), 104).unwrap();
+        vm.query_statistics(&mut machine, 0x1800, TARGET).unwrap();
+        assert_eq!(
+            machine.memory.load_u32(GuestAddr(0x180c)).unwrap(),
+            131072 - 33
+        );
+        assert_eq!(machine.memory.load_u32(GuestAddr(0x1814)).unwrap(), 0);
+        assert_eq!(machine.memory.load_u32(GuestAddr(0x1818)).unwrap(), 32);
+        assert_eq!(machine.memory.load_u32(GuestAddr(0x182c)).unwrap(), 1);
+        vm.free_physical(&mut machine, [0, PHYSICAL_CPU_BASE], TARGET)
+            .unwrap();
+        vm.query_statistics(&mut machine, 0x1800, TARGET).unwrap();
+        assert_eq!(
+            machine.memory.load_u32(GuestAddr(0x180c)).unwrap(),
+            131072 - 1
+        );
+        assert_eq!(machine.memory.load_u32(GuestAddr(0x1818)).unwrap(), 0);
     }
 }

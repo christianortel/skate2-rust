@@ -18,6 +18,7 @@ use skate_import::{
     xex_image::extract_image,
 };
 use std::collections::BTreeMap;
+pub use virtual_memory::PhysicalAllocationSnapshot;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -52,7 +53,7 @@ pub struct ServiceCall {
     pub library: String,
     pub ordinal: u16,
     pub target: u32,
-    pub arguments: [Option<u32>; 5],
+    pub arguments: Vec<Option<u32>>,
     pub result: Option<u64>,
     pub completed: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -62,7 +63,16 @@ pub struct ServiceCall {
 #[derive(Debug, Serialize)]
 #[serde(tag = "kind")]
 pub enum ServiceOutput {
-    GuestU64 { address: u32, value: u64 },
+    GuestU64 {
+        address: u32,
+        value: u64,
+    },
+    PhysicalAllocated {
+        allocation: PhysicalAllocationSnapshot,
+    },
+    PhysicalFreed {
+        allocation: PhysicalAllocationSnapshot,
+    },
 }
 
 pub struct NativeKernel {
@@ -271,11 +281,18 @@ impl Services for NativeKernel {
             .get(&target)
             .cloned()
             .ok_or(Fault::ServiceUnavailable { target })?;
-        let observed_arguments = std::array::from_fn(|i| {
-            machine
-                .gpr_known(3 + i)
-                .then_some(machine.ctx.gpr[3 + i] as u32)
-        });
+        let argument_count = if library == "xboxkrnl.exe" && ordinal == 186 {
+            6
+        } else {
+            5
+        };
+        let observed_arguments = (0..argument_count)
+            .map(|i| {
+                machine
+                    .gpr_known(3 + i)
+                    .then_some(machine.ctx.gpr[3 + i] as u32)
+            })
+            .collect();
         self.calls.push(ServiceCall {
             library: library.clone(),
             ordinal,
@@ -291,6 +308,8 @@ impl Services for NativeKernel {
             ("xboxkrnl.exe", 132 | 198 | 302 | 404) => 1 << 3,
             ("xboxkrnl.exe", 299 | 300 | 303) => (1 << 3) | (1 << 4),
             ("xboxkrnl.exe", 204) => 0b1_1111 << 3,
+            ("xboxkrnl.exe", 186) => 0b11_1111 << 3,
+            ("xboxkrnl.exe", 189) => 0b11 << 3,
             ("xboxkrnl.exe", 102 | 338) => 1 << 13,
             ("xboxkrnl.exe", 293 | 304 | 339 | 340) => (1 << 3) | (1 << 13),
             ("xboxkrnl.exe", 341) => (1 << 3) | (1 << 4) | (1 << 13),
@@ -304,77 +323,115 @@ impl Services for NativeKernel {
         };
         machine.require_known_gprs(required)?;
         let arguments = std::array::from_fn(|i| machine.ctx.gpr[3 + i] as u32);
-        let result = match (library.as_str(), ordinal) {
-            ("xboxkrnl.exe", 207 | 212 | 213 | 242 | 243 | 253) => Some(
-                self.named_objects
-                    .service(machine, ordinal, arguments, target)?,
-            ),
-            ("xboxkrnl.exe", 132) => {
-                let value = time::query_system_time(machine, arguments[0], target)?;
-                self.calls.last_mut().expect("call recorded").outputs.push(
-                    ServiceOutput::GuestU64 {
-                        address: arguments[0],
-                        value,
-                    },
-                );
-                None
+        let result = if ordinal == 186 {
+            let inputs = std::array::from_fn(|i| machine.ctx.gpr[3 + i] as u32);
+            let pointer = self
+                .virtual_memory
+                .allocate_physical(machine, inputs, target)?;
+            if pointer != 0 {
+                let allocation = self
+                    .virtual_memory
+                    .physical_allocation_snapshot(pointer as u32)
+                    .expect("successful physical allocation has ownership metadata");
+                self.calls
+                    .last_mut()
+                    .expect("call recorded")
+                    .outputs
+                    .push(ServiceOutput::PhysicalAllocated { allocation });
             }
-            ("xboxkrnl.exe", 338) => Some(self.tls.allocate(machine, target)?),
-            ("xboxkrnl.exe", 339) => Some(self.tls.free(machine, arguments[0], target)?),
-            ("xboxkrnl.exe", 340) => Some(self.tls.get(machine, arguments[0], target)?),
-            ("xboxkrnl.exe", 341) => {
-                Some(self.tls.set(machine, arguments[0], arguments[1], target)?)
-            }
-            ("xboxkrnl.exe", 404) => {
-                let mask = 1_u32
-                    .checked_shl(arguments[0])
-                    .ok_or(Fault::ServiceUnavailable { target })?;
-                let flags =
-                    self.image_header_field(machine, self.header_address, 0x00030000, target)?;
-                Some(u32::from(flags & mask != 0))
-            }
-            ("xboxkrnl.exe", 102) => Some(synchronization::current_process_type(machine, target)?),
-            ("xboxkrnl.exe", 204) => {
-                Some(self.virtual_memory.allocate(machine, arguments, target)?)
-            }
-            ("xboxkrnl.exe", 198) => Some(self.virtual_memory.query_statistics(
-                machine,
-                arguments[0],
-                target,
-            )?),
-            ("xboxkrnl.exe", 293) => {
-                synchronization::enter_critical_section(machine, arguments[0], target)?;
-                None
-            }
-            ("xboxkrnl.exe", 299) => {
-                Some(self.image_header_field(machine, arguments[0], arguments[1], target)?)
-            }
-            ("xboxkrnl.exe", 300) => {
-                counted_strings::initialize_ansi(machine, arguments[0], arguments[1], target)?;
-                None
-            }
-            ("xboxkrnl.exe", 302) => {
-                synchronization::initialize_critical_section(machine, arguments[0])?;
-                None
-            }
-            ("xboxkrnl.exe", 303) => Some(synchronization::initialize_critical_section_with_spin(
-                machine,
-                arguments[0],
-                arguments[1],
-                target,
-            )?),
-            ("xboxkrnl.exe", 304) => {
-                synchronization::leave_critical_section(machine, arguments[0], target)?;
-                None
-            }
-            _ => return Err(Fault::ServiceUnavailable { target }),
+            Some(pointer)
+        } else if ordinal == 189 {
+            let allocation = self
+                .virtual_memory
+                .physical_allocation_snapshot(arguments[1]);
+            self.virtual_memory
+                .free_physical(machine, [arguments[0], arguments[1]], target)?;
+            let allocation = allocation.expect("successful physical free had ownership metadata");
+            self.calls
+                .last_mut()
+                .expect("call recorded")
+                .outputs
+                .push(ServiceOutput::PhysicalFreed { allocation });
+            // No status return is established for this original void-use path.
+            None
+        } else {
+            let word_result = match (library.as_str(), ordinal) {
+                ("xboxkrnl.exe", 207 | 212 | 213 | 242 | 243 | 253) => Some(
+                    self.named_objects
+                        .service(machine, ordinal, arguments, target)?,
+                ),
+                ("xboxkrnl.exe", 132) => {
+                    let value = time::query_system_time(machine, arguments[0], target)?;
+                    self.calls.last_mut().expect("call recorded").outputs.push(
+                        ServiceOutput::GuestU64 {
+                            address: arguments[0],
+                            value,
+                        },
+                    );
+                    None
+                }
+                ("xboxkrnl.exe", 338) => Some(self.tls.allocate(machine, target)?),
+                ("xboxkrnl.exe", 339) => Some(self.tls.free(machine, arguments[0], target)?),
+                ("xboxkrnl.exe", 340) => Some(self.tls.get(machine, arguments[0], target)?),
+                ("xboxkrnl.exe", 341) => {
+                    Some(self.tls.set(machine, arguments[0], arguments[1], target)?)
+                }
+                ("xboxkrnl.exe", 404) => {
+                    let mask = 1_u32
+                        .checked_shl(arguments[0])
+                        .ok_or(Fault::ServiceUnavailable { target })?;
+                    let flags =
+                        self.image_header_field(machine, self.header_address, 0x00030000, target)?;
+                    Some(u32::from(flags & mask != 0))
+                }
+                ("xboxkrnl.exe", 102) => {
+                    Some(synchronization::current_process_type(machine, target)?)
+                }
+                ("xboxkrnl.exe", 204) => {
+                    Some(self.virtual_memory.allocate(machine, arguments, target)?)
+                }
+                ("xboxkrnl.exe", 198) => Some(self.virtual_memory.query_statistics(
+                    machine,
+                    arguments[0],
+                    target,
+                )?),
+                ("xboxkrnl.exe", 293) => {
+                    synchronization::enter_critical_section(machine, arguments[0], target)?;
+                    None
+                }
+                ("xboxkrnl.exe", 299) => {
+                    Some(self.image_header_field(machine, arguments[0], arguments[1], target)?)
+                }
+                ("xboxkrnl.exe", 300) => {
+                    counted_strings::initialize_ansi(machine, arguments[0], arguments[1], target)?;
+                    None
+                }
+                ("xboxkrnl.exe", 302) => {
+                    synchronization::initialize_critical_section(machine, arguments[0])?;
+                    None
+                }
+                ("xboxkrnl.exe", 303) => {
+                    Some(synchronization::initialize_critical_section_with_spin(
+                        machine,
+                        arguments[0],
+                        arguments[1],
+                        target,
+                    )?)
+                }
+                ("xboxkrnl.exe", 304) => {
+                    synchronization::leave_critical_section(machine, arguments[0], target)?;
+                    None
+                }
+                _ => return Err(Fault::ServiceUnavailable { target }),
+            };
+            word_result.map(u64::from)
         };
         if let Some(result) = result {
-            machine.ctx.gpr[3] = u64::from(result);
+            machine.ctx.gpr[3] = result;
             machine.mark_gprs_known(1 << 3);
         }
         let call = self.calls.last_mut().expect("call recorded");
-        call.result = result.map(u64::from);
+        call.result = result;
         call.completed = true;
         Ok(())
     }
@@ -456,6 +513,160 @@ mod tests {
             machine.memory.load_u32(GuestAddr(0x300c)).unwrap(),
             131072 - 2
         );
+    }
+    #[test]
+    fn physical_service_requires_all_six_known_inputs_before_allocating() {
+        for unknown in 3..=8 {
+            let (mut machine, mut kernel) = fixture();
+            kernel.imports.insert(0x20a0, ("xboxkrnl.exe".into(), 186));
+            let arguments = [0, 65536, 0x2000_0404, 0, u32::MAX, 0];
+            for (i, value) in arguments.into_iter().enumerate() {
+                machine.ctx.gpr[3 + i] = u64::from(value);
+            }
+            machine.invalidate_gpr(unknown, 0x3456);
+            let before = machine.ctx.clone();
+            assert_eq!(
+                kernel.call(&mut machine, 0x20a0),
+                Err(Fault::UnknownGpr {
+                    register: unknown,
+                    provenance_pc: 0x3456
+                })
+            );
+            assert_eq!(machine.ctx.gpr, before.gpr);
+            assert!(
+                machine
+                    .memory
+                    .range_is_unmapped(GuestAddr(0xa000_0000), 65536)
+            );
+            assert!(
+                kernel
+                    .virtual_memory
+                    .physical_allocation_snapshot(0xa000_0000)
+                    .is_none()
+            );
+            let call = kernel.calls.last().unwrap();
+            assert_eq!(call.arguments.len(), 6);
+            assert_eq!(call.arguments[unknown - 3], None);
+            assert!(!call.completed);
+            assert_eq!(call.result, None);
+            assert!(call.outputs.is_empty());
+        }
+    }
+    #[test]
+    fn physical_service_records_pointer_width_owned_free_and_reuse_identity() {
+        let (mut machine, mut kernel) = fixture();
+        kernel.imports.insert(0x20a0, ("xboxkrnl.exe".into(), 186));
+        kernel.imports.insert(0x20b0, ("xboxkrnl.exe".into(), 189));
+        let inputs = [0, 65536, 0x2000_0404, 0, u32::MAX, 0];
+        for (i, value) in inputs.into_iter().enumerate() {
+            machine.ctx.gpr[3 + i] = u64::from(value);
+        }
+        kernel.call(&mut machine, 0x20a0).unwrap();
+        let pointer = 0xffff_ffff_a000_0000;
+        assert_eq!(machine.ctx.gpr[3], pointer);
+        assert!(machine.gpr_known(3));
+        // The original wrapper immediately records this returned pointer.
+        machine.record_result(pointer).unwrap();
+        assert_eq!(machine.ctx.cr >> 28, 8);
+        let allocation = kernel
+            .virtual_memory
+            .physical_allocation_snapshot(pointer as u32)
+            .unwrap();
+        let call = kernel.calls.last().unwrap();
+        assert_eq!(call.arguments, inputs.map(Some));
+        assert_eq!(call.result, Some(pointer));
+        assert!(call.completed);
+        assert!(
+            matches!(&call.outputs[..], [ServiceOutput::PhysicalAllocated { allocation: observed }] if *observed == allocation)
+        );
+        machine
+            .memory
+            .store_u32(GuestAddr(pointer as u32), 0x1234_5678)
+            .unwrap();
+        machine.ctx.gpr[3] = 0;
+        machine.ctx.gpr[4] = pointer;
+        for register in 5..=8 {
+            machine.invalidate_gpr(register, 0x4567);
+        }
+        kernel.call(&mut machine, 0x20b0).unwrap();
+        let call = kernel.calls.last().unwrap();
+        assert_eq!(
+            call.arguments,
+            [Some(0), Some(pointer as u32), None, None, None]
+        );
+        assert_eq!(call.result, None);
+        assert!(call.completed);
+        assert!(
+            matches!(&call.outputs[..], [ServiceOutput::PhysicalFreed { allocation: observed }] if *observed == allocation)
+        );
+        assert!(
+            machine
+                .memory
+                .range_is_unmapped(GuestAddr(pointer as u32), 65536)
+        );
+        assert!(
+            kernel
+                .virtual_memory
+                .physical_allocation_snapshot(pointer as u32)
+                .is_none()
+        );
+        for (i, value) in inputs.into_iter().enumerate() {
+            machine.ctx.gpr[3 + i] = u64::from(value);
+        }
+        machine.mark_gprs_known(0b11_1111 << 3);
+        kernel.call(&mut machine, 0x20a0).unwrap();
+        let reused = kernel
+            .virtual_memory
+            .physical_allocation_snapshot(pointer as u32)
+            .unwrap();
+        assert_eq!(reused.id, allocation.id + 1);
+        assert_eq!(reused.cpu_base, allocation.cpu_base);
+        assert_eq!(
+            machine.memory.load_u32(GuestAddr(pointer as u32)).unwrap(),
+            0
+        );
+    }
+    #[test]
+    fn failed_physical_free_preserves_mapping_and_does_not_publish_receipt() {
+        let (mut machine, mut kernel) = fixture();
+        kernel.imports.insert(0x20a0, ("xboxkrnl.exe".into(), 186));
+        kernel.imports.insert(0x20b0, ("xboxkrnl.exe".into(), 189));
+        for (i, value) in [0, 65536, 0x2000_0404, 0, u32::MAX, 0]
+            .into_iter()
+            .enumerate()
+        {
+            machine.ctx.gpr[3 + i] = u64::from(value);
+        }
+        kernel.call(&mut machine, 0x20a0).unwrap();
+        machine
+            .memory
+            .store_u32(GuestAddr(0xa000_0000), 0x1234_5678)
+            .unwrap();
+        let allocation = kernel
+            .virtual_memory
+            .physical_allocation_snapshot(0xa000_0000);
+        for (kind, pointer) in [(1, 0xa000_0000), (0, 0xa000_0004), (0, 0x1000)] {
+            machine.ctx.gpr[3] = kind;
+            machine.ctx.gpr[4] = pointer;
+            assert_eq!(
+                kernel.call(&mut machine, 0x20b0),
+                Err(Fault::ServiceUnavailable { target: 0x20b0 })
+            );
+            assert_eq!(
+                kernel
+                    .virtual_memory
+                    .physical_allocation_snapshot(0xa000_0000),
+                allocation
+            );
+            assert_eq!(
+                machine.memory.load_u32(GuestAddr(0xa000_0000)).unwrap(),
+                0x1234_5678
+            );
+            let call = kernel.calls.last().unwrap();
+            assert!(!call.completed);
+            assert_eq!(call.result, None);
+            assert!(call.outputs.is_empty());
+        }
     }
     #[test]
     fn native_header_lookup_distinguishes_values_pointers_offsets_and_absence() {

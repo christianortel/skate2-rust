@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+#![recursion_limit = "256"]
 #[path = "../generated.rs"]
 mod game;
 #[path = "../../../crates/private_output.rs"]
@@ -98,6 +99,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "last_pc": boot.machine.last_pc,
         "instructions_executed": 100000 - boot.machine.instruction_budget,
         "instruction_count_policy": "Entered individually translated original statements, including a faulting attempt if present; reconstructed blocks are recorded separately and do not add original instruction counts",
+        "untranslated_instruction_boundaries": game::UNTRANSLATED_INSTRUCTIONS.iter().map(|(pc,word)| serde_json::json!({"pc":pc,"word":word})).collect::<Vec<_>>(),
+        "instruction_fault_policy": "Listed original instructions are compiled unconditional faults with no operand reads or effects; they are unsupported boundaries, not translated coverage. Original supported branches may bypass a boundary. No runtime opcode fetch or decode occurs.",
         "exclusive_single_thread": boot.machine.exclusive_single_thread,
         "reconstructed_blocks": boot.machine.reconstructed_blocks.iter().map(|block| serde_json::json!({
             "pc": block.pc, "kind": block.kind, "address": block.address.0,
@@ -115,6 +118,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "fpr_integer_mask": boot.machine.ctx.fpr_integer_mask,
         "floating_provenance_policy": "Masked FPSCR bits are undefined, with zero only as storage; integer-origin FPR bits identify the supported FCTIDZ lineage for STFIWX",
         "signed_word_division_policy": "DIVW uses signed low-word division, canonical sign extension and word CR0 classification for Rc; upper-word and 64-bit-mode CR choices are native reconstruction, not original-console MSR evidence; undefined divisions and OE fault",
+        "physical_memory_policy": "Native-owned Rust storage with logical offsets separate from A0000000 CPU addresses; sign-extended pointer returns, one mapping per allocation, exact owned free, shared mapped-page budget and explicit allocation identities; no host physical address or hardware alias fidelity claim",
         "memory": memory,
         "memory_dump": memory_dump,
         "lr": boot.machine.ctx.lr,
