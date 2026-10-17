@@ -114,6 +114,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "fpscr_unknown_mask": boot.machine.ctx.fpscr_unknown_mask,
         "fpr_integer_mask": boot.machine.ctx.fpr_integer_mask,
         "floating_provenance_policy": "Masked FPSCR bits are undefined, with zero only as storage; integer-origin FPR bits identify the supported FCTIDZ lineage for STFIWX",
+        "signed_word_division_policy": "DIVW uses signed low-word division, canonical sign extension and word CR0 classification for Rc; upper-word and 64-bit-mode CR choices are native reconstruction, not original-console MSR evidence; undefined divisions and OE fault",
         "memory": memory,
         "memory_dump": memory_dump,
         "lr": boot.machine.ctx.lr,

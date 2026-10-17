@@ -473,6 +473,20 @@ impl Machine {
         }
         Ok(value)
     }
+    /// Native DIVW reconstruction: signed low-word division with a canonical
+    /// sign-extended result and, for Rc, signed word CR0 classification.
+    /// The upper result word and 64-bit-mode CR0 are architecturally undefined;
+    /// these choices are a native game policy, not proof of original MSR mode.
+    /// Undefined divisions fault before any register or status effect.
+    pub fn divide_word(&mut self, a: u64, b: u64, record: bool) -> Result<u64, Fault> {
+        let quotient = (a as i32)
+            .checked_div(b as i32)
+            .ok_or(Fault::UnsupportedIntegerState)?;
+        if record {
+            self.compare_word(0, quotient as u32, 0, true);
+        }
+        Ok(quotient as i64 as u64)
+    }
     /// Word trap comparisons are independent of the register's upper word.
     /// Exception delivery is not implemented: a triggered trap is a hard fault.
     pub fn trap_word_immediate(

@@ -454,7 +454,7 @@ mod tests {
         assert!(call.completed);
         assert_eq!(
             machine.memory.load_u32(GuestAddr(0x300c)).unwrap(),
-            32768 - 2
+            131072 - 2
         );
     }
     #[test]

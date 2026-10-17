@@ -368,6 +368,10 @@ pub fn emit_with_options(
                 31 if xo == 459 && w & 1 == 0 => format!(
                     "m.ctx.gpr[{d}] = u64::from((m.ctx.gpr[{a}] as u32).checked_div(m.ctx.gpr[{b}] as u32).ok_or(Fault::UnsupportedIntegerState)?);"
                 ),
+                31 if xo == 491 => format!(
+                    "m.ctx.gpr[{d}] = m.divide_word(m.ctx.gpr[{a}],m.ctx.gpr[{b}],{})?;",
+                    w & 1 != 0
+                ),
                 31 if xo == 104 && b == 0 => {
                     let record = if w & 1 != 0 {
                         "m.record_result(value)?;"

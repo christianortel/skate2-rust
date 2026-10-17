@@ -45,7 +45,7 @@ impl Default for NativeVirtualMemory {
             committed_bytes: 0,
             // Explicit research resource limits, not the console's limits.
             reserve_limit: 256 * 1024 * 1024,
-            commit_limit: 128 * 1024 * 1024,
+            commit_limit: 512 * 1024 * 1024,
             image_range: None,
             stack_range: None,
         }
@@ -111,7 +111,7 @@ impl NativeVirtualMemory {
     }
 
     /// The published 104-byte MMSTATISTICS layout carries native accounting:
-    /// a 128 MiB mapped-page budget and a 256 MiB reservation quota. Categories
+    /// a 512 MiB mapped-page budget and a 256 MiB reservation quota. Categories
     /// with no corresponding native allocations are zero. No console snapshot
     /// or host physical address is invented. Unsupported sizes fault unchanged.
     pub fn query_statistics(
@@ -578,15 +578,15 @@ mod tests {
             .collect();
         let mut expected = [0_u32; 26];
         expected[0] = 104;
-        expected[1] = 32768;
-        expected[3] = 32768 - 21;
+        expected[1] = 131072;
+        expected[3] = 131072 - 21;
         expected[4] = 256 * 1024 * 1024;
         expected[5] = PAGE_BYTES * 2;
         expected[8] = 2;
         expected[9] = 1;
         expected[10] = 16;
         expected[11] = 2;
-        expected[25] = 32767;
+        expected[25] = 131071;
         assert_eq!(words, expected);
         assert_eq!(
             machine.memory.load_u32(GuestAddr(0x1800)).unwrap(),

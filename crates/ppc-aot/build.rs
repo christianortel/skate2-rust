@@ -755,4 +755,42 @@ fn main() {
         .expect("bounded floating compare/subtract fixtures must translate");
     std::fs::write(out.join("floating_compare.rs"), source)
         .expect("write floating compare fixture");
+
+    let mut programs = Vec::new();
+    for (index, (d, a, b)) in [
+        (5, 3, 4),
+        (3, 3, 4),
+        (4, 3, 4),
+        (31, 0, 30),
+        (0, 31, 0),
+        (7, 7, 7),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for record in [false, true] {
+            programs.push((
+                0x70000 + index as u32 * 0x40 + u32::from(record) * 0x10,
+                vec![x_form(d, a, b, 491, record), 0x4e800020],
+            ));
+        }
+    }
+    let mut image = vec![0; 0x180];
+    let functions: Vec<_> = programs
+        .iter()
+        .map(|(address, words)| {
+            let offset = (address - 0x70000) as usize;
+            for (i, word) in words.iter().enumerate() {
+                image[offset + 4 * i..offset + 4 * i + 4].copy_from_slice(&word.to_be_bytes());
+            }
+            emitter::Function {
+                address: *address,
+                instructions: words.len(),
+            }
+        })
+        .collect();
+    let source = emitter::emit(&image, 0x70000, &functions)
+        .expect("native signed word division fixtures must translate");
+    std::fs::write(out.join("signed_word_division.rs"), source)
+        .expect("write signed word division fixture");
 }
