@@ -7,6 +7,40 @@ mod private_output;
 fn run() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
+        #[cfg(feature="gpu")]
+        Some("render-world-diagnostic") if args.len()==5 => {
+            let input=read_bounded(Path::new(&args[1]),MAX_DECODED)?;
+            let resources=world_stream::recover_sfil(&input)?;
+            let mut geometry=Vec::new();
+            for resource in &resources {
+                if world_stream::summarize(resource)?.dictionary_types.contains(&0xeb0023) {
+                    geometry.push(world_mesh::decode(resource)?);
+                }
+            }
+            let (png,mut report)=world_gpu::render_diagnostic(&geometry,&args[3],1280,720)?;
+            report["source_sha256"]=serde_json::json!(sha256(&input));
+            let root=std::env::current_dir().map_err(|e|e.to_string())?;
+            let output=private_output::prepare(&root,Path::new(&args[2]),"png").map_err(|e|e.to_string())?;
+            let evidence=private_output::prepare(&root,Path::new(&args[4]),"json").map_err(|e|e.to_string())?;
+            private_output::replace_atomically(&output,&png).map_err(|e|e.to_string())?;
+            private_output::replace_atomically(&evidence,&serde_json::to_vec_pretty(&report).map_err(|e|e.to_string())?).map_err(|e|e.to_string())?;
+            println!("{}",serde_json::json!({"status":report["status"],"adapter":report["adapter"],"backend":report["backend"],"meshes":report["meshes"],"triangles":report["triangles"],"pixels_different_from_background":report["pixels_different_from_background"],"png_sha256":report["png_sha256"]}));
+        }
+        Some("inspect-world-meshes") if args.len()==3 => {
+            let input=read_bounded(Path::new(&args[1]),MAX_DECODED)?;
+            let resources=world_stream::recover_sfil(&input)?;
+            let mut geometry=Vec::new();
+            for resource in &resources {
+                if world_stream::summarize(resource)?.dictionary_types.contains(&0xeb0023) {
+                    geometry.push(world_mesh::decode(resource)?);
+                }
+            }
+            if geometry.is_empty(){return Err("stream contains no world meshes".into());}
+            let report=serde_json::json!({"schema_version":1,"status":"owned-static-world-geometry","source_sha256":sha256(&input),"arenas":geometry,"live_game_submission":false,"material_semantics_complete":false});
+            let output=private_output::prepare(&std::env::current_dir().map_err(|e|e.to_string())?,Path::new(&args[2]),"json").map_err(|e|e.to_string())?;
+            private_output::replace_atomically(&output,&serde_json::to_vec_pretty(&report).map_err(|e|e.to_string())?).map_err(|e|e.to_string())?;
+            println!("{}",serde_json::json!({"status":report["status"],"arenas":geometry.len(),"meshes":geometry.iter().map(|g|g.meshes.len()).sum::<usize>()}));
+        }
         Some("inspect-world-stream") if args.len()==3 => {
             let input=read_bounded(Path::new(&args[1]),MAX_DECODED)?;
             let resources=world_stream::recover_sfil(&input)?;
