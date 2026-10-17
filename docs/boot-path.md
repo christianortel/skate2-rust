@@ -1,6 +1,6 @@
 # Native startup path
 
-Status: 2026-10-15. The original executable's entry and immediate startup chain have been analyzed from the direct Rust image. This document records static findings and bounded implementation contracts; it does not claim a full boot, menu or gameplay result. Public slice specifications contain address/count metadata for reproducible selection. Executable words, generated bodies, disassembly, decompiler output and detailed analysis reports remain under ignored `private/`.
+Status: 2026-10-17. The original executable's entry and immediate startup chain have been analyzed from the direct Rust image. This document records static findings and bounded implementation contracts; it does not claim a full boot, menu or gameplay result. Public slice specifications contain address/count metadata for reproducible selection. Executable words, generated bodies, disassembly, decompiler output and detailed analysis reports remain under ignored `private/`.
 
 ## Evidence and method
 
@@ -89,6 +89,12 @@ The initial function leads came from the read-only earlier analysis. Their bytes
 | `private/analysis/container-numeric-prediction-v2.json` | Pre-execution container bytes, 47 individual floating operations, undefined-status mask and exact call/count schedule |
 | `private/analysis/boot-container-numeric-combined-static-validation.json` | Combined 210-range validation: 6,336 matching words and generic-provider vector limits |
 | `private/analysis/container-numeric-independent-comparison.json` | Checkpoint 28 complete state comparison, floating provenance and frozen artifact validation |
+| `private/analysis/registration-preexecution-review-v1.json` | Direct verification of 384 registration/shared-save/outer-prefix words, source review and existing test evidence |
+| `private/analysis/container-registry-object-prediction-v1.json` | Separate pre-execution mathematical hash, bucket, node, complete image and CRT heap expectations |
+| `private/analysis/container-registration-prediction-v1.json` | Preserved pre-execution full-state prediction, including the subsequently identified counting and multiplication-width mistakes |
+| `private/analysis/container-registration-prediction-v2.json` | Explicit post-execution corrections derived again from startup 28 and original instruction contracts |
+| `private/analysis/registration-call-limit-prefix-comparison.json` | Checkpoint 29 complete state and artifact verification at its 1,000-call harness limit |
+| `private/analysis/container-registration-independent-comparison.json` | Checkpoint 30 complete state/artifact comparison against the original prediction plus documented corrections |
 
 ## Startup sequence and first boundaries
 
@@ -306,5 +312,19 @@ The numeric helpers execute the original conversions, rounding, multiplication, 
 Checkpoint 28 executes a 217-range slice and reaches 19,326 original statement entries, with the same eleven atomic blocks and 82 completed services. All 270 complete memory regions, all general and floating register bits, all 128 vectors, control fields and 587 recorded calls match the immutable pre-execution prediction. Every general register is now known through original overwrites. The final floating classification mask is `0x0001F000`, and the raw-integer provenance mask identifies only `f9`; both match independently predicted state. All service records and native blocks remain unchanged apart from the exact audited clock output. No mappings are added, and the existing backing storage and CRT heap remain unchanged. All 23 frozen artifacts and 17 execution-linked digests validate.
 
 The container constructor has returned, but its parent registration routine is the next untranslated target. The outer allocator constructor remains incomplete, and the completed C++ callback count is still 95. This is verified container initialization and arithmetic progress, not a finished allocator or game boot.
+
+## Name registry and return to allocator setup
+
+The next original loop hashes 61 distinct names and inserts their indices into the existing container. They occupy 39 buckets with a maximum chain length of three, consuming 61 of the 64 inline nodes. The first insertion compares its required load against the existing capacity, then sets the live threshold to 610,000 without growing the bucket array. The following 60 insertions use that threshold. There is no fallback allocation or rehash on this path. Original code registers the destructor through the existing CRT lock and callback buffer, publishes the registry pointer, and returns the first allocator descriptor to its parent.
+
+The finite `FCMPU` implementation changes only the selected CR field and FPSCR comparison bits. It preserves the separate classification bit, rounding/status fields and integer provenance. The final integer conversion leaves the classification mask `0x0001F000` unknown, with only `f13` carrying raw-integer provenance. Single subtraction is also translated under the bounded numeric contract, although its growth branch is not taken by this registration run.
+
+Checkpoint 29 preserves the first 224-range attempt. Its 1,000-call harness limit stops the next growth-check entry after 51 complete insertions, at 31,473 original statement entries. All 270 complete mapped regions, registers, controls, the exact call prefix and unchanged services/atomic blocks match a separately checked reconstruction of that prefix. The rejected function entry executes no callee instruction. Raising the bounded harness allowance to 10,000 changes no game or runtime-library semantics.
+
+Checkpoint 30 reaches 33,889 original statement entries, 1,093 calls, 84 completed services and the same eleven atomic blocks. The registry constructor and destructor registration return, and the parent reaches its next untranslated descriptor helper. All 270 complete memory regions, all general/floating/vector registers, control fields, explicit floating masks, calls and service/block records match the checked expectations. No mapping is added; backing storage remains unchanged. All 23 frozen artifacts and 17 execution-linked digests validate for both attempts, with only the exact audited clock output permitted to vary between processes.
+
+This final comparison uses the preserved pre-execution prediction plus explicit post-execution corrections. The prediction and its first review counted a move skipped by the original capacity comparison, producing a one-statement overcount. They also sign-extended truncated hash products when predicting saved registers, overlooking the already established full signed 64-bit `MULLW` contract. Recalculation from the prior checkpoint and original instructions corrects those intermediate values and three final stack bytes; the original low-word hashes, object/image/heap expectations, final registers, calls and service results remain unchanged. Empty service output arrays are normalized to the report's omitted-empty representation. These are documented prediction errors, not changes to the executed game code, and are not presented as an untouched pre-execution match.
+
+The completed C++ callback count remains 95 because the outer allocator manager constructor is still active. This establishes native registry initialization and return to allocator setup; connected game rendering, a completed allocator manager and playable gameplay remain unfinished.
 
 No emulator process or emulator library is invoked by this path. Reference code supplies format and API behavior evidence; native services, checked memory and translated execution are Rust implementations. A meaningful next result must retain the exact stop/fault, calls, initialized state and remaining dependency rather than describe an incomplete startup run as a booted game.
