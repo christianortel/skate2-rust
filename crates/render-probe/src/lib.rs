@@ -13,6 +13,8 @@ pub mod ui_text;
 pub mod world_gpu;
 pub mod world_mesh;
 pub mod world_stream;
+pub mod world_submission;
+pub mod world_texture;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};

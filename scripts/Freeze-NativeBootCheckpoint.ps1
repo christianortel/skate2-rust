@@ -59,7 +59,7 @@ Assert-Digest (Join-Path $privateRoot 'boot/Cargo.lock') $state.compiled_lockfil
 Assert-Digest (Join-Path $projectRoot 'crates/private_output.rs') $state.compiled_private_output_sha256
 foreach ($entry in $state.runtime_source_sha256.PSObject.Properties) {
     $parts = $entry.Name.Split('/', 2)
-    if ($parts.Count -ne 2 -or $parts[0] -notin @('ppc-runtime', 'skate-runtime', 'skate-import') -or $parts[1] -notmatch '^[a-z_]+\.rs$') {
+    if ($parts.Count -ne 2 -or $parts[0] -notin @('native-platform', 'ppc-runtime', 'skate-runtime', 'skate-import') -or $parts[1] -notmatch '^[a-z_]+\.rs$') {
         throw 'Unexpected runtime source key in execution report.'
     }
     Assert-Digest (Join-Path $projectRoot "crates/$($parts[0])/src/$($parts[1])") $entry.Value
@@ -79,7 +79,11 @@ if ($null -ne $state.memory_dump) {
     Assert-Digest $dump $state.memory_dump.sha256
     $files['execution.memory.bin'] = $dump
 }
-foreach ($crate in @('ppc-runtime', 'skate-runtime', 'skate-import')) {
+$runtimeCrates = @('ppc-runtime', 'skate-runtime', 'skate-import')
+if ($state.runtime_source_sha256.PSObject.Properties.Name -contains 'native-platform/lib.rs') {
+    $runtimeCrates += 'native-platform'
+}
+foreach ($crate in $runtimeCrates) {
     $crateRoot = Join-Path $projectRoot "crates/$crate"
     $files["$crate/Cargo.toml"] = Join-Path $crateRoot 'Cargo.toml'
     foreach ($file in Get-ChildItem -LiteralPath (Join-Path $crateRoot 'src') -File -Recurse) {

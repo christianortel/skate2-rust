@@ -1,6 +1,6 @@
 //! Diagnostic native GPU rendering of owned original world triangles.
 //! Camera, lighting and material are explicitly authored diagnostic choices.
-use crate::{Result, sha256, world_mesh::OwnedWorldGeometry};
+use crate::{Result, sha256, world_mesh::OwnedWorldGeometry, world_submission::OwnedDrawBatch};
 use wgpu::util::DeviceExt;
 
 const SHADER: &str = r#"
@@ -122,6 +122,36 @@ pub fn render_diagnostic(
     width: u32,
     height: u32,
 ) -> Result<(Vec<u8>, serde_json::Value)> {
+    render_selected(geometry, None, backend, width, height)
+}
+
+/// Render previously captured selections with the existing diagnostic camera
+/// and neutral material. Exact resource identities and draw order are retained.
+/// This is not original shader/camera state or proof of a game-driven frame.
+pub fn render_submission_diagnostic(
+    geometry: &[OwnedWorldGeometry],
+    batches: &[OwnedDrawBatch],
+    backend: &str,
+    width: u32,
+    height: u32,
+) -> Result<(Vec<u8>, serde_json::Value)> {
+    render_selected(geometry, Some(batches), backend, width, height)
+}
+
+#[derive(Debug, serde::Serialize)]
+struct Draw {
+    mesh: usize,
+    first_index: u32,
+    index_count: u32,
+}
+
+fn render_selected(
+    geometry: &[OwnedWorldGeometry],
+    batches: Option<&[OwnedDrawBatch]>,
+    backend: &str,
+    width: u32,
+    height: u32,
+) -> Result<(Vec<u8>, serde_json::Value)> {
     let camera = DiagnosticCamera::fit(geometry, width, height)?;
     let mut total = 0usize;
     for m in geometry.iter().flat_map(|g| &g.meshes) {
@@ -142,10 +172,67 @@ pub fn render_diagnostic(
             }
         }
     }
-    pollster::block_on(render_async(geometry, backend, &camera))
+    let mut draws = Vec::new();
+    if let Some(batches) = batches {
+        if batches.len() > 65_536 {
+            return Err("diagnostic batch limit exceeded".into());
+        }
+        let meshes: Vec<_> = geometry
+            .iter()
+            .flat_map(|g| g.meshes.iter().map(move |m| (g, m)))
+            .collect();
+        for batch in batches {
+            let mut matches = meshes.iter().enumerate().filter(|(_, (g, m))| {
+                g.arena_id == batch.identity.arena_id
+                    && g.arena_sha256 == batch.identity.arena_sha256
+                    && m.dictionary_index == batch.identity.dictionary_index
+                    && m.vertex_sha256 == batch.identity.vertex_sha256
+                    && m.index_sha256 == batch.identity.index_sha256
+            });
+            let (index, (_, mesh)) = matches.next().ok_or("captured mesh identity not found")?;
+            if matches.next().is_some() {
+                return Err("captured mesh identity is ambiguous".into());
+            }
+            if draws.len().saturating_add(batch.draws.len()) > 65_536 {
+                return Err("diagnostic draw limit exceeded".into());
+            }
+            for draw in &batch.draws {
+                if draw.index_count == 0
+                    || !draw.index_count.is_multiple_of(3)
+                    || draw
+                        .first_index
+                        .checked_add(draw.index_count)
+                        .is_none_or(|end| end as usize > mesh.indices.len())
+                {
+                    return Err("captured draw exceeds owned triangle indices".into());
+                }
+                draws.push(Draw {
+                    mesh: index,
+                    first_index: draw.first_index,
+                    index_count: draw.index_count,
+                });
+            }
+        }
+    } else {
+        for (index, mesh) in geometry.iter().flat_map(|g| &g.meshes).enumerate() {
+            for draw in &mesh.draws {
+                draws.push(Draw {
+                    mesh: index,
+                    first_index: draw.first_index,
+                    index_count: draw.index_count,
+                });
+            }
+        }
+    }
+    if draws.is_empty() {
+        return Err("diagnostic selection contains no draws".into());
+    }
+    pollster::block_on(render_async(geometry, &draws, batches, backend, &camera))
 }
 async fn render_async(
     geometry: &[OwnedWorldGeometry],
+    draws: &[Draw],
+    batches: Option<&[OwnedDrawBatch]>,
     backend: &str,
     camera: &DiagnosticCamera,
 ) -> Result<(Vec<u8>, serde_json::Value)> {
@@ -317,16 +404,14 @@ async fn render_async(
             ..Default::default()
         });
         pass.set_pipeline(&pipeline);
-        for (i, m) in geometry.iter().flat_map(|g| &g.meshes).enumerate() {
-            pass.set_vertex_buffer(0, vertices[i].slice(..));
-            pass.set_index_buffer(indices[i].slice(..), wgpu::IndexFormat::Uint16);
-            for draw in &m.draws {
-                pass.draw_indexed(
-                    draw.first_index..draw.first_index + draw.index_count,
-                    0,
-                    0..1,
-                );
-            }
+        for draw in draws {
+            pass.set_vertex_buffer(0, vertices[draw.mesh].slice(..));
+            pass.set_index_buffer(indices[draw.mesh].slice(..), wgpu::IndexFormat::Uint16);
+            pass.draw_indexed(
+                draw.first_index..draw.first_index + draw.index_count,
+                0,
+                0..1,
+            );
         }
     }
     encoder.copy_texture_to_buffer(
@@ -393,7 +478,7 @@ async fn render_async(
         let mut writer = encoder.write_header().map_err(|e| e.to_string())?;
         writer.write_image_data(&rgba).map_err(|e| e.to_string())?;
     }
-    let report = serde_json::json!({"schema_version":1,"status":"native-world-geometry-diagnostic","adapter":info.name,"vendor_id":info.vendor,"device_id":info.device,"driver":info.driver,"driver_info":info.driver_info,"backend":format!("{:?}",info.backend),"width":camera.width,"height":camera.height,"camera":camera,"camera_source":"authored orthographic fit to recovered world positions; Y-up is a diagnostic choice","material_source":"authored opaque neutral material and screen-derivative flat lighting; original material records preserved but not applied","culling":"disabled; original winding/cull state unverified","draw_order":"resource dictionary order, not original game submission","meshes":vertices.len(),"vertices":geometry.iter().flat_map(|g|&g.meshes).map(|m|m.positions.len()).sum::<usize>(),"triangles":geometry.iter().flat_map(|g|&g.meshes).map(|m|m.indices.len()/3).sum::<usize>(),"draws":geometry.iter().flat_map(|g|&g.meshes).map(|m|m.draws.len()).sum::<usize>(),"provenance":provenance,"shader_sha256":sha256(SHADER.as_bytes()),"pixels_different_from_background":changed,"rgba_sha256":sha256(&rgba),"png_sha256":sha256(&png),"game_driven_frame":false,"original_shader_parity":false,"playable":false,"performance_measured":false});
+    let report = serde_json::json!({"schema_version":2,"status":"native-world-geometry-diagnostic","adapter":info.name,"vendor_id":info.vendor,"device_id":info.device,"driver":info.driver,"driver_info":info.driver_info,"backend":format!("{:?}",info.backend),"width":camera.width,"height":camera.height,"camera":camera,"camera_source":"authored orthographic fit to recovered world positions; Y-up is a diagnostic choice","material_source":"authored opaque neutral material and screen-derivative flat lighting; original material records preserved but not applied","culling":"disabled; original winding/cull state unverified","draw_order":if batches.is_some(){"captured batch order; producer provenance supplied by caller"}else{"resource dictionary order, not original game submission"},"meshes":vertices.len(),"vertices":geometry.iter().flat_map(|g|&g.meshes).map(|m|m.positions.len()).sum::<usize>(),"triangles":draws.iter().map(|d|u64::from(d.index_count)/3).sum::<u64>(),"draws":draws.len(),"selected_draws":draws,"captured_batches":batches,"provenance":provenance,"shader_sha256":sha256(SHADER.as_bytes()),"pixels_different_from_background":changed,"rgba_sha256":sha256(&rgba),"png_sha256":sha256(&png),"game_driven_frame":false,"original_shader_parity":false,"playable":false,"performance_measured":false});
     Ok((png, report))
 }
 

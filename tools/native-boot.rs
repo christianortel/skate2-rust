@@ -38,9 +38,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .ok_or("missing imported game root")?,
     )?;
     // Registration alone crosses 1,000 calls; retain a finite diagnostic limit.
-    boot.machine.call_budget = 10_000;
-    // Complete allocator bindings/pools exceed the preserved 100,000-step probe.
-    let instruction_budget = 250_000;
+    boot.machine.call_budget = 100_000;
+    // Parameter registration crosses the frozen 250,000-step checkpoint.
+    // Keep a finite diagnostic budget while running complete constructor batches.
+    let instruction_budget = 1_000_000;
     boot.machine.instruction_budget = instruction_budget;
     let outcome =
         game::dispatch_with_services(&mut boot.machine, boot.loader.entry_point, &mut boot.kernel);
@@ -83,6 +84,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "compiled_lockfile_sha256": skate_import::digest(include_bytes!("../Cargo.lock")),
         "compiled_private_output_sha256": skate_import::digest(include_bytes!("../../../crates/private_output.rs")),
         "runtime_source_sha256": {
+            "native-platform/lib.rs": skate_import::digest(include_bytes!("../../../crates/native-platform/src/lib.rs")),
             "ppc-runtime/lib.rs": skate_import::digest(include_bytes!("../../../crates/ppc-runtime/src/lib.rs")),
             "skate-runtime/lib.rs": skate_import::digest(include_bytes!("../../../crates/skate-runtime/src/lib.rs")),
             "skate-runtime/counted_strings.rs": skate_import::digest(include_bytes!("../../../crates/skate-runtime/src/counted_strings.rs")),

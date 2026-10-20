@@ -481,12 +481,14 @@ impl NativeContentFiles {
         target: u32,
     ) -> Result<u32, Fault> {
         let [handle, status_out, information, length, class, ..] = args;
-        // Position and buffered I/O alignment are the original reached classes.
-        // Size, timestamps, directory enumeration and mutation classes await
-        // their console layout and semantics; do not invent metadata.
+        // The original seek-to-end wrapper requests the console's 56-byte
+        // network-open record. Native metadata comes from the same verified
+        // open handle, never from guessed allocation sizes or timestamps.
+        // Other classes and all metadata mutation remain unsupported.
         let size = match (ordinal, class) {
             (232 | 247, 14) => 8,
             (232, 17) => 4,
+            (232, 34) => 56,
             _ => return Err(unavailable(target)),
         };
         if length != size {
@@ -508,14 +510,47 @@ impl NativeContentFiles {
             iosb(machine, status_out, SUCCESS, 0)?;
             open.state.position = position;
         } else {
-            if class == 14 {
-                machine.memory.write(
+            match class {
+                14 => machine.memory.write(
                     GuestAddr(information),
                     open.state.position.to_be_bytes(),
                     4,
-                )?;
-            } else {
-                machine.memory.store_u32(GuestAddr(information), 0)?;
+                )?,
+                17 => machine.memory.store_u32(GuestAddr(information), 0)?,
+                34 => {
+                    let metadata = match native_platform::file_information(&open.file) {
+                        Ok(metadata) => metadata,
+                        Err(error) if error.kind() == io::ErrorKind::Unsupported => {
+                            return Err(unavailable(target));
+                        }
+                        Err(error) => {
+                            return iosb(machine, status_out, status_for(&error), 0);
+                        }
+                    };
+                    // Windows sharing excludes content changes while this
+                    // handle lives. Check the verified size anyway; future
+                    // platform adapters must preserve this identity contract.
+                    if metadata.end_of_file != open.state.bytes {
+                        return iosb(machine, status_out, FILE_CORRUPT, 0);
+                    }
+                    let mut bytes = [0_u8; 56];
+                    for (index, value) in [
+                        metadata.creation_time,
+                        metadata.last_access_time,
+                        metadata.last_write_time,
+                        metadata.change_time,
+                        metadata.allocation_size,
+                        metadata.end_of_file,
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        bytes[index * 8..index * 8 + 8].copy_from_slice(&value.to_be_bytes());
+                    }
+                    bytes[48..52].copy_from_slice(&metadata.attributes.to_be_bytes());
+                    machine.memory.write(GuestAddr(information), bytes, 4)?;
+                }
+                _ => unreachable!("information class validated before output"),
             }
             iosb(machine, status_out, SUCCESS, size)?;
         }
@@ -726,6 +761,172 @@ pub(crate) mod tests {
         assert_eq!(f.files.close(h), INVALID_HANDLE);
         assert_eq!(f.read(h, 1, None), INVALID_HANDLE);
         assert_eq!(fs::read(f.root.join("data/Packet.BIN")).unwrap(), CONTENT);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn network_information_uses_real_handle_metadata_and_preserves_file_position() {
+        let mut f = Fixture::new();
+        let h = f.open();
+        assert_eq!(f.read(h, 8, None), SUCCESS);
+        let expected = native_platform::file_information(&f.files.handles[0].file).unwrap();
+        let before = f.files.snapshot();
+        // Four-byte alignment is the console ABI, even though host Windows
+        // uses eight-byte structure alignment. No host struct is cast to guest.
+        assert_eq!(
+            f.files
+                .service(
+                    &mut f.machine,
+                    232,
+                    [h, 0x1010, 0x1204, 56, 34, 0, 0, 0],
+                    TARGET,
+                )
+                .unwrap(),
+            SUCCESS
+        );
+        let output = f.machine.memory.read::<64>(GuestAddr(0x1200), 1).unwrap();
+        assert_eq!(&output[..4], &[0xa5; 4]);
+        assert_eq!(&output[60..], &[0xa5; 4]);
+        let values: Vec<u64> = output[4..52]
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|value| u64::from_be_bytes(*value))
+            .collect();
+        assert_eq!(
+            values,
+            [
+                expected.creation_time,
+                expected.last_access_time,
+                expected.last_write_time,
+                expected.change_time,
+                expected.allocation_size,
+                CONTENT.len() as u64,
+            ]
+        );
+        assert_eq!(&output[52..56], &expected.attributes.to_be_bytes());
+        assert_eq!(&output[56..60], &[0; 4]); // Reserved field only.
+        assert_eq!(
+            f.machine.memory.read::<8>(GuestAddr(0x1010), 4).unwrap(),
+            [0, 0, 0, 0, 0, 0, 0, 56]
+        );
+        assert_eq!(f.files.snapshot(), before);
+        assert_eq!(f.read(h, 6, None), SUCCESS);
+        assert_eq!(
+            f.machine.memory.read::<6>(GuestAddr(0x1300), 1).unwrap(),
+            *b" title"
+        );
+    }
+
+    #[test]
+    fn network_information_invalid_ranges_classes_and_handles_never_publish_metadata() {
+        let mut f = Fixture::new();
+        let h = f.open();
+        let before = f.files.snapshot();
+        let memory = f.machine.memory.read::<4096>(GuestAddr(0x1000), 1).unwrap();
+        for (ordinal, status, output, length, class) in [
+            (232, 0x1010, 0x1200, 55, 34),
+            (232, 0x1010, 0x1200, 57, 34),
+            (232, 0x1010, 0x1201, 56, 34),
+            (232, 0x1010, 0x1fd0, 56, 34),
+            (232, 0x1011, 0x1200, 56, 34),
+            (232, 0x3000, 0x1200, 56, 34),
+            (232, 0x1010, 0x1014, 56, 34),
+            (247, 0x1010, 0x1200, 56, 34),
+            (232, 0x1010, 0x1200, 56, 35),
+        ] {
+            assert!(
+                f.files
+                    .service(
+                        &mut f.machine,
+                        ordinal,
+                        [h, status, output, length, class, 0, 0, 0],
+                        TARGET,
+                    )
+                    .is_err()
+            );
+            assert_eq!(f.files.snapshot(), before);
+            assert_eq!(
+                f.machine.memory.read::<4096>(GuestAddr(0x1000), 1).unwrap(),
+                memory
+            );
+        }
+        assert_eq!(f.files.close(h), SUCCESS);
+        assert_eq!(
+            f.files
+                .service(
+                    &mut f.machine,
+                    232,
+                    [h, 0x1010, 0x1200, 56, 34, 0, 0, 0],
+                    TARGET,
+                )
+                .unwrap(),
+            INVALID_HANDLE
+        );
+        assert_eq!(
+            f.machine.memory.read::<56>(GuestAddr(0x1200), 4).unwrap(),
+            [0xa5; 56]
+        );
+        assert_eq!(
+            f.machine.memory.load_u32(GuestAddr(0x1010)).unwrap(),
+            INVALID_HANDLE
+        );
+        assert_eq!(f.machine.memory.load_u32(GuestAddr(0x1014)).unwrap(), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn network_information_rejects_size_drift_before_metadata_output() {
+        let mut f = Fixture::new();
+        let h = f.open();
+        // Windows excludes writes/replacement on the live verified handle.
+        // Inject only a stale expected length to test the identity guard.
+        f.files.handles[0].state.bytes += 1;
+        let before = f.files.snapshot();
+        assert_eq!(
+            f.files
+                .service(
+                    &mut f.machine,
+                    232,
+                    [h, 0x1010, 0x1200, 56, 34, 0, 0, 0],
+                    TARGET,
+                )
+                .unwrap(),
+            FILE_CORRUPT
+        );
+        assert_eq!(f.files.snapshot(), before);
+        assert_eq!(
+            f.machine.memory.read::<56>(GuestAddr(0x1200), 4).unwrap(),
+            [0xa5; 56]
+        );
+        assert_eq!(
+            f.machine.memory.load_u32(GuestAddr(0x1010)).unwrap(),
+            FILE_CORRUPT
+        );
+        assert_eq!(f.machine.memory.load_u32(GuestAddr(0x1014)).unwrap(), 0);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn network_information_is_explicitly_unavailable_without_native_adapter() {
+        let mut f = Fixture::new();
+        let h = f.open();
+        let before = f.files.snapshot();
+        let memory = f.machine.memory.read::<4096>(GuestAddr(0x1000), 1).unwrap();
+        assert_eq!(
+            f.files.service(
+                &mut f.machine,
+                232,
+                [h, 0x1010, 0x1200, 56, 34, 0, 0, 0],
+                TARGET,
+            ),
+            Err(unavailable(TARGET))
+        );
+        assert_eq!(f.files.snapshot(), before);
+        assert_eq!(
+            f.machine.memory.read::<4096>(GuestAddr(0x1000), 1).unwrap(),
+            memory
+        );
     }
 
     #[test]

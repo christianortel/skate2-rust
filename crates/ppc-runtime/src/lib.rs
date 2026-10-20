@@ -536,6 +536,20 @@ impl Machine {
         } | ((self.ctx.xer >> 31) & 1);
         self.set_cr_field(field, value);
     }
+    /// Explicit L=1 comparison uses all 64 bits, unlike implicit record forms.
+    pub fn compare_doubleword(&mut self, field: usize, a: u64, b: u64, signed: bool) {
+        let order = if signed {
+            (a as i64).cmp(&(b as i64))
+        } else {
+            a.cmp(&b)
+        };
+        let value = match order {
+            std::cmp::Ordering::Less => 8,
+            std::cmp::Ordering::Greater => 4,
+            std::cmp::Ordering::Equal => 2,
+        } | ((self.ctx.xer >> 31) & 1);
+        self.set_cr_field(field, value);
+    }
     /// Merge the two architectural CR0 classifications without selecting MSR.SF.
     /// Only differing bits become unknown. For example, a nonzero pointer can
     /// establish EQ=0 while its LT/GT bits remain unknown. Future consumers of

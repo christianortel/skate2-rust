@@ -504,13 +504,24 @@ pub fn emit_with_options(
                     "let ea = m.ea({a},{}); m.memory.store_u64(ea,m.ctx.gpr[{d}])?; m.ctx.gpr[{a}] = u64::from(ea.0);",
                     imm & !3
                 ),
-                10 | 11 if w & 0x0060_0000 == 0 => {
+                10 | 11 if w & 0x0040_0000 == 0 => {
                     let field = (w >> 23) & 7;
                     let signed = w >> 26 == 11;
-                    let operand = if signed { imm as u32 } else { w & 0xffff };
-                    format!(
-                        "m.compare_word({field},m.ctx.gpr[{a}] as u32,0x{operand:08x},{signed});"
-                    )
+                    if w & 0x0020_0000 != 0 {
+                        let operand = if signed {
+                            imm as u64
+                        } else {
+                            u64::from(w & 0xffff)
+                        };
+                        format!(
+                            "m.compare_doubleword({field},m.ctx.gpr[{a}],0x{operand:016x},{signed});"
+                        )
+                    } else {
+                        let operand = if signed { imm as u32 } else { w & 0xffff };
+                        format!(
+                            "m.compare_word({field},m.ctx.gpr[{a}] as u32,0x{operand:08x},{signed});"
+                        )
+                    }
                 }
                 24..=26 => {
                     let op = if w >> 26 == 26 { "^" } else { "|" };
@@ -690,11 +701,21 @@ pub fn emit_with_options(
                 31 if xo == 26 && w & 1 == 0 && b == 0 => {
                     format!("m.ctx.gpr[{a}] = u64::from((m.ctx.gpr[{d}] as u32).leading_zeros());")
                 }
-                31 if (xo == 0 || xo == 32) && w & 0x0060_0001 == 0 => format!(
-                    "m.compare_word({},m.ctx.gpr[{a}] as u32,m.ctx.gpr[{b}] as u32,{});",
-                    (w >> 23) & 7,
-                    xo == 0
-                ),
+                31 if (xo == 0 || xo == 32) && w & 0x0040_0001 == 0 => {
+                    if w & 0x0020_0000 != 0 {
+                        format!(
+                            "m.compare_doubleword({},m.ctx.gpr[{a}],m.ctx.gpr[{b}],{});",
+                            (w >> 23) & 7,
+                            xo == 0
+                        )
+                    } else {
+                        format!(
+                            "m.compare_word({},m.ctx.gpr[{a}] as u32,m.ctx.gpr[{b}] as u32,{});",
+                            (w >> 23) & 7,
+                            xo == 0
+                        )
+                    }
+                }
                 31 if xo == 339 && w & 1 == 0 => {
                     let spr = ((w >> 16) & 31) | ((w >> 6) & 0x3e0);
                     match spr {

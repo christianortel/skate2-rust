@@ -804,23 +804,23 @@ fn main() {
         (
             0x80000,
             &[
-                0x38600007, 0x90640000, 0x2c230000, 0x38600063, 0x90640000, 0x4e800020,
+                0x38600007, 0x90640000, 0x7c6323d2, 0x38600063, 0x90640000, 0x4e800020,
             ],
         ),
         (0x80040, &[0x7ca322d2, 0x38a00063, 0x4e800020]), // unsupported DIVD
         (
             0x80100,
             &[
-                0x2c030000, 0x4182000c, 0x2c230000, 0x38a00063, 0x38a00007, 0x4e800020,
+                0x2c030000, 0x4182000c, 0x7c6323d2, 0x38a00063, 0x38a00007, 0x4e800020,
             ],
         ),
         (
             0x80140,
             &[
-                0x38a00000, 0x38a50001, 0x2c050003, 0x4180fff8, 0x48000008, 0x2c230000, 0x4e800020,
+                0x38a00000, 0x38a50001, 0x2c050003, 0x4180fff8, 0x48000008, 0x7c6323d2, 0x4e800020,
             ],
         ),
-        (0x80200, &[0x4e800420, 0x2c230000, 0x38a00009, 0x4e800020]),
+        (0x80200, &[0x4e800420, 0x7c6323d2, 0x38a00009, 0x4e800020]),
         (0x80300, &[0x42000005, 0x38a00063, 0x4e800020]), // unsupported linked conditional
         (0x80400, &[0x7ca102a6, 0x38a00063, 0x4e800020]), // unsupported MFSPR XER
     ];
@@ -1089,4 +1089,56 @@ fn main() {
         emitter::emit(&image, 0xf0000, &functions).expect("strict RLDICL fixtures translate");
     source.push_str(&metadata);
     std::fs::write(out.join("rldicl.rs"), source).expect("write RLDICL fixture");
+
+    let mut image = Vec::new();
+    let mut functions = Vec::new();
+    let mut metadata = String::from(
+        "pub type CompareCase = (bool,usize,usize,Option<usize>,u16,u32);\n\
+         pub const CASES: &[CompareCase] = &[\n",
+    );
+    for field in 0..8_u32 {
+        for signed in [false, true] {
+            for a in [0, 7, 31] {
+                for immediate in [0, 1, 0x7fff, 0x8000, 0xfffe, 0xffff] {
+                    let address = 0x100000 + image.len() as u32;
+                    let word = ((if signed { 11_u32 } else { 10 }) << 26)
+                        | (field << 23)
+                        | (1 << 21)
+                        | (a << 16)
+                        | immediate;
+                    image.extend_from_slice(&word.to_be_bytes());
+                    image.extend_from_slice(&0x4e800020_u32.to_be_bytes());
+                    functions.push(emitter::Function {
+                        address,
+                        instructions: 2,
+                    });
+                    metadata.push_str(&format!(
+                        "({signed},{field},{a},None,{immediate},{address}),\n"
+                    ));
+                }
+            }
+            for (a, b) in [(0, 0), (0, 31), (31, 0), (7, 7), (3, 4)] {
+                let address = 0x100000 + image.len() as u32;
+                let word = (31_u32 << 26)
+                    | (field << 23)
+                    | (1 << 21)
+                    | (a << 16)
+                    | (b << 11)
+                    | if signed { 0 } else { 32 << 1 };
+                image.extend_from_slice(&word.to_be_bytes());
+                image.extend_from_slice(&0x4e800020_u32.to_be_bytes());
+                functions.push(emitter::Function {
+                    address,
+                    instructions: 2,
+                });
+                metadata.push_str(&format!("({signed},{field},{a},Some({b}),0,{address}),\n"));
+            }
+        }
+    }
+    metadata.push_str("];\n");
+    let mut source = emitter::emit(&image, 0x100000, &functions)
+        .expect("strict doubleword compare family translates");
+    source.push_str(&metadata);
+    std::fs::write(out.join("compare_doubleword.rs"), source)
+        .expect("write doubleword compare fixture");
 }

@@ -125,11 +125,11 @@ fn fault_inventory_is_exact_and_budget_exhaustion_still_takes_precedence() {
     assert_eq!(
         compiled::UNTRANSLATED_INSTRUCTIONS,
         &[
-            (0x80008, 0x2c230000),
+            (0x80008, 0x7c6323d2),
             (0x80040, 0x7ca322d2),
-            (0x80108, 0x2c230000),
-            (0x80154, 0x2c230000),
-            (0x80204, 0x2c230000),
+            (0x80108, 0x7c6323d2),
+            (0x80154, 0x7c6323d2),
+            (0x80204, 0x7c6323d2),
             (0x80300, 0x42000005),
             (0x80400, 0x7ca102a6),
         ]
@@ -158,7 +158,8 @@ fn emit(words: &[u32], options: &EmitOptions<'_>) -> Result<String, String> {
 
 #[test]
 fn strict_default_and_structural_guards_are_unchanged() {
-    let words = [0x2c230000, 0x4e800020];
+    // DIVD remains unsupported; CMPDI is now part of the verified compare family.
+    let words = [0x7c6323d2, 0x4e800020];
     assert!(
         emit(&words, &EmitOptions::default())
             .unwrap_err()
@@ -193,7 +194,7 @@ fn strict_default_and_structural_guards_are_unchanged() {
     };
     assert!(emit(&words, &enabled).is_ok());
     assert!(
-        emit(&[0x4e800020, 0x2c230000], &enabled)
+        emit(&[0x4e800020, 0x7c6323d2], &enabled)
             .unwrap_err()
             .contains("after terminator")
     );

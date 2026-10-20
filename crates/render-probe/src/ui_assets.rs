@@ -245,7 +245,7 @@ pub fn parse_rx2(bytes: &[u8]) -> Result<Vec<Texture>> {
     Ok(result)
 }
 
-fn tiled_address(x: usize, y: usize, width: usize, log_bytes: usize) -> usize {
+pub(crate) fn tiled_address(x: usize, y: usize, width: usize, log_bytes: usize) -> usize {
     let macro_part = ((x >> 5) + (y >> 5) * width.div_ceil(32)) << (log_bytes + 7);
     let micro = ((x & 7) + ((y & 14) << 2)) << log_bytes;
     let offset = macro_part + ((micro & !15) << 1) + (micro & 15) + ((y & 1) << 4);
@@ -268,7 +268,7 @@ fn color565(v: u16) -> [u8; 4] {
     ]
 }
 /// Base mip only. Endian handling follows the encoded fetch mode, not format guesses.
-fn decode_texture(
+pub(crate) fn decode_texture(
     data: &[u8],
     width: u32,
     height: u32,
