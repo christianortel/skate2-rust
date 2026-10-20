@@ -1163,6 +1163,30 @@ pub fn fsel_nonnegative(value: f64) -> bool {
     magnitude == 0 || (bits >> 63 == 0 && magnitude <= 0x7ff0_0000_0000_0000)
 }
 
+/// VUPKD3D128 NORMSHORT2/4 produces biased floating-point *bits*, not
+/// numerically normalized floats. The minimum signed halfword denotes the
+/// canonical quiet NaN. Source bytes and output lanes use guest memory order.
+/// This pure vector operation leaves scalar floating status untouched.
+pub fn unpack_normalized_shorts(source: [u8; 16], four: bool) -> [u8; 16] {
+    let count = if four { 4 } else { 2 };
+    let start = 16 - count * 2;
+    let mut result = [0_u8; 16];
+    if !four {
+        result[12..16].copy_from_slice(&0x3f80_0000_u32.to_be_bytes());
+    }
+    for lane in 0..count {
+        let offset = start + lane * 2;
+        let value = i16::from_be_bytes([source[offset], source[offset + 1]]);
+        let bits = if value == i16::MIN {
+            0x7fc0_0000
+        } else {
+            (0x4040_0000_i32 + i32::from(value)) as u32
+        };
+        result[lane * 4..lane * 4 + 4].copy_from_slice(&bits.to_be_bytes());
+    }
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

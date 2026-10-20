@@ -505,6 +505,7 @@ mod tests {
         b[512..516].copy_from_slice(&[0, 31, 0xf8, 0]);
         OwnedResource {
             id: 7,
+            stream_header_word: 0x0500_0000,
             record_offset: 0,
             stored_bytes: 640,
             header_bytes: 512,

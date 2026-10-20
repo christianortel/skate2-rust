@@ -1141,4 +1141,63 @@ fn main() {
     source.push_str(&metadata);
     std::fs::write(out.join("compare_doubleword.rs"), source)
         .expect("write doubleword compare fixture");
+
+    let mut image = Vec::new();
+    let mut functions = Vec::new();
+    let mut metadata = String::from("pub const PERMUTATIONS: &[(u32,usize,usize,u8)] = &[\n");
+    let mut permutations = Vec::new();
+    for immediate in 0..256_u32 {
+        permutations.push((immediate & 127, (immediate * 37 + 11) & 127, immediate));
+    }
+    for register in 0..128_u32 {
+        permutations.push((register, register, (register * 17 + 3) & 255));
+    }
+    for (destination, source, immediate) in permutations {
+        let address = 0x110000 + image.len() as u32;
+        let word = (6_u32 << 26)
+            | ((destination & 31) << 21)
+            | ((immediate & 31) << 16)
+            | ((source & 31) << 11)
+            | ((immediate >> 5) << 6)
+            | ((destination >> 5) << 2)
+            | (source >> 5)
+            | 0x210;
+        image.extend_from_slice(&word.to_be_bytes());
+        image.extend_from_slice(&0x4e800020_u32.to_be_bytes());
+        functions.push(emitter::Function {
+            address,
+            instructions: 2,
+        });
+        metadata.push_str(&format!(
+            "({address},{destination},{source},{immediate}),\n"
+        ));
+    }
+    metadata.push_str("];\npub const UNPACKS: &[(u32,usize,usize,bool)] = &[\n");
+    for destination in 0..128_u32 {
+        for source in [destination, (destination * 37 + 11) & 127] {
+            for four in [false, true] {
+                let address = 0x110000 + image.len() as u32;
+                let word = (6_u32 << 26)
+                    | ((destination & 31) << 21)
+                    | ((if four { 16 } else { 4 }) << 16)
+                    | ((source & 31) << 11)
+                    | ((destination >> 5) << 2)
+                    | (source >> 5)
+                    | 0x7f0;
+                image.extend_from_slice(&word.to_be_bytes());
+                image.extend_from_slice(&0x4e800020_u32.to_be_bytes());
+                functions.push(emitter::Function {
+                    address,
+                    instructions: 2,
+                });
+                metadata.push_str(&format!("({address},{destination},{source},{four}),\n"));
+            }
+        }
+    }
+    metadata.push_str("];\n");
+    let mut source = emitter::emit(&image, 0x110000, &functions)
+        .expect("strict vector permutation and packed-short fixtures translate");
+    source.push_str(&metadata);
+    std::fs::write(out.join("vector_permute_unpack.rs"), source)
+        .expect("write vector permutation and unpack fixtures");
 }

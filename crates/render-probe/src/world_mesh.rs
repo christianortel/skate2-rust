@@ -572,6 +572,7 @@ mod tests {
         b[2084..2090].copy_from_slice(&[0, 0, 0, 1, 0, 2]);
         OwnedResource {
             id: 1,
+            stream_header_word: 0x0500_0000,
             record_offset: 0,
             stored_bytes: 0,
             header_bytes: 2048,
@@ -671,6 +672,7 @@ mod tests {
         for n in 0..full.arena.len() {
             let r = OwnedResource {
                 id: 1,
+                stream_header_word: 0x0500_0000,
                 record_offset: 0,
                 stored_bytes: 0,
                 header_bytes: 2048,

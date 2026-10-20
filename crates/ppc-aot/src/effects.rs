@@ -29,6 +29,8 @@ pub fn gprs(word: u32) -> Option<(u32, u32)> {
         4 if (word & 0x7ff == 780 && b == 0) || word & 0x7ff == 1024 => (0, 0),
         6 if word & 0x7f0 == 0x730 && a < 4 => (0, 0),
         6 if word & 0xfff3 == 0x770 => (0, 0),
+        6 if word & 0x630 == 0x210 => (0, 0),
+        6 if word & 0x7f0 == 0x7f0 && matches!(a, 4 | 16) => (0, 0),
         31 => match (word >> 1) & 1023 {
             8 | 10 | 136 | 138 | 233 | 235 | 459 | 491 | 266 | 40 => (ra | rb, rd),
             954 | 986 | 824 | 26 => (rd, ra),

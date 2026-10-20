@@ -25,6 +25,9 @@ fn zero(input: &[u8], offset: usize, count: usize) -> Result<()> {
 #[derive(Debug)]
 pub struct OwnedResource {
     pub id: u64,
+    /// Exact observed SFIL word at byte 28; its runtime flag meaning remains
+    /// unresolved. Both admitted values use the verified two-block layout.
+    pub stream_header_word: u32,
     pub record_offset: usize,
     pub stored_bytes: usize,
     pub header_bytes: usize,
@@ -47,8 +50,9 @@ fn block(input: &[u8], original: usize, compressed: usize, flag: usize) -> Resul
     Ok(decoded)
 }
 
-/// Recover the observed two-block Xbox arena records into independently owned
-/// buffers. This does not relocate guest pointers or make the resource a mesh.
+/// Recover observed SFIL v3 two-block arena records (header words 04000000 and
+/// 05000000) into owned buffers. The header word is retained without inferring
+/// streaming/simulation policy. No guest pointers or typed objects are created.
 pub fn recover_sfil(input: &[u8]) -> Result<Vec<OwnedResource>> {
     if input.len() > MAX_DECODED || bytes(input, 0, 4)? != b"SFIL" {
         return Err("expected bounded SFIL stream".into());
@@ -58,7 +62,7 @@ pub fn recover_sfil(input: &[u8]) -> Result<Vec<OwnedResource>> {
         || word(input, 16)? != 128
         || word(input, 20)? != 1
         || word(input, 24)? != 2
-        || word(input, 28)? != 0x0500_0000
+        || !matches!(word(input, 28)?, 0x0400_0000 | 0x0500_0000)
     {
         return Err("unsupported SFIL header/version/platform layout".into());
     }
@@ -122,6 +126,7 @@ pub fn recover_sfil(input: &[u8]) -> Result<Vec<OwnedResource>> {
         arena.extend_from_slice(&storage);
         resources.push(OwnedResource {
             id,
+            stream_header_word: word(input, 28)? as u32,
             record_offset: cursor,
             stored_bytes: stored,
             header_bytes: header_size,
@@ -147,6 +152,7 @@ pub struct ObjectIdentity {
 #[derive(Debug, Serialize)]
 pub struct ResourceSummary {
     pub id: String,
+    pub stream_header_word: u32,
     pub record_offset: usize,
     pub stored_bytes: usize,
     pub header_bytes: usize,
@@ -243,6 +249,7 @@ pub fn summarize(resource: &OwnedResource) -> Result<ResourceSummary> {
     }
     Ok(ResourceSummary {
         id: format!("{:016x}", resource.id),
+        stream_header_word: resource.stream_header_word,
         record_offset: resource.record_offset,
         stored_bytes: resource.stored_bytes,
         header_bytes: resource.header_bytes,
@@ -316,13 +323,17 @@ mod tests {
     fn independently_compressed_blocks_restore_owned_exact_bytes() {
         for h in [false, true] {
             for s in [false, true] {
-                let (mut input, want) = fixture(h, s);
-                let result = recover_sfil(&input).unwrap();
-                assert_eq!(result.len(), 1);
-                assert_eq!(result[0].arena, want);
-                assert_eq!(result[0].id, 7);
-                input.fill(0);
-                assert_eq!(result[0].arena, want);
+                for header_word in [0x0400_0000, 0x0500_0000] {
+                    let (mut input, want) = fixture(h, s);
+                    set(&mut input, 28, header_word);
+                    let result = recover_sfil(&input).unwrap();
+                    assert_eq!(result.len(), 1);
+                    assert_eq!(result[0].arena, want);
+                    assert_eq!(result[0].id, 7);
+                    assert_eq!(result[0].stream_header_word, header_word);
+                    input.fill(0);
+                    assert_eq!(result[0].arena, want);
+                }
             }
         }
     }
@@ -333,6 +344,10 @@ mod tests {
             (4, 4),
             (16, 64),
             (24, 3),
+            (28, 0),
+            (28, 0x0600_0000),
+            (28, 0x0400_0001),
+            (28, 0x0500_0001),
             (140, 64),
             (144, 128),
             (136, 1),
@@ -383,6 +398,7 @@ mod tests {
         arena[228..236].copy_from_slice(b"fixture\0");
         OwnedResource {
             id: 7,
+            stream_header_word: 0x0500_0000,
             record_offset: 128,
             stored_bytes: 0,
             header_bytes: 256,

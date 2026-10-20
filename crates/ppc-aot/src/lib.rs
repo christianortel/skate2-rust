@@ -923,6 +923,22 @@ pub fn emit_with_options(
                         "let word = ({immediate}_i32).to_be_bytes(); m.ctx.vr[{destination}] = std::array::from_fn(|i| word[i % 4]);"
                     )
                 }
+                6 if w & 0x630 == 0x210 => {
+                    let destination = d | (((w >> 2) & 3) as usize * 32);
+                    let source = b | ((w & 3) as usize * 32);
+                    let permutation = a | (((w >> 6) & 7) as usize * 32);
+                    format!(
+                        "let source = m.ctx.vr[{source}]; m.ctx.vr[{destination}] = std::array::from_fn(|i| {{ let lane = ({permutation}_usize >> (6 - (i / 4) * 2)) & 3; source[lane * 4 + i % 4] }});"
+                    )
+                }
+                6 if w & 0x7f0 == 0x7f0 && matches!(a, 4 | 16) => {
+                    let destination = d | (((w >> 2) & 3) as usize * 32);
+                    let source = b | ((w & 3) as usize * 32);
+                    let four = a == 16;
+                    format!(
+                        "m.ctx.vr[{destination}] = ppc_runtime::unpack_normalized_shorts(m.ctx.vr[{source}],{four});"
+                    )
+                }
                 _ => return Err(InstructionError::Unsupported),
                 })
             })();
