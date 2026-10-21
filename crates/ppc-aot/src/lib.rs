@@ -884,6 +884,29 @@ pub fn emit_with_options(
                 4 if w & 0x7ff == 1024 => format!(
                     "for lane in 0..16 {{ m.ctx.vr[{d}][lane] = m.ctx.vr[{a}][lane].wrapping_sub(m.ctx.vr[{b}][lane]); }}"
                 ),
+                4 if w & 0x7ff == 0x4c => format!(
+                    "let left = m.ctx.vr[{a}]; let right = m.ctx.vr[{b}]; m.ctx.vr[{d}] = std::array::from_fn(|i| {{ let source = (i / 4) * 2 + i % 2; if i % 4 < 2 {{ left[source] }} else {{ right[source] }} }});"
+                ),
+                4 if w & 0x7ff == 0x380 => format!(
+                    "m.ctx.vr[{d}] = ppc_runtime::bounded_vector_add_signed_words(m.ctx.vr[{a}],m.ctx.vr[{b}])?;"
+                ),
+                4 if matches!(w & 63, 46 | 47) => {
+                    let c = ((w >> 6) & 31) as usize;
+                    let subtract = w & 63 == 47;
+                    format!(
+                        "m.ctx.vr[{d}] = ppc_runtime::vector_fp::fused(m.ctx.vr[{a}],m.ctx.vr[{c}],m.ctx.vr[{b}],{subtract})?;"
+                    )
+                }
+                5 if matches!(w & 0x3d0, 0x90 | 0x1d0 | 0x2d0) => {
+                    let destination = d | (((w >> 2) & 3) as usize * 32);
+                    let left = a | (((w >> 5) & 1) as usize * 32) | (((w >> 10) & 1) as usize * 64);
+                    let right = b | ((w & 3) as usize * 32);
+                    match w & 0x3d0 {
+                        0x90 => format!("m.ctx.vr[{destination}] = ppc_runtime::vector_fp::multiply(m.ctx.vr[{left}],m.ctx.vr[{right}])?;"),
+                        0x1d0 => format!("m.ctx.vr[{destination}] = ppc_runtime::vector_fp::sparse_dot(m.ctx.vr[{left}],m.ctx.vr[{right}])?;"),
+                        _ => format!("let left = m.ctx.vr[{left}]; let right = m.ctx.vr[{right}]; m.ctx.vr[{destination}] = std::array::from_fn(|i| left[i] | right[i]);"),
+                    }
+                }
                 31 if xo == 6 && w & 1 == 0 => format!(
                     "let shift = (m.indexed_ea({a},{b}).0 & 15) as u8; for lane in 0..16 {{ m.ctx.vr[{d}][lane] = shift + lane as u8; }}"
                 ),
@@ -903,6 +926,10 @@ pub fn emit_with_options(
                     let v = d | (((w >> 2) & 3) as usize * 32);
                     format!("m.ctx.vr[{v}] = m.memory.load_vector_left(m.indexed_ea({a},{b}))?;")
                 }
+                4 if w & 0x7f3 == 0x443 => {
+                    let v = d | (((w >> 2) & 3) as usize * 32);
+                    format!("m.ctx.vr[{v}] = m.memory.load_vector_right(m.indexed_ea({a},{b}))?;")
+                }
                 6 if w & 0x7f0 == 0x730 && a < 4 => {
                     let destination = d | (((w >> 2) & 3) as usize * 32);
                     let source = b | ((w & 3) as usize * 32);
@@ -915,6 +942,15 @@ pub fn emit_with_options(
                     format!(
                         "let source = m.ctx.vr[{source}]; m.ctx.vr[{destination}] = std::array::from_fn(|i| source[{index}]);"
                     )
+                }
+                6 if w & 0x7f0 == 0x2b0 || (w & 0x7f0 == 0x670 && a == 0) => {
+                    let destination = d | (((w >> 2) & 3) as usize * 32);
+                    let source = b | ((w & 3) as usize * 32);
+                    if w & 0x7f0 == 0x2b0 {
+                        format!("m.ctx.vr[{destination}] = ppc_runtime::vector_fp::signed_fixed(m.ctx.vr[{source}],{a})?;")
+                    } else {
+                        format!("m.ctx.vr[{destination}] = ppc_runtime::vector_fp::reciprocal_sqrt_estimate(m.ctx.vr[{source}])?;")
+                    }
                 }
                 6 if w & 0xfff3 == 0x770 => {
                     let destination = d | (((w >> 2) & 3) as usize * 32);
@@ -1025,7 +1061,7 @@ mod tests {
         for word in [
             0x1be4ff35_u32,
             0x1bffff35,
-            0x13e04c47,
+            0x13e04e47, // LVRXL128 remains unimplemented; LVRX128 is now verified.
             0x13e04e07,
             0x7924000f,
             0x7ce349d3,

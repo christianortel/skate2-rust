@@ -86,6 +86,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "runtime_source_sha256": {
             "native-platform/lib.rs": skate_import::digest(include_bytes!("../../../crates/native-platform/src/lib.rs")),
             "ppc-runtime/lib.rs": skate_import::digest(include_bytes!("../../../crates/ppc-runtime/src/lib.rs")),
+            "ppc-runtime/vector_fp.rs": skate_import::digest(include_bytes!("../../../crates/ppc-runtime/src/vector_fp.rs")),
             "skate-runtime/lib.rs": skate_import::digest(include_bytes!("../../../crates/skate-runtime/src/lib.rs")),
             "skate-runtime/counted_strings.rs": skate_import::digest(include_bytes!("../../../crates/skate-runtime/src/counted_strings.rs")),
             "skate-runtime/content_files.rs": skate_import::digest(include_bytes!("../../../crates/skate-runtime/src/content_files.rs")),

@@ -995,3 +995,23 @@
 82ceaa88 17
 82ceaad0 17
 82ceab18 17
+
+# Checkpoint47: verified normalization helper and original callbacks775..791.
+82ceab60 13
+82ceab98 8
+82ceabb8 8
+82ceabd8 8
+82ceabf8 8
+82ceac18 8
+82ceac38 16
+82ceac78 16
+82ceacb8 17
+82cead00 17
+82cead48 17
+82cead90 10
+82ceadb8 10
+82ceade0 5
+82ceadf8 22
+82ceae50 22
+82ceaea8 22
+82650920 63

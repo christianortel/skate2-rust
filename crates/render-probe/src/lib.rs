@@ -11,6 +11,7 @@ pub mod ui_script;
 pub mod ui_text;
 #[cfg(feature = "gpu")]
 pub mod world_gpu;
+pub mod world_material;
 pub mod world_mesh;
 pub mod world_stream;
 pub mod world_submission;

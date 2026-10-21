@@ -2,6 +2,8 @@
 //! This is not a CPU interpreter and does not implement a complete Xenon CPU.
 #![forbid(unsafe_code)]
 
+pub mod vector_fp;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GuestAddr(pub u32);
 
@@ -202,6 +204,18 @@ impl GuestMemory {
         let (region, offset) = self.locate(address, length, 1)?;
         let mut value = [0; 16];
         value[..length].copy_from_slice(&self.regions[region].bytes[offset..offset + length]);
+        Ok(value)
+    }
+    /// Load the aligned prefix ending immediately before the effective address
+    /// into the rightmost vector bytes. An aligned address loads no memory.
+    pub fn load_vector_right(&self, address: GuestAddr) -> Result<[u8; 16], Fault> {
+        let length = (address.0 & 15) as usize;
+        let mut value = [0; 16];
+        if length != 0 {
+            let (region, offset) = self.locate(GuestAddr(address.0 & !15), length, 1)?;
+            value[16 - length..]
+                .copy_from_slice(&self.regions[region].bytes[offset..offset + length]);
+        }
         Ok(value)
     }
     pub fn store_u32(&mut self, address: GuestAddr, value: u32) -> Result<(), Fault> {
@@ -1185,6 +1199,23 @@ pub fn unpack_normalized_shorts(source: [u8; 16], four: bool) -> [u8; 16] {
         result[lane * 4..lane * 4 + 4].copy_from_slice(&bits.to_be_bytes());
     }
     result
+}
+
+/// VADDSWS only when every signed sum fits: VSCR[SAT] is then unchanged.
+/// Saturating cases require unimplemented vector status and fault before any
+/// destination write, rather than returning clamped data with invented status.
+pub fn bounded_vector_add_signed_words(a: [u8; 16], b: [u8; 16]) -> Result<[u8; 16], Fault> {
+    let mut result = [0; 16];
+    for lane in 0..4 {
+        let start = lane * 4;
+        let left = i32::from_be_bytes(a[start..start + 4].try_into().unwrap());
+        let right = i32::from_be_bytes(b[start..start + 4].try_into().unwrap());
+        let sum = left
+            .checked_add(right)
+            .ok_or(Fault::UnsupportedIntegerState)?;
+        result[start..start + 4].copy_from_slice(&sum.to_be_bytes());
+    }
+    Ok(result)
 }
 
 #[cfg(test)]

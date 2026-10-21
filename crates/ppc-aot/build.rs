@@ -1200,4 +1200,110 @@ fn main() {
     source.push_str(&metadata);
     std::fs::write(out.join("vector_permute_unpack.rs"), source)
         .expect("write vector permutation and unpack fixtures");
+
+    let mut image = Vec::new();
+    let mut functions = Vec::new();
+    let mut metadata = String::from(
+        "pub type Case = (u32,u8,usize,usize,usize,usize,u8);\npub const CASES: &[Case] = &[\n",
+    );
+    for kind in 0..7_u8 {
+        let count = if kind < 5 { 128 } else { 32 };
+        for d in 0..count {
+            for alias in [false, true] {
+                let a = if alias { d } else { (d * 13 + 7) % count };
+                let b = if alias { d } else { (d * 19 + 11) % count };
+                let c = if alias { d } else { (d * 23 + 17) % count };
+                let immediate = d % 32;
+                let word = if kind < 3 {
+                    (5_u32 << 26)
+                        | ((d & 31) << 21)
+                        | ((a & 31) << 16)
+                        | ((b & 31) << 11)
+                        | ((a >> 6) << 10)
+                        | (((a >> 5) & 1) << 5)
+                        | ((d >> 5) << 2)
+                        | (b >> 5)
+                        | [0x2d0, 0x90, 0x1d0][kind as usize]
+                } else if kind < 5 {
+                    (6_u32 << 26)
+                        | ((d & 31) << 21)
+                        | ((b & 31) << 11)
+                        | ((d >> 5) << 2)
+                        | (b >> 5)
+                        | if kind == 3 {
+                            0x2b0 | (immediate << 16)
+                        } else {
+                            0x670
+                        }
+                } else {
+                    (4_u32 << 26)
+                        | (d << 21)
+                        | (a << 16)
+                        | (b << 11)
+                        | (c << 6)
+                        | if kind == 5 { 46 } else { 47 }
+                };
+                let address = 0x120000 + image.len() as u32;
+                image.extend_from_slice(&word.to_be_bytes());
+                image.extend_from_slice(&0x4e800020_u32.to_be_bytes());
+                functions.push(emitter::Function {
+                    address,
+                    instructions: 2,
+                });
+                metadata.push_str(&format!(
+                    "({address},{kind},{d},{a},{b},{c},{immediate}),\n"
+                ));
+            }
+        }
+    }
+    metadata.push_str("];\n");
+    let mut source = emitter::emit(&image, 0x120000, &functions)
+        .expect("strict vector floating point fixtures translate");
+    source.push_str(&metadata);
+    std::fs::write(out.join("vector_float.rs"), source)
+        .expect("write vector floating point fixtures");
+
+    let mut image = Vec::new();
+    let mut functions = Vec::new();
+    let mut metadata = String::from("pub const LOADS: &[(u32,usize,usize,usize)] = &[\n");
+    for d in 0..128_u32 {
+        for (a, b) in [(0, d % 32), ((d + 5) % 32, (d + 11) % 32), (7, 7)] {
+            let word =
+                (4_u32 << 26) | ((d & 31) << 21) | (a << 16) | (b << 11) | ((d >> 5) << 2) | 0x443;
+            let address = 0x130000 + image.len() as u32;
+            image.extend_from_slice(&word.to_be_bytes());
+            image.extend_from_slice(&0x4e800020_u32.to_be_bytes());
+            functions.push(emitter::Function {
+                address,
+                instructions: 2,
+            });
+            metadata.push_str(&format!("({address},{d},{a},{b}),\n"));
+        }
+    }
+    metadata.push_str("];\npub const BINARY: &[(u32,bool,usize,usize,usize)] = &[\n");
+    for add in [false, true] {
+        for d in 0..32_u32 {
+            for (a, b) in [(d, d), (d, (d + 1) % 32), ((d + 7) % 32, d)] {
+                let word = (4_u32 << 26)
+                    | (d << 21)
+                    | (a << 16)
+                    | (b << 11)
+                    | if add { 0x380 } else { 0x4c };
+                let address = 0x130000 + image.len() as u32;
+                image.extend_from_slice(&word.to_be_bytes());
+                image.extend_from_slice(&0x4e800020_u32.to_be_bytes());
+                functions.push(emitter::Function {
+                    address,
+                    instructions: 2,
+                });
+                metadata.push_str(&format!("({address},{add},{d},{a},{b}),\n"));
+            }
+        }
+    }
+    metadata.push_str("];\n");
+    let mut source = emitter::emit(&image, 0x130000, &functions)
+        .expect("strict vector right-load, merge and signed-add fixtures translate");
+    source.push_str(&metadata);
+    std::fs::write(out.join("vector_collision.rs"), source)
+        .expect("write collision vector fixtures");
 }
