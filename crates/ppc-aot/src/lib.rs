@@ -428,6 +428,9 @@ pub fn emit_with_options(
                         "let value = m.ctx.gpr[{d}] as i8 as i64 as u64; {record} m.ctx.gpr[{a}] = value;"
                     )
                 }
+                31 if xo == 21 && w & 1 == 0 => format!(
+                    "m.ctx.gpr[{d}] = m.memory.load_u64(m.indexed_ea({a},{b}))?;"
+                ),
                 31 if xo == 23 && w & 1 == 0 => format!(
                     "m.ctx.gpr[{d}] = u64::from(m.memory.load_u32(m.indexed_ea({a},{b}))?);"
                 ),

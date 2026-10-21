@@ -1015,3 +1015,14 @@
 82ceae50 22
 82ceaea8 22
 82650920 63
+
+# Checkpoint48: original callback-table growth and ordinary heap cleanup.
+82c88250 60
+82c76390 530
+82c744f0 352
+82c760a0 158
+82c76bf8 17
+82c8a7f4 15
+82c8a844 16
+82c73fb0 257
+82c76340 18

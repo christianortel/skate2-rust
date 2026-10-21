@@ -9,6 +9,7 @@ pub mod ui_hash;
 pub mod ui_native;
 pub mod ui_script;
 pub mod ui_text;
+pub mod world_collision;
 #[cfg(feature = "gpu")]
 pub mod world_gpu;
 pub mod world_material;

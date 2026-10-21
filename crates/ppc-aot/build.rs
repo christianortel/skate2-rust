@@ -1306,4 +1306,34 @@ fn main() {
     source.push_str(&metadata);
     std::fs::write(out.join("vector_collision.rs"), source)
         .expect("write collision vector fixtures");
+
+    let mut image = Vec::new();
+    let mut functions = Vec::new();
+    let mut metadata = String::from("pub const LOADS: &[(u32,usize,usize,usize)] = &[\n");
+    for d in 0..32_u32 {
+        for (a, b) in [
+            (0, 0),
+            (0, d),
+            (d, 0),
+            (d, d),
+            (d, (d + 1) % 32),
+            ((d + 1) % 32, d),
+            (11, 25),
+        ] {
+            let address = 0x140000 + image.len() as u32;
+            image.extend_from_slice(&x_form(d, a, b, 21, false).to_be_bytes());
+            image.extend_from_slice(&0x4e800020_u32.to_be_bytes());
+            functions.push(emitter::Function {
+                address,
+                instructions: 2,
+            });
+            metadata.push_str(&format!("({address},{d},{a},{b}),\n"));
+        }
+    }
+    metadata.push_str("];\n");
+    let mut source = emitter::emit(&image, 0x140000, &functions)
+        .expect("strict indexed doubleword load fixtures translate");
+    source.push_str(&metadata);
+    std::fs::write(out.join("indexed_doubleword.rs"), source)
+        .expect("write indexed doubleword fixtures");
 }
