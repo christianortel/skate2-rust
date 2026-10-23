@@ -1,7 +1,8 @@
-//! Checked native deadlines for the reached relative one-shot timer policy.
-//! No periodic scheduling, callbacks, absolute clock or resume policy is inferred.
+//! Checked native deadlines for reached one-shot timers, including absolute
+//! dates already due at an actual UTC observation. Future absolute scheduling,
+//! periodic scheduling, callbacks and other resume policies remain unavailable.
 use serde::Serialize;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct TimerArmReceipt {
@@ -12,6 +13,9 @@ pub struct TimerArmReceipt {
     pub delay_nanoseconds: u128,
     pub armed_elapsed_nanoseconds: u128,
     pub deadline_elapsed_nanoseconds: u128,
+    /// Present only when an absolute due date was checked against real UTC.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub observed_system_time_100ns: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,6 +37,7 @@ pub struct TimerScheduleSnapshot {
 pub(super) enum TimerError {
     UnsupportedDueTime,
     ClockReversed,
+    ClockUnavailable,
     Overflow,
 }
 
@@ -55,10 +60,42 @@ impl NativeTimer {
         object_id: u32,
         due_time_100ns: i64,
     ) -> Result<Self, TimerError> {
-        if due_time_100ns >= 0 {
-            return Err(TimerError::UnsupportedDueTime);
-        }
-        let ticks = due_time_100ns.unsigned_abs();
+        let observed_system_time = if due_time_100ns >= 0 {
+            Some(crate::time::file_time(SystemTime::now()).ok_or(TimerError::ClockUnavailable)?)
+        } else {
+            None
+        };
+        Self::prepare_arm_observed(
+            previous,
+            now,
+            handle,
+            object_id,
+            due_time_100ns,
+            observed_system_time,
+        )
+    }
+
+    fn prepare_arm_observed(
+        previous: Option<&Self>,
+        now: Instant,
+        handle: u32,
+        object_id: u32,
+        due_time_100ns: i64,
+        observed_system_time: Option<u64>,
+    ) -> Result<Self, TimerError> {
+        let (ticks, observed_system_time_100ns) = if due_time_100ns < 0 {
+            (due_time_100ns.unsigned_abs(), None)
+        } else {
+            let utc = observed_system_time.ok_or(TimerError::ClockUnavailable)?;
+            // A future absolute deadline must follow later wall-clock changes;
+            // converting it once into an Instant would silently change semantics.
+            if due_time_100ns as u64 > utc {
+                return Err(TimerError::UnsupportedDueTime);
+            }
+            // This date was already due at the recorded UTC observation. The
+            // regular retained-wait poll observes and commits its expiration.
+            (0, Some(utc))
+        };
         let delay = Duration::new(ticks / 10_000_000, ((ticks % 10_000_000) * 100) as u32);
         let deadline = now.checked_add(delay).ok_or(TimerError::Overflow)?;
         let epoch = previous.map_or(now, |timer| timer.epoch);
@@ -91,6 +128,7 @@ impl NativeTimer {
                 delay_nanoseconds: delay.as_nanos(),
                 armed_elapsed_nanoseconds: armed_elapsed.as_nanos(),
                 deadline_elapsed_nanoseconds: deadline_elapsed.as_nanos(),
+                observed_system_time_100ns,
             },
             expired: false,
         })
@@ -159,6 +197,73 @@ mod tests {
                 .expired
         );
         assert!(timer.observe(now + Duration::from_secs(1)).unwrap().expired);
+        assert_eq!(timer.receipt.observed_system_time_100ns, None);
+        assert!(
+            !serde_json::to_value(timer.receipt())
+                .unwrap()
+                .as_object()
+                .unwrap()
+                .contains_key("observed_system_time_100ns")
+        );
+    }
+
+    #[test]
+    fn absolute_dates_require_observed_utc_and_only_already_due_dates_are_admitted() {
+        let now = Instant::now();
+        let utc = 116_444_736_000_000_000;
+        for due in [0, 1237, utc as i64] {
+            let timer = NativeTimer::prepare_arm_observed(None, now, 4, 1, due, Some(utc)).unwrap();
+            assert_eq!(timer.receipt.due_time_100ns, due);
+            assert_eq!(timer.receipt.observed_system_time_100ns, Some(utc));
+            assert_eq!(timer.receipt.delay_nanoseconds, 0);
+            assert_eq!(timer.deadline(), now);
+            assert!(!timer.expired());
+            assert!(timer.observe(now).unwrap().expired());
+        }
+        assert_eq!(
+            NativeTimer::prepare_arm_observed(None, now, 4, 1, 1237, None).unwrap_err(),
+            TimerError::ClockUnavailable
+        );
+        // A date cannot be accepted merely because it resembles a small relative
+        // interval. Nor can a future UTC date be pinned to a monotonic deadline.
+        for (due, observed) in [(1237, 1236), (utc as i64 + 1, utc), (i64::MAX, utc)] {
+            assert_eq!(
+                NativeTimer::prepare_arm_observed(None, now, 4, 1, due, Some(observed))
+                    .unwrap_err(),
+                TimerError::UnsupportedDueTime
+            );
+        }
+        let before = crate::time::file_time(SystemTime::now()).unwrap();
+        let actual = NativeTimer::prepare_arm(None, now, 4, 1, 1237).unwrap();
+        let after = crate::time::file_time(SystemTime::now()).unwrap();
+        assert!((before..=after).contains(&actual.receipt.observed_system_time_100ns.unwrap()));
+    }
+
+    #[test]
+    fn past_absolute_rearm_preserves_generation_checks_and_failed_arms_do_not_mutate() {
+        let now = Instant::now();
+        let original = NativeTimer::prepare_arm(None, now, 4, 1, -100).unwrap();
+        let saved = original.snapshot();
+        let rearmed =
+            NativeTimer::prepare_arm_observed(Some(&original), now, 4, 1, 1237, Some(1237))
+                .unwrap();
+        assert_eq!(rearmed.generation(), 2);
+        assert!(rearmed.observe(now).unwrap().expired());
+        assert_eq!(original.snapshot(), saved);
+        let later = rearmed.observe(now + Duration::from_micros(1)).unwrap();
+        assert_eq!(
+            NativeTimer::prepare_arm_observed(Some(&later), now, 4, 1, 0, Some(1237)).unwrap_err(),
+            TimerError::ClockReversed
+        );
+        let mut exhausted = original.clone();
+        exhausted.receipt.generation = u64::MAX;
+        let before = exhausted.snapshot();
+        assert_eq!(
+            NativeTimer::prepare_arm_observed(Some(&exhausted), now, 4, 1, 0, Some(1237))
+                .unwrap_err(),
+            TimerError::Overflow
+        );
+        assert_eq!(exhausted.snapshot(), before);
     }
 
     #[test]
@@ -172,9 +277,10 @@ mod tests {
         assert_eq!(rearmed.generation(), 2);
         assert!(!rearmed.expired());
         assert_eq!(rearmed.receipt.deadline_elapsed_nanoseconds, 4000);
-        for due in [0, 1, i64::MAX] {
+        for due in [1, i64::MAX] {
             assert_eq!(
-                NativeTimer::prepare_arm(Some(&original), now, 4, 1, due).unwrap_err(),
+                NativeTimer::prepare_arm_observed(Some(&original), now, 4, 1, due, Some(0))
+                    .unwrap_err(),
                 TimerError::UnsupportedDueTime
             );
         }

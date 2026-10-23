@@ -1485,7 +1485,7 @@ mod tests {
             assert_eq!(objects.snapshot(), before);
             assert_eq!(m.ctx.gpr, gprs);
         }
-        for value in [0, 1, i64::MAX] {
+        for value in [i64::MAX - 1, i64::MAX] {
             due(&mut m, value);
             let before = objects.snapshot();
             assert!(
@@ -1540,6 +1540,106 @@ mod tests {
                 .is_err()
         );
         assert_eq!(fresh.snapshot(), before);
+    }
+
+    #[test]
+    fn past_absolute_timer_rearm_expires_retained_wait_and_zero_due_survives_handle_close() {
+        use std::time::Duration;
+        let (mut m, mut objects, handle) = timer_fixture();
+        let now = Instant::now();
+        due(&mut m, -10_000_000);
+        objects
+            .arm_timer_at(&m, arm_args(handle), TARGET, now)
+            .unwrap();
+        let first = objects
+            .retain_timer_wait(&m, [handle, 1, 0, 0], TARGET)
+            .unwrap();
+        let second = objects
+            .retain_timer_wait(&m, [handle, 1, 0, 0], TARGET)
+            .unwrap();
+        due(&mut m, 1237);
+        let rearm = now + Duration::from_micros(1);
+        let receipt = objects
+            .arm_timer_at(&m, arm_args(handle), TARGET, rearm)
+            .unwrap();
+        assert_eq!(receipt.generation, 2);
+        assert!(receipt.observed_system_time_100ns.unwrap() >= 1237);
+        assert_eq!(receipt.delay_nanoseconds, 0);
+        // Caller changes cannot change the copied absolute due date.
+        due(&mut m, i64::MAX);
+        assert_eq!(
+            objects
+                .poll_timer_wait_at(&m, &first, TARGET, rearm)
+                .unwrap(),
+            TimerWaitPoll::Completed
+        );
+        // A later relative arm clears that signal and supersedes the immediate
+        // deadline for a second still-retained waiter.
+        due(&mut m, -10000);
+        let relative = objects
+            .arm_timer_at(&m, arm_args(handle), TARGET, rearm)
+            .unwrap();
+        assert_eq!(relative.generation, 3);
+        assert_eq!(relative.observed_system_time_100ns, None);
+        assert_eq!(
+            objects
+                .poll_timer_wait_at(&m, &second, TARGET, rearm)
+                .unwrap(),
+            TimerWaitPoll::Pending {
+                deadline: Some(rearm + Duration::from_millis(1)),
+                generation: 3,
+            }
+        );
+        due(&mut m, 0);
+        let zero = objects
+            .arm_timer_at(&m, arm_args(handle), TARGET, rearm)
+            .unwrap();
+        assert_eq!(zero.generation, 4);
+        assert_eq!(zero.due_time_100ns, 0);
+        objects
+            .service(&mut m, 207, [handle, 0, 0, 0, 0], TARGET)
+            .unwrap();
+        assert!(!objects.is_timer_handle(handle));
+        assert_eq!(
+            objects
+                .poll_timer_wait_at(&m, &second, TARGET, rearm)
+                .unwrap(),
+            TimerWaitPoll::Completed
+        );
+        assert!(objects.objects.is_empty());
+        assert!(objects.timer_schedules.is_empty());
+    }
+
+    #[test]
+    fn past_absolute_timer_audit_rejection_preserves_live_schedule_and_waiter() {
+        let (mut m, mut objects, handle) = timer_fixture();
+        let now = Instant::now();
+        due(&mut m, -10000);
+        objects
+            .arm_timer_at(&m, arm_args(handle), TARGET, now)
+            .unwrap();
+        let wait = objects
+            .retain_timer_wait(&m, [handle, 1, 0, 0], TARGET)
+            .unwrap();
+        due(&mut m, 1237);
+        objects
+            .transitions
+            .resize(100_000, objects.transitions[0].clone());
+        let before = objects.snapshot();
+        assert!(
+            objects
+                .arm_timer_at(&m, arm_args(handle), TARGET, now)
+                .is_err()
+        );
+        assert_eq!(objects.snapshot(), before);
+        objects.transitions.truncate(1);
+        assert_eq!(
+            objects.poll_timer_wait_at(&m, &wait, TARGET, now).unwrap(),
+            TimerWaitPoll::Pending {
+                deadline: Some(now + std::time::Duration::from_millis(1)),
+                generation: 1,
+            }
+        );
     }
 
     #[test]

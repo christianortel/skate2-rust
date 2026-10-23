@@ -14,6 +14,8 @@ pub mod world_collision;
 pub mod world_gpu;
 pub mod world_material;
 pub mod world_mesh;
+#[cfg(feature = "gpu")]
+pub mod world_program;
 pub mod world_stream;
 pub mod world_submission;
 pub mod world_texture;

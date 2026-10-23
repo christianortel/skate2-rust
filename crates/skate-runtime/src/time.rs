@@ -5,7 +5,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 // Gregorian days from 1601-01-01 to 1970-01-01, in 100 ns units.
 const UNIX_EPOCH_FILETIME: u128 = 116_444_736_000_000_000;
 
-fn file_time(time: SystemTime) -> Option<u64> {
+pub(super) fn file_time(time: SystemTime) -> Option<u64> {
     let ticks = match time.duration_since(UNIX_EPOCH) {
         Ok(elapsed) => UNIX_EPOCH_FILETIME.checked_add(elapsed.as_nanos() / 100)?,
         Err(before) => {

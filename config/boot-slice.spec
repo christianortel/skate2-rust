@@ -1552,3 +1552,33 @@
 
 # Reached original heap-cache coalescer, complete independent raw/Ghidra closure.
 82A05570 101
+
+# Complete original21-category circular registry with one child; independent65 symbolic oracle.
+8283e690 68
+8284bcc0 931
+8283e810 62
+82cf3ce0 13
+
+# Complete original 13-callback parameter, category and name initialization group.
+82cf3d18 5
+82cf3d30 8
+82cf3d50 5
+82cf3d68 8
+82cf3d88 13
+82cf3dc0 3
+82cf3dd0 13
+82cf3e08 87
+82cf3f68 8
+82cf3f88 3
+82cf3f98 3
+82cf3fa8 3
+82cf3fb8 3
+82860f70 88
+82860c50 68
+82c84518 23
+828623c0 5174
+828622a0 54
+828611f8 21
+82862378 17
+82c8d954 18
+82c8d9a0 18
