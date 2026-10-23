@@ -86,6 +86,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "runtime_source_sha256": {
             "native-platform/lib.rs": skate_import::digest(include_bytes!("../../../crates/native-platform/src/lib.rs")),
             "native-platform/thread.rs": skate_import::digest(include_bytes!("../../../crates/native-platform/src/thread.rs")),
+            "native-platform/display.rs": skate_import::digest(include_bytes!("../../../crates/native-platform/src/display.rs")),
             "ppc-runtime/lib.rs": skate_import::digest(include_bytes!("../../../crates/ppc-runtime/src/lib.rs")),
             "ppc-runtime/vector_fp.rs": skate_import::digest(include_bytes!("../../../crates/ppc-runtime/src/vector_fp.rs")),
             "ppc-runtime/process.rs": skate_import::digest(include_bytes!("../../../crates/ppc-runtime/src/process.rs")),
@@ -99,6 +100,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "skate-runtime/time.rs": skate_import::digest(include_bytes!("../../../crates/skate-runtime/src/time.rs")),
             "skate-runtime/timebase.rs": skate_import::digest(include_bytes!("../../../crates/skate-runtime/src/timebase.rs")),
             "skate-runtime/thread_objects.rs": skate_import::digest(include_bytes!("../../../crates/skate-runtime/src/thread_objects.rs")),
+            "skate-runtime/thread_runtime.rs": skate_import::digest(include_bytes!("../../../crates/skate-runtime/src/thread_runtime.rs")),
+            "skate-runtime/host_thread.rs": skate_import::digest(include_bytes!("../../../crates/skate-runtime/src/host_thread.rs")),
+            "skate-runtime/event_wait.rs": skate_import::digest(include_bytes!("../../../crates/skate-runtime/src/event_wait.rs")),
+            "skate-runtime/video.rs": skate_import::digest(include_bytes!("../../../crates/skate-runtime/src/video.rs")),
             "skate-import/lib.rs": skate_import::digest(include_bytes!("../../../crates/skate-import/src/lib.rs")),
             "skate-import/loader.rs": skate_import::digest(include_bytes!("../../../crates/skate-import/src/loader.rs")),
             "skate-import/xex_image.rs": skate_import::digest(include_bytes!("../../../crates/skate-import/src/xex_image.rs")),

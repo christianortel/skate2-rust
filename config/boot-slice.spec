@@ -1527,3 +1527,11 @@
 82cf3b38 13
 82cf3b70 13
 82cf3ba8 13
+
+# Original zero table, ten critical sections and bounded slot publication.
+8280e250 63
+82cf3be0 3
+82cf3bf0 3
+82cf3c00 3
+82cf3c10 22
+82cf3c68 12

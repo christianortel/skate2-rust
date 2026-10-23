@@ -10,6 +10,7 @@ use std::marker::PhantomData;
 use std::rc::Rc;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, ThreadId};
+use std::time::Instant;
 
 struct ProcessState<K> {
     memory: GuestMemory,
@@ -210,6 +211,25 @@ impl<K: Services + Send> ProcessCoordinator<K> {
     /// Publication/spurious wakes do not satisfy this predicate. Process stop
     /// wakes every parked host thread with the exact first terminal fault.
     pub fn wait_for_notification(&self, observation: ProcessNotification<K>) -> Result<(), Fault> {
+        self.wait_for_notification_or_deadline(observation, None)
+    }
+
+    /// A real monotonic deadline may also wake the host. This does not signal
+    /// any title object: after reacquiring RAM, recheck the object's current
+    /// generation/deadline, which another thread may have changed meanwhile.
+    pub fn wait_for_notification_until(
+        &self,
+        observation: ProcessNotification<K>,
+        deadline: Instant,
+    ) -> Result<(), Fault> {
+        self.wait_for_notification_or_deadline(observation, Some(deadline))
+    }
+
+    fn wait_for_notification_or_deadline(
+        &self,
+        observation: ProcessNotification<K>,
+        deadline: Option<Instant>,
+    ) -> Result<(), Fault> {
         if !Arc::ptr_eq(&self.inner, &observation.inner) {
             return Err(Fault::NativeProcessUnavailable);
         }
@@ -224,14 +244,35 @@ impl<K: Services + Send> ProcessCoordinator<K> {
             if shared.notification_generation != observation.generation {
                 return Ok(());
             }
-            shared = self.inner.available.wait(shared).map_err(|poisoned| {
-                let mut shared = poisoned.into_inner();
-                shared
-                    .terminal
-                    .get_or_insert(Fault::NativeProcessUnavailable);
-                self.inner.available.notify_all();
-                Fault::NativeProcessUnavailable
-            })?;
+            shared = if let Some(deadline) = deadline {
+                let now = Instant::now();
+                if now >= deadline {
+                    return Ok(());
+                }
+                // Ignore the advisory timed_out flag and recheck the actual
+                // predicate/deadline after every spurious or scheduling wake.
+                self.inner
+                    .available
+                    .wait_timeout(shared, deadline - now)
+                    .map(|(guard, _)| guard)
+                    .map_err(|poisoned| {
+                        let mut shared = poisoned.into_inner().0;
+                        shared
+                            .terminal
+                            .get_or_insert(Fault::NativeProcessUnavailable);
+                        self.inner.available.notify_all();
+                        Fault::NativeProcessUnavailable
+                    })?
+            } else {
+                self.inner.available.wait(shared).map_err(|poisoned| {
+                    let mut shared = poisoned.into_inner();
+                    shared
+                        .terminal
+                        .get_or_insert(Fault::NativeProcessUnavailable);
+                    self.inner.available.notify_all();
+                    Fault::NativeProcessUnavailable
+                })?
+            };
         }
     }
 
@@ -610,6 +651,66 @@ mod tests {
                 .load_u32(GuestAddr(0x1000))
                 .unwrap(),
             99
+        );
+    }
+
+    #[test]
+    fn native_deadline_wait_releases_ram_and_never_returns_before_deadline() {
+        let p = process();
+        let mut m = Machine::default();
+        p.lease(&mut m)
+            .unwrap()
+            .run(|m, s| {
+                let observation = p.notification()?;
+                let deadline = Instant::now() + Duration::from_millis(5);
+                s.with_released(m, || p.wait_for_notification_until(observation, deadline))?;
+                assert!(Instant::now() >= deadline);
+                assert!(m.exclusive_single_thread);
+                assert_eq!(m.memory.load_u32(GuestAddr(0x1000))?, 0);
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn deadline_wait_can_be_rearmed_or_stopped_without_waiting_for_old_deadline() {
+        for stop in [false, true] {
+            let p = process();
+            let observation = p.notification().unwrap();
+            let other = p.clone();
+            let (done, receiver) = mpsc::channel();
+            let worker = thread::spawn(move || {
+                done.send(other.wait_for_notification_until(
+                    observation,
+                    Instant::now() + Duration::from_secs(60),
+                ))
+                .unwrap();
+            });
+            if stop {
+                p.stop(Fault::UntranslatedCode(0x1234));
+            } else {
+                p.notify_waiters().unwrap();
+            }
+            let result = receiver.recv_timeout(Duration::from_secs(5));
+            if result.is_err() {
+                p.stop(Fault::NativeProcessUnavailable);
+            }
+            worker.join().unwrap();
+            assert_eq!(
+                result.unwrap(),
+                if stop {
+                    Err(Fault::UntranslatedCode(0x1234))
+                } else {
+                    Ok(())
+                }
+            );
+        }
+        let p = process();
+        let observation = p.notification().unwrap();
+        p.stop(Fault::UntranslatedCode(0x5678));
+        assert_eq!(
+            p.wait_for_notification_until(observation, Instant::now()),
+            Err(Fault::UntranslatedCode(0x5678))
         );
     }
 

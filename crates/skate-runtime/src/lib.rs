@@ -12,6 +12,8 @@ mod thread_objects;
 mod thread_runtime;
 mod time;
 mod timebase;
+mod timer;
+mod timer_wait;
 mod tls;
 pub mod video;
 mod virtual_memory;
@@ -33,6 +35,8 @@ pub use thread_runtime::{
     ThreadCreateRequest, ThreadExitRequest, ThreadResumeRequest, ThreadServiceRequest,
 };
 pub use timebase::{SKATE2_TIMEBASE_HZ, TimebaseRead, TimebaseSnapshot};
+pub use timer::{TimerArmReceipt, TimerWaitPoll};
+pub use timer_wait::TimerWaitRequest;
 pub use virtual_memory::PhysicalAllocationSnapshot;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -94,6 +98,9 @@ pub enum ServiceOutput {
     NativeVideoMode {
         receipt: video::VideoModeReceipt,
     },
+    TimerArmed {
+        receipt: TimerArmReceipt,
+    },
 }
 
 pub struct NativeKernel {
@@ -107,6 +114,7 @@ pub struct NativeKernel {
     timebase: timebase::NativeTimebase,
     thread_objects: thread_objects::NativeThreadObjects,
     thread_runtime: thread_runtime::NativeThreadRuntime,
+    wait_notification_generation: u64,
     pub calls: Vec<ServiceCall>,
 }
 
@@ -277,6 +285,7 @@ impl BootState {
                 loader.default_stack_size,
             ),
             calls: Vec::new(),
+            wait_notification_generation: 0,
         };
         Ok(Self {
             machine,
@@ -288,6 +297,11 @@ impl BootState {
 }
 
 impl NativeKernel {
+    /// A successful native timer arm changes this revision. Process frontends
+    /// notify parked hosts after observing a change, never after ordinary calls.
+    pub fn wait_notification_generation(&self) -> u64 {
+        self.wait_notification_generation
+    }
     pub fn thread_objects_snapshot(&self) -> ThreadObjectsSnapshot {
         self.thread_objects.snapshot()
     }
@@ -382,7 +396,7 @@ impl Services for NativeKernel {
             ("xboxkrnl.exe", 310) => 1,
             ("xboxkrnl.exe", 13) => 7,
             ("xboxkrnl.exe", 186 | 223) => 6,
-            ("xboxkrnl.exe", 210 | 240) => 8,
+            ("xboxkrnl.exe", 210 | 240 | 250) => 8,
             _ => 5,
         };
         let mut observed_arguments: Vec<_> = (0..argument_count)
@@ -435,6 +449,7 @@ impl Services for NativeKernel {
             ("xboxkrnl.exe", 242) => (0b11 << 3) | (1 << 13),
             ("xboxkrnl.exe", 243) => 0b111 << 3,
             ("xboxkrnl.exe", 253) => (0b1111 << 3) | (1 << 13),
+            ("xboxkrnl.exe", 250) => (0xff << 3) | (1 << 13),
             ("xboxkrnl.exe", 272 | 151) => (0b111 << 3) | (1 << 13),
             ("xboxkrnl.exe", 153) => (0b11 << 3) | (1 << 13),
             ("xboxkrnl.exe", 261) => (1 << 3) | (1 << 13),
@@ -496,6 +511,35 @@ impl Services for NativeKernel {
                 ("xboxkrnl.exe", 310) => {
                     self.notify_thread_name(machine, target)?;
                     None
+                }
+                ("xboxkrnl.exe", 250) => {
+                    self.thread_objects.validate_current(machine, target)?;
+                    let next = self
+                        .wait_notification_generation
+                        .checked_add(1)
+                        .ok_or(Fault::ServiceUnavailable { target })?;
+                    for value in &machine.ctx.gpr[3..11] {
+                        if *value != u64::from(*value as u32)
+                            && *value != *value as u32 as i32 as i64 as u64
+                        {
+                            return Err(Fault::ServiceUnavailable { target });
+                        }
+                    }
+                    self.calls
+                        .last_mut()
+                        .expect("call recorded")
+                        .outputs
+                        .try_reserve(1)
+                        .map_err(|_| Fault::ServiceUnavailable { target })?;
+                    let inputs = std::array::from_fn(|i| machine.ctx.gpr[3 + i] as u32);
+                    let receipt = self.named_objects.arm_timer(machine, inputs, target)?;
+                    self.wait_notification_generation = next;
+                    self.calls
+                        .last_mut()
+                        .expect("call recorded")
+                        .outputs
+                        .push(ServiceOutput::TimerArmed { receipt });
+                    Some(0)
                 }
                 ("xboxkrnl.exe", 272 | 261 | 153 | 151) => self.thread_objects.service(
                     machine,
@@ -711,6 +755,7 @@ mod tests {
             thread_objects: thread_objects::NativeThreadObjects::new(0x4000, 0x9000),
             thread_runtime: thread_runtime::NativeThreadRuntime::new(vec![0; 8], 64, 262144),
             calls: Vec::new(),
+            wait_notification_generation: 0,
         };
         (machine, kernel)
     }

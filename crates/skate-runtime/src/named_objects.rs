@@ -1,10 +1,12 @@
 //! Rust-owned title synchronization objects under an exclusive process lease.
 //! Handles are opaque guest values, never host handles or guest object pointers.
-//! Retained event waits require a native process frontend. Alert delivery,
-//! timeout scheduling and other namespaces remain absent.
+//! Retained event/timer waits require a native process frontend. Alert delivery,
+//! periodic timers and other namespaces remain absent.
+use crate::timer::{NativeTimer, TimerArmReceipt, TimerScheduleSnapshot, TimerWaitPoll};
 use ppc_runtime::{Fault, GuestAddr, Machine};
 use serde::Serialize;
 use std::sync::Arc;
+use std::time::Instant;
 
 const SUCCESS: u32 = 0;
 const NAME_EXISTS: u32 = 0x4000_0000;
@@ -28,8 +30,7 @@ pub enum ObjectState {
         manual_reset: bool,
         signaled: bool,
     },
-    /// Creation owns an inactive timer. Arming, expiration and timer waits
-    /// require a native scheduling implementation and remain unavailable.
+    /// NotificationTimer state backed by an owned checked native deadline.
     Timer {
         manual_reset: bool,
         signaled: bool,
@@ -64,6 +65,10 @@ pub struct NamedObjectsSnapshot {
     pub transitions: Vec<ObjectTransition>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub pending_event_waits: Vec<PendingEventWait>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub pending_timer_waits: Vec<PendingTimerWait>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub timer_schedules: Vec<TimerScheduleSnapshot>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -79,6 +84,25 @@ pub struct PendingEventWait {
 pub(super) struct RetainedEventWait {
     identity: Arc<()>,
     id: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct PendingTimerWait {
+    pub id: u64,
+    pub object_id: u32,
+    pub handle: u32,
+    pub thread: u32,
+}
+
+/// A retained identity, not a cached generation/deadline or reusable handle.
+pub(super) struct RetainedTimerWait {
+    identity: Arc<()>,
+    id: u64,
+}
+
+struct OwnedTimerSchedule {
+    object_id: u32,
+    timer: NativeTimer,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -102,6 +126,8 @@ pub struct NativeNamedObjects {
     identity: Arc<()>,
     next_wait: u64,
     pending_event_waits: Vec<PendingEventWait>,
+    pending_timer_waits: Vec<PendingTimerWait>,
+    timer_schedules: Vec<OwnedTimerSchedule>,
 }
 
 fn unavailable(target: u32) -> Fault {
@@ -121,6 +147,8 @@ impl NativeNamedObjects {
             identity: Arc::new(()),
             next_wait: 1,
             pending_event_waits: Vec::new(),
+            pending_timer_waits: Vec::new(),
+            timer_schedules: Vec::new(),
         }
     }
 
@@ -133,6 +161,12 @@ impl NativeNamedObjects {
             handles: self.handles.clone(),
             transitions: self.transitions.clone(),
             pending_event_waits: self.pending_event_waits.clone(),
+            pending_timer_waits: self.pending_timer_waits.clone(),
+            timer_schedules: self
+                .timer_schedules
+                .iter()
+                .map(|x| x.timer.snapshot())
+                .collect(),
         }
     }
 
@@ -183,6 +217,235 @@ impl NativeNamedObjects {
     pub(super) fn is_event_handle(&self, handle: u32) -> bool {
         self.index(handle)
             .is_some_and(|i| matches!(self.objects[i].state, ObjectState::Event { .. }))
+    }
+
+    pub(super) fn is_timer_handle(&self, handle: u32) -> bool {
+        self.index(handle)
+            .is_some_and(|i| matches!(self.objects[i].state, ObjectState::Timer { .. }))
+    }
+
+    pub(super) fn arm_timer(
+        &mut self,
+        machine: &Machine,
+        args: [u32; 8],
+        target: u32,
+    ) -> Result<TimerArmReceipt, Fault> {
+        self.arm_timer_at(machine, args, target, Instant::now())
+    }
+
+    fn arm_timer_at(
+        &mut self,
+        machine: &Machine,
+        args: [u32; 8],
+        target: u32,
+        now: Instant,
+    ) -> Result<TimerArmReceipt, Fault> {
+        if !machine.exclusive_single_thread || args[1] == 0 || args[2..] != [0, 1, 0, 0, 0, 0] {
+            return Err(unavailable(target));
+        }
+        machine.require_known_gprs((0xff << 3) | (1 << 13))?;
+        self.thread(machine, target)?;
+        let index = self.index(args[0]).ok_or_else(|| unavailable(target))?;
+        let object_id = self.objects[index].id;
+        let schedule = self
+            .timer_schedules
+            .iter()
+            .position(|x| x.object_id == object_id);
+        self.validate_timer_state(index, schedule, target)?;
+        // Copy the exact signed big-endian due time before publishing a schedule.
+        let due = i64::from_be_bytes(machine.memory.read::<8>(GuestAddr(args[1]), 8)?);
+        let timer = NativeTimer::prepare_arm(
+            schedule.map(|i| &self.timer_schedules[i].timer),
+            now,
+            args[0],
+            object_id,
+            due,
+        )
+        .map_err(|_| unavailable(target))?;
+        if self.transitions.len() >= 100_000 {
+            return Err(unavailable(target));
+        }
+        self.transitions
+            .try_reserve(1)
+            .map_err(|_| unavailable(target))?;
+        if schedule.is_none() {
+            self.timer_schedules
+                .try_reserve(1)
+                .map_err(|_| unavailable(target))?;
+        }
+        let receipt = timer.receipt();
+        if let Some(i) = schedule {
+            self.timer_schedules[i].timer = timer;
+        } else {
+            self.timer_schedules
+                .push(OwnedTimerSchedule { object_id, timer });
+        }
+        self.objects[index].state = ObjectState::Timer {
+            manual_reset: true,
+            signaled: false,
+            armed: true,
+        };
+        self.record("timer_arm", args[0], index, false);
+        Ok(receipt)
+    }
+
+    /// State must correspond to this object's current schedule. An inactive
+    /// newly created timer has no schedule and no invented signaled state.
+    fn validate_timer_state(
+        &self,
+        index: usize,
+        schedule: Option<usize>,
+        target: u32,
+    ) -> Result<(), Fault> {
+        let expected = match schedule {
+            Some(i) => ObjectState::Timer {
+                manual_reset: true,
+                signaled: self.timer_schedules[i].timer.expired(),
+                armed: !self.timer_schedules[i].timer.expired(),
+            },
+            None => ObjectState::Timer {
+                manual_reset: true,
+                signaled: false,
+                armed: false,
+            },
+        };
+        if self.objects[index].state != expected {
+            return Err(unavailable(target));
+        }
+        Ok(())
+    }
+
+    pub(super) fn retain_timer_wait(
+        &mut self,
+        machine: &Machine,
+        args: [u32; 4],
+        target: u32,
+    ) -> Result<RetainedTimerWait, Fault> {
+        if !machine.exclusive_single_thread || args[1..] != [1, 0, 0] {
+            return Err(unavailable(target));
+        }
+        machine.require_known_gprs((0b1111 << 3) | (1 << 13))?;
+        let thread = self.thread(machine, target)?;
+        let index = self.index(args[0]).ok_or_else(|| unavailable(target))?;
+        let object_id = self.objects[index].id;
+        let schedule = self
+            .timer_schedules
+            .iter()
+            .position(|x| x.object_id == object_id);
+        self.validate_timer_state(index, schedule, target)?;
+        if self.pending_timer_waits.len() >= LIMIT || self.transitions.len() >= 100_000 {
+            return Err(unavailable(target));
+        }
+        let next = self
+            .next_wait
+            .checked_add(1)
+            .ok_or_else(|| unavailable(target))?;
+        self.pending_timer_waits
+            .try_reserve(1)
+            .map_err(|_| unavailable(target))?;
+        self.transitions
+            .try_reserve(1)
+            .map_err(|_| unavailable(target))?;
+        let id = self.next_wait;
+        self.pending_timer_waits.push(PendingTimerWait {
+            id,
+            object_id,
+            handle: args[0],
+            thread,
+        });
+        self.next_wait = next;
+        self.record("timer_wait_begin", args[0], index, false);
+        Ok(RetainedTimerWait {
+            identity: Arc::clone(&self.identity),
+            id,
+        })
+    }
+
+    pub(super) fn poll_timer_wait(
+        &mut self,
+        machine: &Machine,
+        wait: &RetainedTimerWait,
+        target: u32,
+    ) -> Result<TimerWaitPoll, Fault> {
+        self.poll_timer_wait_at(machine, wait, target, Instant::now())
+    }
+
+    fn poll_timer_wait_at(
+        &mut self,
+        machine: &Machine,
+        wait: &RetainedTimerWait,
+        target: u32,
+        now: Instant,
+    ) -> Result<TimerWaitPoll, Fault> {
+        if !machine.exclusive_single_thread || !Arc::ptr_eq(&self.identity, &wait.identity) {
+            return Err(unavailable(target));
+        }
+        let thread = self.thread(machine, target)?;
+        let pending_index = self
+            .pending_timer_waits
+            .iter()
+            .position(|x| x.id == wait.id)
+            .ok_or_else(|| unavailable(target))?;
+        let pending = &self.pending_timer_waits[pending_index];
+        if pending.thread != thread {
+            return Err(unavailable(target));
+        }
+        let object_id = pending.object_id;
+        let index = self
+            .objects
+            .iter()
+            .position(|x| x.id == object_id)
+            .ok_or_else(|| unavailable(target))?;
+        let schedule = self
+            .timer_schedules
+            .iter()
+            .position(|x| x.object_id == object_id);
+        self.validate_timer_state(index, schedule, target)?;
+        let Some(schedule) = schedule else {
+            return Ok(TimerWaitPoll::Pending {
+                deadline: None,
+                generation: 0,
+            });
+        };
+        let previous = &self.timer_schedules[schedule].timer;
+        let observed = previous.observe(now).map_err(|_| unavailable(target))?;
+        if !observed.expired() {
+            let pending = TimerWaitPoll::Pending {
+                deadline: Some(observed.deadline()),
+                generation: observed.generation(),
+            };
+            self.timer_schedules[schedule].timer = observed;
+            return Ok(pending);
+        }
+        let newly_expired = !previous.expired();
+        let records = 1 + usize::from(newly_expired);
+        if self.transitions.len() > 100_000 - records {
+            return Err(unavailable(target));
+        }
+        self.transitions
+            .try_reserve(records)
+            .map_err(|_| unavailable(target))?;
+        let pending = self.pending_timer_waits.remove(pending_index);
+        self.timer_schedules[schedule].timer = observed;
+        self.objects[index].state = ObjectState::Timer {
+            manual_reset: true,
+            signaled: true,
+            armed: false,
+        };
+        if newly_expired {
+            self.record("timer_expire", pending.handle, index, false);
+        }
+        let destroyed = !self.handles.iter().any(|x| x.object_id == object_id)
+            && !self
+                .pending_timer_waits
+                .iter()
+                .any(|x| x.object_id == object_id);
+        self.record("timer_wait_acquire", pending.handle, index, destroyed);
+        if destroyed {
+            self.objects.remove(index);
+            self.timer_schedules.remove(schedule);
+        }
+        Ok(TimerWaitPoll::Completed)
     }
 
     #[cfg(test)]
@@ -721,11 +984,16 @@ impl NativeNamedObjects {
             && !self
                 .pending_event_waits
                 .iter()
+                .any(|wait| wait.object_id == id)
+            && !self
+                .pending_timer_waits
+                .iter()
                 .any(|wait| wait.object_id == id);
         self.handles.remove(handle_index);
         self.record("close", handle, object_index, destroyed);
         if destroyed {
             self.objects.remove(object_index);
+            self.timer_schedules.retain(|x| x.object_id != id);
         }
         Ok(SUCCESS)
     }
@@ -819,6 +1087,409 @@ mod tests {
             Ok(SUCCESS)
         );
         machine.memory.load_u32(GuestAddr(OUT)).unwrap()
+    }
+
+    const DUE: u32 = OUT + 0x80;
+
+    fn timer_fixture() -> (Machine, NativeNamedObjects, u32) {
+        let (mut machine, mut objects) = fixture();
+        objects
+            .service(&mut machine, 215, [OUT, 0, 0, 0, 0], TARGET)
+            .unwrap();
+        let handle = machine.memory.load_u32(GuestAddr(OUT)).unwrap();
+        (machine, objects, handle)
+    }
+
+    fn due(machine: &mut Machine, value: i64) {
+        machine
+            .memory
+            .store_u64(GuestAddr(DUE), value as u64)
+            .unwrap();
+    }
+
+    fn arm_args(handle: u32) -> [u32; 8] {
+        [handle, DUE, 0, 1, 0, 0, 0, 0]
+    }
+
+    #[test]
+    fn retained_timer_observes_copied_deadline_and_persistent_notification_signal() {
+        use std::time::Duration;
+        let (mut m, mut objects, handle) = timer_fixture();
+        let now = Instant::now();
+        let first = objects
+            .retain_timer_wait(&m, [handle, 1, 0, 0], TARGET)
+            .unwrap();
+        let second = objects
+            .retain_timer_wait(&m, [handle, 1, 0, 0], TARGET)
+            .unwrap();
+        let unarmed = objects.snapshot();
+        assert_eq!(
+            objects.poll_timer_wait_at(&m, &first, TARGET, now).unwrap(),
+            TimerWaitPoll::Pending {
+                deadline: None,
+                generation: 0
+            }
+        );
+        assert_eq!(objects.snapshot(), unarmed);
+        due(&mut m, -166666);
+        let receipt = objects
+            .arm_timer_at(&m, arm_args(handle), TARGET, now)
+            .unwrap();
+        assert_eq!(receipt.due_time_100ns, -166666);
+        assert_eq!(receipt.delay_nanoseconds, 16_666_600);
+        let deadline = now + Duration::from_nanos(16_666_600);
+        due(&mut m, -1); // A later guest write cannot change the owned schedule.
+        let armed = objects.snapshot();
+        assert_eq!(
+            objects
+                .poll_timer_wait_at(&m, &first, TARGET, deadline - Duration::from_nanos(1))
+                .unwrap(),
+            TimerWaitPoll::Pending {
+                deadline: Some(deadline),
+                generation: 1
+            }
+        );
+        assert_eq!(objects.snapshot(), armed);
+        assert_eq!(
+            objects
+                .poll_timer_wait_at(&m, &first, TARGET, deadline)
+                .unwrap(),
+            TimerWaitPoll::Completed
+        );
+        assert_eq!(
+            objects
+                .poll_timer_wait_at(&m, &second, TARGET, deadline)
+                .unwrap(),
+            TimerWaitPoll::Completed
+        );
+        assert!(objects.pending_timer_waits.is_empty());
+        assert_eq!(
+            objects.objects[0].state,
+            ObjectState::Timer {
+                manual_reset: true,
+                signaled: true,
+                armed: false
+            }
+        );
+        assert_eq!(
+            objects
+                .transitions
+                .iter()
+                .filter(|x| x.operation == "timer_expire")
+                .count(),
+            1
+        );
+        let after = objects.snapshot();
+        assert!(
+            objects
+                .poll_timer_wait_at(&m, &first, TARGET, deadline)
+                .is_err()
+        );
+        assert_eq!(objects.snapshot(), after);
+        let late = objects
+            .retain_timer_wait(&m, [handle, 1, 0, 0], TARGET)
+            .unwrap();
+        assert_eq!(
+            objects
+                .poll_timer_wait_at(&m, &late, TARGET, deadline + Duration::from_secs(1))
+                .unwrap(),
+            TimerWaitPoll::Completed
+        );
+    }
+
+    #[test]
+    fn timer_rearm_invalidates_old_deadline_and_clears_expired_signal() {
+        use std::time::Duration;
+        let (mut m, mut objects, handle) = timer_fixture();
+        let now = Instant::now();
+        due(&mut m, -10000);
+        objects
+            .arm_timer_at(&m, arm_args(handle), TARGET, now)
+            .unwrap();
+        let wait = objects
+            .retain_timer_wait(&m, [handle, 1, 0, 0], TARGET)
+            .unwrap();
+        let old_deadline = now + Duration::from_millis(1);
+        let rearm_time = now + Duration::from_micros(500);
+        due(&mut m, -20000);
+        let receipt = objects
+            .arm_timer_at(&m, arm_args(handle), TARGET, rearm_time)
+            .unwrap();
+        assert_eq!(receipt.generation, 2);
+        let new_deadline = rearm_time + Duration::from_millis(2);
+        assert_eq!(
+            objects
+                .poll_timer_wait_at(&m, &wait, TARGET, old_deadline)
+                .unwrap(),
+            TimerWaitPoll::Pending {
+                deadline: Some(new_deadline),
+                generation: 2
+            }
+        );
+        assert_eq!(
+            objects
+                .poll_timer_wait_at(&m, &wait, TARGET, new_deadline)
+                .unwrap(),
+            TimerWaitPoll::Completed
+        );
+        let receipt = objects
+            .arm_timer_at(&m, arm_args(handle), TARGET, new_deadline)
+            .unwrap();
+        assert_eq!(receipt.generation, 3);
+        assert_eq!(
+            objects.objects[0].state,
+            ObjectState::Timer {
+                manual_reset: true,
+                signaled: false,
+                armed: true
+            }
+        );
+        let next = objects
+            .retain_timer_wait(&m, [handle, 1, 0, 0], TARGET)
+            .unwrap();
+        assert_eq!(
+            objects
+                .poll_timer_wait_at(&m, &next, TARGET, new_deadline)
+                .unwrap(),
+            TimerWaitPoll::Pending {
+                deadline: Some(new_deadline + Duration::from_millis(2)),
+                generation: 3
+            }
+        );
+    }
+
+    #[test]
+    fn timer_identity_survives_close_until_last_retained_wait_completes() {
+        use std::time::Duration;
+        let (mut m, mut objects, handle) = timer_fixture();
+        let now = Instant::now();
+        due(&mut m, -10);
+        objects
+            .arm_timer_at(&m, arm_args(handle), TARGET, now)
+            .unwrap();
+        let a = objects
+            .retain_timer_wait(&m, [handle, 1, 0, 0], TARGET)
+            .unwrap();
+        let b = objects
+            .retain_timer_wait(&m, [handle, 1, 0, 0], TARGET)
+            .unwrap();
+        objects
+            .service(&mut m, 207, [handle, 0, 0, 0, 0], TARGET)
+            .unwrap();
+        assert!(!objects.is_timer_handle(handle));
+        assert_eq!(objects.objects.len(), 1);
+        assert_eq!(objects.timer_schedules.len(), 1);
+        let closed = objects.snapshot();
+        assert!(
+            objects
+                .arm_timer_at(&m, arm_args(handle), TARGET, now)
+                .is_err()
+        );
+        assert_eq!(objects.snapshot(), closed);
+        let deadline = now + Duration::from_micros(1);
+        assert_eq!(
+            objects
+                .poll_timer_wait_at(&m, &a, TARGET, deadline)
+                .unwrap(),
+            TimerWaitPoll::Completed
+        );
+        assert_eq!(objects.objects.len(), 1);
+        assert_eq!(
+            objects
+                .poll_timer_wait_at(&m, &b, TARGET, deadline)
+                .unwrap(),
+            TimerWaitPoll::Completed
+        );
+        assert!(objects.objects.is_empty());
+        assert!(objects.timer_schedules.is_empty());
+        assert!(objects.pending_timer_waits.is_empty());
+        assert!(objects.transitions.last().unwrap().destroyed);
+
+        let (mut m, mut objects, handle) = timer_fixture();
+        due(&mut m, -10);
+        objects
+            .arm_timer_at(&m, arm_args(handle), TARGET, now)
+            .unwrap();
+        objects
+            .service(&mut m, 207, [handle, 0, 0, 0, 0], TARGET)
+            .unwrap();
+        assert!(objects.objects.is_empty());
+        assert!(objects.timer_schedules.is_empty());
+    }
+
+    #[test]
+    fn timer_arm_policy_provenance_pointer_and_capacity_failures_are_transactional() {
+        let (mut m, mut objects, handle) = timer_fixture();
+        let now = Instant::now();
+        due(&mut m, -166666);
+        objects
+            .arm_timer_at(&m, arm_args(handle), TARGET, now)
+            .unwrap();
+        for argument in 0..8 {
+            let mut args = arm_args(handle);
+            args[argument] = match argument {
+                0 => handle + 4,
+                1 => DUE + 1,
+                3 => 0,
+                _ => 1,
+            };
+            let before = objects.snapshot();
+            let gprs = m.ctx.gpr;
+            assert!(
+                objects.arm_timer_at(&m, args, TARGET, now).is_err(),
+                "argument {argument}"
+            );
+            assert_eq!(objects.snapshot(), before);
+            assert_eq!(m.ctx.gpr, gprs);
+        }
+        for value in [0, 1, i64::MAX] {
+            due(&mut m, value);
+            let before = objects.snapshot();
+            assert!(
+                objects
+                    .arm_timer_at(&m, arm_args(handle), TARGET, now)
+                    .is_err()
+            );
+            assert_eq!(objects.snapshot(), before);
+        }
+        due(&mut m, -166666);
+        for register in (3..=10).chain(std::iter::once(13)) {
+            m.invalidate_gpr(register, 0x1234);
+            let before = objects.snapshot();
+            assert!(
+                objects
+                    .arm_timer_at(&m, arm_args(handle), TARGET, now)
+                    .is_err()
+            );
+            assert_eq!(objects.snapshot(), before);
+            assert_eq!(m.gpr_unknown_origin(register), Some(0x1234));
+            m.mark_gprs_known(1 << register);
+        }
+        m.exclusive_single_thread = false;
+        let before = objects.snapshot();
+        assert!(
+            objects
+                .arm_timer_at(&m, arm_args(handle), TARGET, now)
+                .is_err()
+        );
+        assert_eq!(objects.snapshot(), before);
+        m.exclusive_single_thread = true;
+        objects
+            .transitions
+            .resize(100_000, objects.transitions[0].clone());
+        let before = objects.snapshot();
+        assert!(
+            objects
+                .arm_timer_at(&m, arm_args(handle), TARGET, now)
+                .is_err()
+        );
+        assert_eq!(objects.snapshot(), before);
+        // First arm has the same audit precondition and cannot publish a schedule.
+        let (mut m, mut fresh, handle) = timer_fixture();
+        due(&mut m, -166666);
+        fresh
+            .transitions
+            .resize(100_000, fresh.transitions[0].clone());
+        let before = fresh.snapshot();
+        assert!(
+            fresh
+                .arm_timer_at(&m, arm_args(handle), TARGET, now)
+                .is_err()
+        );
+        assert_eq!(fresh.snapshot(), before);
+    }
+
+    #[test]
+    fn timer_wait_rejects_wrong_identity_caller_and_policy_before_expiration() {
+        let (mut m, mut objects, handle) = timer_fixture();
+        let now = Instant::now();
+        due(&mut m, -10);
+        objects
+            .arm_timer_at(&m, arm_args(handle), TARGET, now)
+            .unwrap();
+        for args in [
+            [handle, 0, 0, 0],
+            [handle, 1, 1, 0],
+            [handle, 1, 0, OUT],
+            [handle + 4, 1, 0, 0],
+        ] {
+            let before = objects.snapshot();
+            assert!(objects.retain_timer_wait(&m, args, TARGET).is_err());
+            assert_eq!(objects.snapshot(), before);
+        }
+        let (other_m, mut other, other_handle) = timer_fixture();
+        let foreign = other
+            .retain_timer_wait(&other_m, [other_handle, 1, 0, 0], TARGET)
+            .unwrap();
+        let before = objects.snapshot();
+        assert!(
+            objects
+                .poll_timer_wait_at(&m, &foreign, TARGET, now)
+                .is_err()
+        );
+        assert_eq!(objects.snapshot(), before);
+        objects.next_wait = u64::MAX;
+        assert!(
+            objects
+                .retain_timer_wait(&m, [handle, 1, 0, 0], TARGET)
+                .is_err()
+        );
+        assert_eq!(objects.snapshot(), before);
+        objects.next_wait = 1;
+        let wait = objects
+            .retain_timer_wait(&m, [handle, 1, 0, 0], TARGET)
+            .unwrap();
+        objects
+            .create_thread_handle(&mut m, 0x8000, OUT + 8, TARGET)
+            .unwrap();
+        m.memory.map(GuestAddr(0x8073), vec![1]).unwrap();
+        m.memory.store_u32(GuestAddr(0x1100), 0x8000).unwrap();
+        let before = objects.snapshot();
+        assert!(objects.poll_timer_wait_at(&m, &wait, TARGET, now).is_err());
+        assert_eq!(objects.snapshot(), before);
+    }
+
+    #[test]
+    fn expiration_and_ticket_completion_reserve_all_audit_records_before_commit() {
+        use std::time::Duration;
+        let (mut m, mut objects, handle) = timer_fixture();
+        let now = Instant::now();
+        due(&mut m, -10);
+        objects
+            .arm_timer_at(&m, arm_args(handle), TARGET, now)
+            .unwrap();
+        let a = objects
+            .retain_timer_wait(&m, [handle, 1, 0, 0], TARGET)
+            .unwrap();
+        let b = objects
+            .retain_timer_wait(&m, [handle, 1, 0, 0], TARGET)
+            .unwrap();
+        let deadline = now + Duration::from_micros(1);
+        objects
+            .transitions
+            .resize(99_999, objects.transitions[0].clone());
+        let before = objects.snapshot();
+        assert!(
+            objects
+                .poll_timer_wait_at(&m, &a, TARGET, deadline)
+                .is_err()
+        );
+        assert_eq!(objects.snapshot(), before);
+        objects.transitions.pop();
+        assert_eq!(
+            objects
+                .poll_timer_wait_at(&m, &a, TARGET, deadline)
+                .unwrap(),
+            TimerWaitPoll::Completed
+        );
+        assert_eq!(objects.transitions.len(), 100_000);
+        let before = objects.snapshot();
+        assert!(
+            objects
+                .poll_timer_wait_at(&m, &b, TARGET, deadline)
+                .is_err()
+        );
+        assert_eq!(objects.snapshot(), before);
     }
 
     #[test]
