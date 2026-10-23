@@ -663,6 +663,14 @@ pub fn emit_with_options(
                         false,
                     )
                 }
+                59 if xo & 31 == 29 && w & 1 == 0 => {
+                    let c = (w >> 6) & 31;
+                    floating_result(
+                        d,
+                        &format!("ppc_runtime::bounded_fmadds(m.ctx.fpr[{a}],m.ctx.fpr[{c}],m.ctx.fpr[{b}],m.ctx.fpscr)"),
+                        false,
+                    )
+                }
                 63 if [12, 815, 846].contains(&xo) && w & 1 == 0 && a == 0 => {
                     let name = match xo {
                         12 => "bounded_frsp",
@@ -687,6 +695,13 @@ pub fn emit_with_options(
                         d,
                         &format!("{name}(m.ctx.fpr[{a}],m.ctx.fpr[{b}],m.ctx.fpscr)"),
                         false,
+                    )
+                }
+                // PowerPC2.02 BookI4.6.4: FMR copies all64 bits, including
+                // NaN payloads, and leaves FPSCR/CR untouched when Rc is zero.
+                63 if xo == 72 && w & 1 == 0 && a == 0 => {
+                    format!(
+                        "let integer = m.fpr_has_integer_origin({b}); let bits = m.ctx.fpr[{b}].to_bits(); m.ctx.fpr[{d}] = f64::from_bits(bits); m.set_fpr_integer_origin({d},integer);"
                     )
                 }
                 63 if [40, 264].contains(&xo) && w & 1 == 0 && a == 0 => {

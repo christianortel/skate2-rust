@@ -2,6 +2,7 @@
 //! No host instruction interpreter or compatibility runtime is used.
 #![forbid(unsafe_code)]
 
+mod content_cache;
 mod content_files;
 mod counted_strings;
 mod event_wait;
@@ -18,6 +19,7 @@ mod tls;
 pub mod video;
 mod virtual_memory;
 
+pub use content_cache::{ContentCacheReadReceipt, ContentCacheReceipt, ContentCacheSnapshot};
 pub use content_files::{ContentFileSnapshot, ContentFilesSnapshot};
 pub use event_wait::EventWaitRequest;
 pub use named_objects::NamedObjectsSnapshot;
@@ -100,6 +102,12 @@ pub enum ServiceOutput {
     },
     TimerArmed {
         receipt: TimerArmReceipt,
+    },
+    ContentCacheConfigured {
+        receipt: ContentCacheReceipt,
+    },
+    ContentCacheRead {
+        receipt: ContentCacheReadReceipt,
     },
 }
 
@@ -394,6 +402,7 @@ impl Services for NativeKernel {
         let argument_count = match (library.as_str(), ordinal) {
             ("xam.xex", 977) => 1,
             ("xboxkrnl.exe", 310) => 1,
+            ("xboxkrnl.exe", 33) => 2,
             ("xboxkrnl.exe", 13) => 7,
             ("xboxkrnl.exe", 186 | 223) => 6,
             ("xboxkrnl.exe", 210 | 240 | 250) => 8,
@@ -430,6 +439,7 @@ impl Services for NativeKernel {
         // contract may remain unknown without fabricating values in evidence.
         let required = match (library.as_str(), ordinal) {
             ("xam.xex", 977) => 1 << 3,
+            ("xboxkrnl.exe", 33) => 0b11 << 3,
             ("xboxkrnl.exe", 132 | 198 | 302 | 404) => 1 << 3,
             ("xboxkrnl.exe", 299 | 300 | 303) => (1 << 3) | (1 << 4),
             ("xboxkrnl.exe", 204) => 0b1_1111 << 3,
@@ -512,6 +522,33 @@ impl Services for NativeKernel {
                     self.notify_thread_name(machine, target)?;
                     None
                 }
+                ("xboxkrnl.exe", 33) => {
+                    if !machine.exclusive_single_thread {
+                        return Err(Fault::ServiceUnavailable { target });
+                    }
+                    for value in &machine.ctx.gpr[3..5] {
+                        if *value != u64::from(*value as u32)
+                            && *value != *value as u32 as i32 as i64 as u64
+                        {
+                            return Err(Fault::ServiceUnavailable { target });
+                        }
+                    }
+                    self.calls
+                        .last_mut()
+                        .expect("call recorded")
+                        .outputs
+                        .try_reserve(1)
+                        .map_err(|_| Fault::ServiceUnavailable { target })?;
+                    let receipt = self
+                        .content_files
+                        .configure_cache([arguments[0], arguments[1]], target)?;
+                    self.calls
+                        .last_mut()
+                        .expect("call recorded")
+                        .outputs
+                        .push(ServiceOutput::ContentCacheConfigured { receipt });
+                    Some(0)
+                }
                 ("xboxkrnl.exe", 250) => {
                     self.thread_objects.validate_current(machine, target)?;
                     let next = self
@@ -560,10 +597,29 @@ impl Services for NativeKernel {
                 }
                 ("xboxkrnl.exe", 210 | 223 | 232 | 240 | 247) => {
                     let inputs = std::array::from_fn(|i| machine.ctx.gpr[3 + i] as u32);
-                    Some(
-                        self.content_files
-                            .service(machine, ordinal, inputs, target)?,
-                    )
+                    let before = self.content_files.cache_read_receipt().map(|r| r.sequence);
+                    if ordinal == 240 {
+                        self.calls
+                            .last_mut()
+                            .expect("call recorded")
+                            .outputs
+                            .try_reserve(1)
+                            .map_err(|_| Fault::ServiceUnavailable { target })?;
+                    }
+                    let result = self
+                        .content_files
+                        .service(machine, ordinal, inputs, target)?;
+                    if ordinal == 240
+                        && let Some(receipt) = self.content_files.cache_read_receipt()
+                        && Some(receipt.sequence) != before
+                    {
+                        self.calls.last_mut().expect("call recorded").outputs.push(
+                            ServiceOutput::ContentCacheRead {
+                                receipt: receipt.clone(),
+                            },
+                        );
+                    }
+                    Some(result)
                 }
                 ("xboxkrnl.exe", 207 | 209 | 212 | 213 | 215 | 218 | 242 | 243 | 253) => Some(
                     self.named_objects
@@ -649,6 +705,111 @@ impl Services for NativeKernel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn cache_configuration_checks_two_actual_inputs_before_real_allocation() {
+        let (mut m, mut k) = fixture();
+        let target = 0x2240;
+        k.imports.insert(target, ("xboxkrnl.exe".into(), 33));
+        m.exclusive_single_thread = true;
+        m.ctx.gpr[3..5].copy_from_slice(&[0, 256]);
+        m.invalidate_gpr(5, 0x1234); // Not an input to this verified call.
+        k.call(&mut m, target).unwrap();
+        assert_eq!(m.ctx.gpr[3], 0);
+        assert_eq!(m.gpr_unknown_origin(5), Some(0x1234));
+        let call = k.calls.last().unwrap();
+        assert_eq!(call.arguments, [Some(0), Some(256)]);
+        let [ServiceOutput::ContentCacheConfigured { receipt }] = call.outputs.as_slice() else {
+            panic!("missing allocation receipt");
+        };
+        assert_eq!(receipt.generation, 1);
+        assert_eq!(receipt.payload_capacity_bytes, 1_048_576);
+        assert_eq!(receipt.previous_capacity_bytes, 0);
+        let before = k.content_files_snapshot();
+        for case in 0..5 {
+            m.exclusive_single_thread = true;
+            m.ctx.gpr[3..5].copy_from_slice(&[0, 256]);
+            m.mark_gprs_known(0b11 << 3);
+            match case {
+                0 => m.ctx.gpr[3] = 1,
+                1 => m.ctx.gpr[4] = 257,
+                2 => m.ctx.gpr[4] |= 1_u64 << 40,
+                3 => m.invalidate_gpr(4, 0x5678),
+                _ => m.exclusive_single_thread = false,
+            }
+            let registers = m.ctx.gpr;
+            assert!(k.call(&mut m, target).is_err());
+            assert_eq!(m.ctx.gpr, registers);
+            assert_eq!(k.content_files_snapshot(), before);
+            let call = k.calls.last().unwrap();
+            assert!(!call.completed && call.result.is_none() && call.outputs.is_empty());
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn actual_cached_reads_emit_unique_receipts_without_reusing_prior_read_audit() {
+        let mut content = content_files::tests::Fixture::new();
+        let (_, mut k) = fixture();
+        let mut m = std::mem::take(&mut content.machine);
+        k.mount_game_content(&content.root).unwrap();
+        for (target, ordinal) in [(0x2200, 223), (0x2210, 240), (0x2220, 207), (0x2240, 33)] {
+            k.imports.insert(target, ("xboxkrnl.exe".into(), ordinal));
+        }
+        m.ctx.gpr[3..5].copy_from_slice(&[0, 256]);
+        k.call(&mut m, 0x2240).unwrap();
+        m.ctx.gpr[3..9].copy_from_slice(&[0x1000, 0x100001, 0x1020, 0x1010, 1, 0x60]);
+        k.call(&mut m, 0x2200).unwrap();
+        let handle = m.memory.load_u32(GuestAddr(0x1000)).unwrap();
+        m.memory.store_u64(GuestAddr(0x1400), 0).unwrap();
+        for sequence in 1..=2 {
+            m.ctx.gpr[3..11].copy_from_slice(&[
+                u64::from(handle),
+                0,
+                0,
+                0,
+                0x1010,
+                0x1300,
+                8,
+                0x1400,
+            ]);
+            k.call(&mut m, 0x2210).unwrap();
+            assert_eq!(
+                m.memory.read::<8>(GuestAddr(0x1300), 1).unwrap(),
+                *b"original"
+            );
+            let [ServiceOutput::ContentCacheRead { receipt }] =
+                k.calls.last().unwrap().outputs.as_slice()
+            else {
+                panic!("missing read receipt");
+            };
+            assert_eq!(receipt.sequence, sequence);
+            assert_eq!(receipt.read_bytes, 8);
+            assert_eq!(receipt.hit_blocks, u64::from(sequence == 2));
+            assert_eq!(receipt.miss_blocks, u64::from(sequence == 1));
+            assert_eq!(receipt.host_read_bytes == 0, sequence == 2);
+            assert_eq!(k.content_files_snapshot().handles[0].position, 8);
+        }
+        for (input_handle, length) in [(handle, 0), (0, 8)] {
+            m.ctx.gpr[3..11].copy_from_slice(&[
+                u64::from(input_handle),
+                0,
+                0,
+                0,
+                0x1010,
+                0x1300,
+                length,
+                0x1400,
+            ]);
+            k.call(&mut m, 0x2210).unwrap();
+            assert!(k.calls.last().unwrap().outputs.is_empty());
+        }
+        m.ctx.gpr[3] = u64::from(handle);
+        k.call(&mut m, 0x2220).unwrap();
+        assert_eq!(k.content_files_snapshot().cache.unwrap().resident_blocks, 0);
+    }
+
     #[test]
     fn native_file_dispatch_guards_console_registers_and_routes_owned_close() {
         let mut content = content_files::tests::Fixture::new();

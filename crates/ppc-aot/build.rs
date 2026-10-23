@@ -50,6 +50,8 @@ fn rotate_insert(source: u32, target: u32, shift: u32, begin: u32) -> u32 {
         | ((shift & 32) >> 4)
 }
 fn main() {
+    write_floating_fused_fixtures();
+    write_floating_move_fixtures();
     println!("cargo:rerun-if-changed=src/lib.rs");
     println!("cargo:rerun-if-changed=src/control.rs");
     println!("cargo:rerun-if-changed=src/effects.rs");
@@ -1771,4 +1773,61 @@ fn main() {
     let source =
         emitter::emit(&image, 0x1d0000, &functions).expect("native process fixtures translate");
     std::fs::write(out.join("process_threads.rs"), source).expect("write process fixtures");
+}
+
+fn write_floating_move_fixtures() {
+    let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    let mut image = Vec::new();
+    let mut functions = Vec::new();
+    let mut metadata = String::from("pub const CASES: &[(u32,usize,usize)] = &[\n");
+    for destination in 0..32 {
+        for source in 0..32 {
+            let address = 0x1e0000 + image.len() as u32;
+            let word: u32 = (63 << 26) | (destination << 21) | (source << 11) | (72 << 1);
+            image.extend_from_slice(&word.to_be_bytes());
+            image.extend_from_slice(&0x4e800020_u32.to_be_bytes());
+            functions.push(emitter::Function {
+                address,
+                instructions: 2,
+            });
+            metadata.push_str(&format!("({address},{destination},{source}),\n"));
+        }
+    }
+    metadata.push_str("];\n");
+    let mut source = emitter::emit(&image, 0x1e0000, &functions)
+        .expect("strict floating register move fixtures translate");
+    source.push_str(&metadata);
+    std::fs::write(out.join("floating_move.rs"), source).expect("write floating move fixtures");
+}
+
+fn write_floating_fused_fixtures() {
+    let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    let mut image = Vec::new();
+    let mut functions = Vec::new();
+    let mut metadata = String::from("pub const CASES: &[(u32,usize,usize,usize,usize)] = &[\n");
+    for d in 0..32 {
+        for (a, c, b) in [
+            ((d + 1) % 32, (d + 2) % 32, (d + 3) % 32),
+            (d, (d + 1) % 32, (d + 2) % 32),
+            ((d + 1) % 32, d, (d + 2) % 32),
+            ((d + 1) % 32, (d + 2) % 32, d),
+            (d, d, d),
+            ((d + 1) % 32, (d + 1) % 32, (d + 2) % 32),
+        ] {
+            let address = 0x1f0000 + image.len() as u32;
+            let word: u32 = (59 << 26) | (d << 21) | (a << 16) | (b << 11) | (c << 6) | (29 << 1);
+            image.extend_from_slice(&word.to_be_bytes());
+            image.extend_from_slice(&0x4e800020_u32.to_be_bytes());
+            functions.push(emitter::Function {
+                address,
+                instructions: 2,
+            });
+            metadata.push_str(&format!("({address},{d},{a},{c},{b}),\n"));
+        }
+    }
+    metadata.push_str("];\n");
+    let mut source = emitter::emit(&image, 0x1f0000, &functions)
+        .expect("strict single fused multiply-add fixtures translate");
+    source.push_str(&metadata);
+    std::fs::write(out.join("floating_fused.rs"), source).expect("write fused arithmetic fixtures");
 }

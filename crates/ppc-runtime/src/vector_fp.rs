@@ -161,6 +161,14 @@ pub fn min_max(a: [u8; 16], b: [u8; 16], maximum: bool) -> Result<[u8; 16], Faul
     })
 }
 
+/// Exact finite product-plus-sum parts, before any scalar result rounding.
+pub(super) fn single_fused_parts(a: u32, c: u32, b: u32) -> Result<(bool, u128, i32), Fault> {
+    // Scalar FMADDS shares the exact finite arithmetic, but applies its own
+    // FPSCR controls and final result/status update instead of vector policy.
+    let exact = sum(product(parts(a)?, parts(c)?), parts(b)?)?;
+    Ok((exact.negative, exact.magnitude, exact.scale))
+}
+
 /// One fused rounding: a*c+b, or -(a*c-b) for negative multiply-subtract.
 pub fn fused(
     a: [u8; 16],

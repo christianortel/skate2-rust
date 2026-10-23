@@ -1,6 +1,10 @@
 //! Synchronous, read-only access to explicitly mounted imported title content.
 //! Console arguments and guest structures are taken from original call sites;
 //! this is an owned native filesystem adapter, not a host NT ABI passthrough.
+use crate::content_cache::{
+    CacheError, ContentCacheReadReceipt, ContentCacheReceipt, ContentCacheSnapshot,
+    NativeContentCache,
+};
 use ppc_runtime::{Fault, GuestAddr, Machine};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -42,6 +46,8 @@ pub struct ContentFilesSnapshot {
     pub manifest_file_count: usize,
     pub next_handle: u32,
     pub handles: Vec<ContentFileSnapshot>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache: Option<ContentCacheSnapshot>,
 }
 
 #[derive(Deserialize)]
@@ -74,6 +80,7 @@ pub struct NativeContentFiles {
     mount: Option<Mount>,
     handles: Vec<OpenFile>,
     next_handle: u32,
+    cache: NativeContentCache,
 }
 
 impl Default for NativeContentFiles {
@@ -82,6 +89,7 @@ impl Default for NativeContentFiles {
             mount: None,
             handles: Vec::new(),
             next_handle: HANDLE_BASE,
+            cache: NativeContentCache::default(),
         }
     }
 }
@@ -240,7 +248,26 @@ impl NativeContentFiles {
             manifest_file_count: self.mount.as_ref().map_or(0, |m| m.files.len()),
             next_handle: self.next_handle,
             handles: self.handles.iter().map(|h| h.state.clone()).collect(),
+            cache: self.cache.snapshot(),
         }
+    }
+
+    /// Exact reached console request interpreted as a native content-read cache
+    /// policy. Windows retained read handles exclude host writes/replacement;
+    /// other platforms need their own content-stability contract before caching.
+    pub(super) fn configure_cache(
+        &mut self,
+        args: [u32; 2],
+        target: u32,
+    ) -> Result<ContentCacheReceipt, Fault> {
+        if !cfg!(windows) {
+            return Err(unavailable(target));
+        }
+        self.cache.configure(args).map_err(|_| unavailable(target))
+    }
+
+    pub(super) fn cache_read_receipt(&self) -> Option<&ContentCacheReadReceipt> {
+        self.cache.last_read()
     }
 
     pub fn is_file_handle_namespace(handle: u32) -> bool {
@@ -252,6 +279,7 @@ impl NativeContentFiles {
             return INVALID_HANDLE;
         };
         self.handles.remove(index);
+        self.cache.close(handle);
         SUCCESS
     }
 
@@ -458,18 +486,56 @@ impl NativeContentFiles {
             .try_reserve_exact(count)
             .map_err(|_| unavailable(target))?;
         bytes.resize(count, 0);
-        let read_result = open
-            .file
-            .seek(SeekFrom::Start(position))
-            .and_then(|_| open.file.read_exact(&mut bytes));
-        if let Err(error) = read_result {
-            return iosb(machine, status_out, status_for(&error), 0);
-        }
+        let cache_plan = if self.cache.configured() {
+            // Cache fills may read whole blocks around the requested range.
+            // Retain the original host cursor on success and failure. In
+            // particular Windows FileExt::seek_read does change that cursor,
+            // so it cannot be substituted as a cursor-preserving operation.
+            let mut saved_position = None;
+            let prepared = self.cache.prepare_read(
+                handle,
+                position,
+                open.state.bytes,
+                length,
+                &mut bytes,
+                |offset, buffer| {
+                    if saved_position.is_none() {
+                        saved_position = Some(open.file.stream_position()?);
+                    }
+                    open.file.seek(SeekFrom::Start(offset))?;
+                    open.file.read_exact(buffer)
+                },
+            );
+            if let Some(saved) = saved_position
+                && let Err(error) = open.file.seek(SeekFrom::Start(saved))
+            {
+                return iosb(machine, status_out, status_for(&error), 0);
+            }
+            match prepared {
+                Ok(plan) => Some(plan),
+                Err(CacheError::Unavailable) => return Err(unavailable(target)),
+                Err(CacheError::Host(error)) => {
+                    return iosb(machine, status_out, status_for(&error), 0);
+                }
+            }
+        } else {
+            let read_result = open
+                .file
+                .seek(SeekFrom::Start(position))
+                .and_then(|_| open.file.read_exact(&mut bytes));
+            if let Err(error) = read_result {
+                return iosb(machine, status_out, status_for(&error), 0);
+            }
+            None
+        };
         // Output ranges were validated before host I/O. The adapter's logical
         // cursor changes only after all guest outputs have committed.
         machine.memory.write_slice(GuestAddr(output), &bytes, 1)?;
         iosb(machine, status_out, SUCCESS, count as u32)?;
         open.state.position = position + count as u64;
+        if let Some(plan) = cache_plan {
+            self.cache.commit_read(plan);
+        }
         Ok(SUCCESS)
     }
 
@@ -575,6 +641,10 @@ pub(crate) mod tests {
 
     impl Fixture {
         pub(crate) fn new() -> Self {
+            Self::with_content(CONTENT)
+        }
+
+        fn with_content(content: &[u8]) -> Self {
             let temporary_root = std::env::temp_dir().canonicalize().unwrap();
             let tick = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -587,11 +657,11 @@ pub(crate) mod tests {
             ));
             fs::create_dir(&root).unwrap();
             fs::create_dir(root.join("data")).unwrap();
-            fs::write(root.join("data/Packet.BIN"), CONTENT).unwrap();
+            fs::write(root.join("data/Packet.BIN"), content).unwrap();
             fs::write(root.join("default.xex"), b"fixture xex").unwrap();
-            let manifest = serde_json::json!({"schema":1,"file_count":2,"total_bytes":CONTENT.len()+11,"files":[
+            let manifest = serde_json::json!({"schema":1,"file_count":2,"total_bytes":content.len()+11,"files":[
                 {"path":"default.xex","bytes":11,"sha256":format!("{:x}",Sha256::digest(b"fixture xex"))},
-                {"path":"data/Packet.BIN","bytes":CONTENT.len(),"sha256":format!("{:x}",Sha256::digest(CONTENT))}
+                {"path":"data/Packet.BIN","bytes":content.len(),"sha256":format!("{:x}",Sha256::digest(content))}
             ]});
             fs::write(
                 root.join("import-manifest.json"),
@@ -702,6 +772,161 @@ pub(crate) mod tests {
                 fs::remove_dir_all(path).unwrap();
             }
         }
+    }
+
+    #[test]
+    fn unconfigured_cache_is_absent_from_existing_snapshot_schema() {
+        let f = Fixture::new();
+        let snapshot = serde_json::to_value(f.files.snapshot()).unwrap();
+        assert!(snapshot.get("cache").is_none());
+        assert_eq!(snapshot.as_object().unwrap().len(), 5);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn native_cache_configuration_and_hits_preserve_host_cursor_and_guest_seek_semantics() {
+        let mut f = Fixture::new();
+        let handle = f.open();
+        f.files.handles[0].file.seek(SeekFrom::Start(7)).unwrap();
+        let before = f.files.snapshot();
+        let receipt = f.files.configure_cache([0, 256], TARGET).unwrap();
+        assert_eq!(receipt.payload_capacity_bytes, 1_048_576);
+        assert_eq!(before.handles, f.files.snapshot().handles);
+        assert_eq!(f.files.handles[0].file.stream_position().unwrap(), 7);
+        assert_eq!(f.read(handle, 5, Some(9)), SUCCESS);
+        assert_eq!(
+            f.machine.memory.read::<5>(GuestAddr(0x1300), 1).unwrap(),
+            *b"title"
+        );
+        assert_eq!(f.files.snapshot().handles[0].position, 14);
+        assert_eq!(f.files.handles[0].file.stream_position().unwrap(), 7);
+        let first = f.files.cache_read_receipt().unwrap().clone();
+        assert_eq!(
+            (
+                first.sequence,
+                first.hit_blocks,
+                first.miss_blocks,
+                first.host_read_bytes
+            ),
+            (1, 0, 1, CONTENT.len() as u64)
+        );
+        assert_eq!(f.read(handle, 5, Some(9)), SUCCESS);
+        assert_eq!(f.files.handles[0].file.stream_position().unwrap(), 7);
+        let hit = f.files.cache_read_receipt().unwrap();
+        assert_eq!(
+            (
+                hit.sequence,
+                hit.hit_blocks,
+                hit.miss_blocks,
+                hit.host_read_bytes
+            ),
+            (2, 1, 0, 0)
+        );
+        assert_eq!(f.read(handle, 50, None), SUCCESS);
+        assert_eq!(
+            f.machine.memory.load_u32(GuestAddr(0x1014)).unwrap(),
+            (CONTENT.len() - 14) as u32
+        );
+        let receipt = f.files.cache_read_receipt().unwrap().clone();
+        assert_eq!(receipt.requested_bytes, 50);
+        assert_eq!(receipt.read_bytes, CONTENT.len() - 14);
+        assert_eq!(receipt.host_read_bytes, 0);
+        assert_eq!(f.files.snapshot().handles[0].position, CONTENT.len() as u64);
+        assert_eq!(f.read(handle, 1, None), END_OF_FILE);
+        assert_eq!(f.files.cache_read_receipt(), Some(&receipt));
+        assert_eq!(f.read(handle, 0, Some(0)), SUCCESS);
+        assert_eq!(f.files.cache_read_receipt(), Some(&receipt));
+        assert_eq!(f.files.snapshot().handles[0].position, CONTENT.len() as u64);
+        assert_eq!(f.files.handles[0].file.stream_position().unwrap(), 7);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cache_rejects_bad_outputs_and_host_eof_without_publishing_partial_state() {
+        let data: Vec<u8> = (0..8209).map(|i| (i * 29 + i / 13) as u8).collect();
+        let mut f = Fixture::with_content(&data);
+        let handle = f.open();
+        f.files.configure_cache([0, 256], TARGET).unwrap();
+        assert_eq!(f.read(handle, 16, Some(0)), SUCCESS);
+        f.files.handles[0].file.seek(SeekFrom::Start(73)).unwrap();
+        let snapshot = f.files.snapshot();
+        let output = f.machine.memory.read::<32>(GuestAddr(0x1300), 1).unwrap();
+        assert!(
+            f.files
+                .service(
+                    &mut f.machine,
+                    240,
+                    [handle, 0, 0, 0, 0x1010, 0x1fff, 32, 0],
+                    TARGET
+                )
+                .is_err()
+        );
+        assert_eq!(f.files.snapshot(), snapshot);
+        assert_eq!(f.files.handles[0].file.stream_position().unwrap(), 73);
+        assert_eq!(
+            f.machine.memory.read::<32>(GuestAddr(0x1300), 1).unwrap(),
+            output
+        );
+
+        // Inject a mismatched verified length to force a real short host read
+        // at the final page without weakening production Windows share rules.
+        f.files.handles[0].state.bytes += 32;
+        let snapshot = f.files.snapshot();
+        assert_eq!(f.read(handle, 16, Some(8192)), IO_DEVICE_ERROR);
+        assert_eq!(f.files.snapshot(), snapshot);
+        assert_eq!(f.files.handles[0].file.stream_position().unwrap(), 73);
+        assert_eq!(
+            f.machine.memory.read::<32>(GuestAddr(0x1300), 1).unwrap(),
+            output
+        );
+        assert_eq!(f.machine.memory.load_u32(GuestAddr(0x1014)).unwrap(), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn real_file_cache_crosses_pages_and_drops_closed_handle_blocks() {
+        let data: Vec<u8> = (0..8209).map(|i| (i * 29 + i / 13) as u8).collect();
+        let mut f = Fixture::with_content(&data);
+        // The native policy is valid before a mount, without inventing reads.
+        let mut files = NativeContentFiles::default();
+        files.configure_cache([0, 256], TARGET).unwrap();
+        assert!(!files.snapshot().mounted);
+        files.mount(&f.root).unwrap();
+        f.files = files;
+        let handle = f.open();
+        f.machine
+            .memory
+            .map(GuestAddr(0x10000), vec![0xa5; 9000])
+            .unwrap();
+        f.machine.memory.store_u64(GuestAddr(0x1200), 4093).unwrap();
+        let args = [handle, 0, 0, 0, 0x1010, 0x10000, 5000, 0x1200];
+        assert_eq!(
+            f.files.service(&mut f.machine, 240, args, TARGET).unwrap(),
+            SUCCESS
+        );
+        assert_eq!(f.machine.memory.load_u32(GuestAddr(0x1014)).unwrap(), 4116);
+        assert_eq!(
+            f.machine
+                .memory
+                .read::<4116>(GuestAddr(0x10000), 1)
+                .unwrap()
+                .as_slice(),
+            &data[4093..]
+        );
+        assert_eq!(f.files.cache_read_receipt().unwrap().miss_blocks, 3);
+        assert_eq!(
+            f.files.service(&mut f.machine, 240, args, TARGET).unwrap(),
+            SUCCESS
+        );
+        assert_eq!(f.files.cache_read_receipt().unwrap().host_read_bytes, 0);
+        assert_eq!(f.files.cache_read_receipt().unwrap().hit_blocks, 3);
+        assert_eq!(f.files.close(handle), SUCCESS);
+        assert_eq!(f.files.snapshot().cache.unwrap().resident_blocks, 0);
+        let reopened = f.open();
+        assert_ne!(reopened, handle);
+        assert_eq!(f.read(reopened, 16, Some(0)), SUCCESS);
+        assert_eq!(f.files.cache_read_receipt().unwrap().miss_blocks, 1);
+        assert_eq!(f.files.cache_read_receipt().unwrap().handle, reopened);
     }
 
     #[test]

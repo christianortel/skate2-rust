@@ -1268,6 +1268,19 @@ pub fn bounded_fmuls(a: f64, b: f64, fpscr: u32) -> Result<(f64, u32), Fault> {
     )
 }
 
+/// Single fused multiply-add with exactly single-representable normal/zero
+/// operands. The exact product and aligned sum are rounded only once, with
+/// FPSCR status derived from that final result (PowerPC Book I 2.02, p.113).
+/// Oversized exact alignments, nondefault controls and exceptional inputs or
+/// results remain explicit faults; no host fused operation supplies the result.
+pub fn bounded_fmadds(a: f64, c: f64, b: f64, fpscr: u32) -> Result<(f64, u32), Fault> {
+    let a = exact_stfs(a, fpscr)?;
+    let c = exact_stfs(c, fpscr)?;
+    let b = exact_stfs(b, fpscr)?;
+    let (sign, magnitude, scale) = vector_fp::single_fused_parts(a, c, b)?;
+    rounded_result(sign, magnitude, scale, true, fpscr)
+}
+
 /// Finite normal/zero double addition with exponent gaps up to 74 bits.
 /// This bound keeps the exact aligned sum in u128; larger gaps fault rather
 /// than silently discard a contribution or guess floating status.
