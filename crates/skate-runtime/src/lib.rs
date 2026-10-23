@@ -397,6 +397,7 @@ impl Services for NativeKernel {
             ("xboxkrnl.exe", 232 | 247) => 0b1_1111 << 3,
             ("xboxkrnl.exe", 212 | 218) => (0b111 << 3) | (1 << 13),
             ("xboxkrnl.exe", 209 | 213) => 0b1111 << 3,
+            ("xboxkrnl.exe", 215) => 0b111 << 3,
             ("xboxkrnl.exe", 242) => (0b11 << 3) | (1 << 13),
             ("xboxkrnl.exe", 243) => 0b111 << 3,
             ("xboxkrnl.exe", 253) => (0b1111 << 3) | (1 << 13),
@@ -464,7 +465,7 @@ impl Services for NativeKernel {
                             .service(machine, ordinal, inputs, target)?,
                     )
                 }
-                ("xboxkrnl.exe", 207 | 209 | 212 | 213 | 218 | 242 | 243 | 253) => Some(
+                ("xboxkrnl.exe", 207 | 209 | 212 | 213 | 215 | 218 | 242 | 243 | 253) => Some(
                     self.named_objects
                         .service(machine, ordinal, arguments, target)?,
                 ),
@@ -1177,6 +1178,48 @@ mod tests {
         assert!(!failed.completed);
         assert_eq!(failed.result, None);
         assert_eq!(machine.ctx.gpr[3], u64::from(handle));
+    }
+
+    #[test]
+    fn timer_creation_routes_three_inputs_without_inventing_timer_progress() {
+        let (mut machine, mut kernel) = fixture();
+        machine.exclusive_single_thread = true;
+        machine
+            .memory
+            .map(GuestAddr(0x3000), vec![0xa5; 8])
+            .unwrap();
+        kernel.imports.insert(0x2060, ("xboxkrnl.exe".into(), 215));
+        machine.ctx.gpr[3..6].copy_from_slice(&[0x3000, 0, 0]);
+        machine.invalidate_gpr(5, 0x9000);
+        assert!(kernel.call(&mut machine, 0x2060).is_err());
+        assert!(kernel.named_objects_snapshot().objects.is_empty());
+        assert_eq!(
+            machine.memory.load_u32(GuestAddr(0x3000)).unwrap(),
+            0xa5a5_a5a5
+        );
+        machine.mark_gprs_known(1 << 5);
+        for register in [6, 7, 13] {
+            machine.invalidate_gpr(register, 0x9004);
+        }
+        kernel.call(&mut machine, 0x2060).unwrap();
+        assert_eq!(kernel.calls[1].result, Some(0));
+        assert_eq!(kernel.calls[1].arguments[3..], [None, None]);
+        let snapshot = kernel.named_objects_snapshot();
+        assert_eq!(
+            snapshot.objects[0].state,
+            named_objects::ObjectState::Timer {
+                manual_reset: true,
+                signaled: false,
+                armed: false,
+            }
+        );
+        assert_eq!(
+            snapshot.handles[0].handle,
+            machine.memory.load_u32(GuestAddr(0x3000)).unwrap()
+        );
+        for register in [6, 7, 13] {
+            assert_eq!(machine.gpr_unknown_origin(register), Some(0x9004));
+        }
     }
 
     #[test]

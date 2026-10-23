@@ -26,6 +26,13 @@ pub enum ObjectState {
         manual_reset: bool,
         signaled: bool,
     },
+    /// Creation owns an inactive timer. Arming, expiration and timer waits
+    /// require a native scheduling implementation and remain unavailable.
+    Timer {
+        manual_reset: bool,
+        signaled: bool,
+        armed: bool,
+    },
     /// The existing startup thread stays alive independently of its handles.
     Thread {
         address: u32,
@@ -136,7 +143,7 @@ impl NativeNamedObjects {
         let count = match ordinal {
             207 => 1,
             242 => 2,
-            212 | 218 | 243 => 3,
+            212 | 215 | 218 | 243 => 3,
             209 | 213 | 253 => 4,
             _ => return Err(unavailable(target)),
         };
@@ -194,6 +201,24 @@ impl NativeNamedObjects {
                     ObjectState::Semaphore {
                         count: args[2],
                         maximum: args[3],
+                    },
+                    target,
+                )
+            }
+            215 => {
+                // Reached console ABI: output, attributes, NotificationTimer.
+                // An inactive timer has no invented deadline or fired signal.
+                if args[1] != 0 || args[2] != 0 {
+                    return Err(unavailable(target));
+                }
+                self.create(
+                    machine,
+                    args[0],
+                    0,
+                    ObjectState::Timer {
+                        manual_reset: true,
+                        signaled: false,
+                        armed: false,
                     },
                     target,
                 )
@@ -406,7 +431,9 @@ impl NativeNamedObjects {
             }
             // This thread is still running. Waiting requires a real scheduler;
             // it cannot be reported as signaled or completed here.
-            ObjectState::Thread { .. } => return Err(unavailable(target)),
+            ObjectState::Thread { .. } | ObjectState::Timer { .. } => {
+                return Err(unavailable(target));
+            }
         }
         self.record("acquire", args[0], index, false);
         Ok(SUCCESS)
@@ -607,6 +634,115 @@ mod tests {
             Ok(SUCCESS)
         );
         machine.memory.load_u32(GuestAddr(OUT)).unwrap()
+    }
+
+    #[test]
+    fn timers_own_inactive_state_and_distinct_handles_without_scheduling_success() {
+        let (mut machine, mut objects) = fixture();
+        let mut handles = Vec::new();
+        for output in [OUT, OUT + 4] {
+            assert_eq!(
+                objects.service(&mut machine, 215, [output, 0, 0, 0, 0], TARGET),
+                Ok(SUCCESS)
+            );
+            handles.push(machine.memory.load_u32(GuestAddr(output)).unwrap());
+        }
+        assert_ne!(handles[0], handles[1]);
+        let state = objects.snapshot();
+        assert_eq!(state.objects.len(), 2);
+        assert_ne!(state.objects[0].id, state.objects[1].id);
+        assert!(state.objects.iter().all(|o| o.name.is_none()
+            && o.state
+                == ObjectState::Timer {
+                    manual_reset: true,
+                    signaled: false,
+                    armed: false,
+                }));
+        for handle in &handles {
+            assert!(
+                objects
+                    .service(&mut machine, 253, [*handle, 1, 0, 0, 0], TARGET)
+                    .is_err()
+            );
+            assert_eq!(objects.snapshot(), state);
+        }
+        // The original later arming import (250) is not admitted here.
+        assert!(
+            objects
+                .service(&mut machine, 250, [handles[0], OUT + 8, 0, 0, 0], TARGET)
+                .is_err()
+        );
+        assert_eq!(objects.snapshot(), state);
+        for handle in handles {
+            assert_eq!(
+                objects.service(&mut machine, 207, [handle, 0, 0, 0, 0], TARGET),
+                Ok(SUCCESS)
+            );
+            assert!(objects.snapshot().transitions.last().unwrap().destroyed);
+            assert_eq!(
+                objects.service(&mut machine, 207, [handle, 0, 0, 0, 0], TARGET),
+                Ok(INVALID_HANDLE)
+            );
+        }
+        assert!(objects.snapshot().objects.is_empty());
+        assert!(objects.snapshot().handles.is_empty());
+        assert_eq!(
+            objects.service(&mut machine, 215, [OUT, 0, 0, 0, 0], TARGET),
+            Ok(SUCCESS)
+        );
+        assert_eq!(objects.snapshot().objects[0].id, 3);
+        assert!(machine.memory.load_u32(GuestAddr(OUT)).unwrap() > state.handles[1].handle);
+    }
+
+    #[test]
+    fn timer_creation_faults_preserve_output_ownership_and_unused_registers() {
+        for variant in 0..14 {
+            let (mut machine, mut objects) = fixture();
+            let mut args = [OUT, 0, 0, 0, 0];
+            match variant {
+                0 => args[0] = 0,
+                1 => args[0] = OUT + 1,
+                2 => args[0] = 0x9990,
+                3 => args[1] = ATTR,
+                4 => args[2] = 1,
+                5 => args[2] = u32::MAX,
+                6..=8 => machine.invalidate_gpr(variant - 3, 0x7770),
+                9 => machine.exclusive_single_thread = false,
+                10 => objects.next_handle = 0x5000_0000,
+                11 => objects.next_object = u32::MAX,
+                12 => objects.handles.resize(
+                    LIMIT,
+                    ObjectHandle {
+                        handle: 0x7770,
+                        object_id: 1,
+                    },
+                ),
+                13 => args[0] = OUT + 256,
+                _ => unreachable!(),
+            }
+            let before = objects.snapshot();
+            let bytes = machine.memory.read::<256>(GuestAddr(OUT), 4).unwrap();
+            assert!(
+                objects.service(&mut machine, 215, args, TARGET).is_err(),
+                "case {variant}"
+            );
+            assert_eq!(objects.snapshot(), before, "case {variant}");
+            assert_eq!(
+                machine.memory.read::<256>(GuestAddr(OUT), 4).unwrap(),
+                bytes
+            );
+        }
+        let (mut machine, mut objects) = fixture();
+        for register in [6, 7, 13] {
+            machine.invalidate_gpr(register, 0x7770);
+        }
+        assert_eq!(
+            objects.service(&mut machine, 215, [OUT, 0, 0, 0, 0], TARGET),
+            Ok(SUCCESS)
+        );
+        for register in [6, 7, 13] {
+            assert_eq!(machine.gpr_unknown_origin(register), Some(0x7770));
+        }
     }
 
     #[test]

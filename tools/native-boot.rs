@@ -39,9 +39,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     )?;
     // Registration alone crosses 1,000 calls; retain a finite diagnostic limit.
     boot.machine.call_budget = 100_000;
-    // Parameter registration crosses the frozen 250,000-step checkpoint.
-    // Keep a finite diagnostic budget while running complete constructor batches.
-    let instruction_budget = 1_000_000;
+    // Frozen checkpoint52 reaches one million steps while traversing the
+    // constructor table after pool/static initialization. Retain a finite limit.
+    let instruction_budget = 2_000_000;
     boot.machine.instruction_budget = instruction_budget;
     let outcome =
         game::dispatch_with_services(&mut boot.machine, boot.loader.entry_point, &mut boot.kernel);
