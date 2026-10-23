@@ -31,6 +31,7 @@ pub struct AtomicCompareExchange {
 #[derive(Clone, Copy)]
 pub enum Kind {
     Increment,
+    Decrement,
     Exchange,
     Add,
     CompareExchange,
@@ -38,7 +39,7 @@ pub enum Kind {
 impl Kind {
     pub fn words(self) -> usize {
         match self {
-            Self::Increment => WORDS,
+            Self::Increment | Self::Decrement => WORDS,
             Self::Exchange => EXCHANGE_WORDS,
             Self::Add => ADD_WORDS,
             Self::CompareExchange => COMPARE_EXCHANGE_WORDS,
@@ -47,6 +48,7 @@ impl Kind {
     pub fn recognize(self, words: &[u32]) -> Option<Operation> {
         match self {
             Self::Increment => atomic_increment(words).map(Operation::Increment),
+            Self::Decrement => atomic_decrement(words).map(Operation::Decrement),
             Self::Exchange => atomic_exchange(words).map(Operation::Exchange),
             Self::Add => atomic_add(words).map(Operation::Add),
             Self::CompareExchange => atomic_compare_exchange(words).map(Operation::CompareExchange),
@@ -56,6 +58,7 @@ impl Kind {
 #[derive(Clone, Copy)]
 pub enum Operation {
     Increment(AtomicIncrement),
+    Decrement(AtomicIncrement),
     Exchange(AtomicExchange),
     Add(AtomicAdd),
     CompareExchange(AtomicCompareExchange),
@@ -63,7 +66,7 @@ pub enum Operation {
 impl Operation {
     pub fn words(self) -> usize {
         match self {
-            Self::Increment(_) => WORDS,
+            Self::Increment(_) | Self::Decrement(_) => WORDS,
             Self::Exchange(_) => EXCHANGE_WORDS,
             Self::Add(_) => ADD_WORDS,
             Self::CompareExchange(_) => COMPARE_EXCHANGE_WORDS,
@@ -73,6 +76,10 @@ impl Operation {
         match self {
             Self::Increment(b) => format!(
                 "m.reconstruct_atomic_increment(0x{pc:08x},{},{},{},{})?;",
+                b.address, b.result, b.saved, b.disable
+            ),
+            Self::Decrement(b) => format!(
+                "m.reconstruct_atomic_decrement(0x{pc:08x},{},{},{},{})?;",
                 b.address, b.result, b.saved, b.disable
             ),
             Self::Exchange(b) => format!(
@@ -186,6 +193,12 @@ pub fn atomic_exchange(words: &[u32]) -> Option<AtomicExchange> {
     })
 }
 pub fn atomic_increment(words: &[u32]) -> Option<AtomicIncrement> {
+    atomic_unit(words, 1)
+}
+pub fn atomic_decrement(words: &[u32]) -> Option<AtomicIncrement> {
+    atomic_unit(words, u16::MAX)
+}
+fn atomic_unit(words: &[u32], immediate: u16) -> Option<AtomicIncrement> {
     if words.len() != WORDS {
         return None;
     }
@@ -206,10 +219,10 @@ pub fn atomic_increment(words: &[u32]) -> Option<AtomicIncrement> {
         0x7c0000a6 | (saved as u32) << 21,   // mfmsr saved
         0x7c010164 | (disable as u32) << 21, // mtmsrd disable,1
         0x7c000028 | (result as u32) << 21 | (address as u32) << 11, // lwarx result,0,address
-        0x38000001 | (result as u32) << 21 | (result as u32) << 16, // addi result,result,1
+        0x38000000 | u32::from(immediate) | (result as u32) << 21 | (result as u32) << 16,
         0x7c00012d | (result as u32) << 21 | (address as u32) << 11, // stwcx. result,0,address
-        0x7c010164 | (saved as u32) << 21,   // mtmsrd saved,1
-        0x4082ffe8,                          // bne to first instruction
+        0x7c010164 | (saved as u32) << 21,                           // mtmsrd saved,1
+        0x4082ffe8,                                                  // bne to first instruction
     ];
     (words == expected).then_some(AtomicIncrement {
         address,

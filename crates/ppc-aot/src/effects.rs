@@ -26,10 +26,14 @@ pub fn gprs(word: u32) -> Option<(u32, u32)> {
         58 => (ea, rd | if word & 3 == 1 { ra } else { 0 }),
         62 => (ea | rd, if word & 3 == 1 { ra } else { 0 }),
         16 | 18 | 19 | 59 | 63 => (0, 0),
-        4 if word & 3 == 3 && [12, 28, 64, 68].contains(&((word >> 4) & 127)) => (ea | rb, 0),
+        4 if word & 3 == 3 && [12, 28, 64, 68, 80, 84].contains(&((word >> 4) & 127)) => {
+            (ea | rb, 0)
+        }
         4 if matches!(word & 0x7ff, 0x4c | 0x380) => (0, 0),
         4 if (word & 0x7ff == 780 && b == 0) || word & 0x7ff == 1024 => (0, 0),
         4 if matches!(word & 63, 46 | 47) => (0, 0),
+        4 if word & 63 == 43 => (0, 0),
+        5 if word & 0x210 == 0 => (0, 0),
         5 if matches!(word & 0x3d0, 0x90 | 0x1d0 | 0x2d0) => (0, 0),
         6 if matches!(word & 0x3d0, 0x280 | 0x2c0) => (0, 0),
         6 if word & 0x7f0 == 0x2b0 || (word & 0x7f0 == 0x670 && a == 0) => (0, 0),
@@ -45,7 +49,7 @@ pub fn gprs(word: u32) -> Option<(u32, u32)> {
             202 | 104 => (ra, rd),
             151 | 215 => (ea | rb | rd, 0),
             983 => (ea | rb, 0),
-            278 | 246 | 6 => (ea | rb, 0),
+            278 | 246 | 6 | 103 | 231 | 1014 => (ea | rb, 0),
             0 | 32 => (ra | rb, 0),
             339 | 371 => (0, rd),
             467 => (rd, 0),

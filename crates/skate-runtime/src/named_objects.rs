@@ -21,6 +21,11 @@ pub enum ObjectState {
         count: u32,
         maximum: u32,
     },
+    /// Native-owned event state. No blocking wait or waiter queue is implied.
+    Event {
+        manual_reset: bool,
+        signaled: bool,
+    },
     /// The existing startup thread stays alive independently of its handles.
     Thread {
         address: u32,
@@ -96,6 +101,16 @@ impl NativeNamedObjects {
         }
     }
 
+    pub(super) fn is_thread_handle(&self, handle: u32, thread: u32) -> bool {
+        self.index(handle).is_some_and(|index| {
+            self.objects[index].state == ObjectState::Thread { address: thread }
+        })
+    }
+
+    pub(super) fn contains_handle(&self, handle: u32) -> bool {
+        self.index(handle).is_some()
+    }
+
     fn thread(&self, machine: &Machine, target: u32) -> Result<u32, Fault> {
         machine.require_known_gprs(1 << 13)?;
         if self.thread == 0
@@ -122,7 +137,7 @@ impl NativeNamedObjects {
             207 => 1,
             242 => 2,
             212 | 218 | 243 => 3,
-            213 | 253 => 4,
+            209 | 213 | 253 => 4,
             _ => return Err(unavailable(target)),
         };
         machine.require_known_gprs(((1 << count) - 1) << 3)?;
@@ -134,6 +149,24 @@ impl NativeNamedObjects {
             .try_reserve(1)
             .map_err(|_| unavailable(target))?;
         match ordinal {
+            209 => {
+                // Exact console wrapper: output, object attributes, event type,
+                // initial state. Only unnamed events and Boolean initial state
+                // are admitted; desktop access/security arguments do not apply.
+                if args[1] != 0 || args[2] > 1 || args[3] > 1 {
+                    return Err(unavailable(target));
+                }
+                self.create(
+                    machine,
+                    args[0],
+                    0,
+                    ObjectState::Event {
+                        manual_reset: args[2] == 0,
+                        signaled: args[3] != 0,
+                    },
+                    target,
+                )
+            }
             212 => {
                 let thread = self.thread(machine, target)?;
                 if args[2] > 1 {
@@ -358,6 +391,19 @@ impl NativeNamedObjects {
                 }
                 *count -= 1;
             }
+            ObjectState::Event {
+                manual_reset,
+                signaled,
+            } => {
+                if !*signaled {
+                    return Err(unavailable(target));
+                }
+                // The current caller consumes an already available signal;
+                // no other thread is made runnable or scheduling fabricated.
+                if !*manual_reset {
+                    *signaled = false;
+                }
+            }
             // This thread is still running. Waiting requires a real scheduler;
             // it cannot be reported as signaled or completed here.
             ObjectState::Thread { .. } => return Err(unavailable(target)),
@@ -561,6 +607,129 @@ mod tests {
             Ok(SUCCESS)
         );
         machine.memory.load_u32(GuestAddr(OUT)).unwrap()
+    }
+
+    #[test]
+    fn event_signals_have_real_reset_and_handle_lifetimes() {
+        for manual_reset in [false, true] {
+            for initially_signaled in [false, true] {
+                let (mut machine, mut objects) = fixture();
+                let event_type = u32::from(!manual_reset);
+                assert_eq!(
+                    objects.service(
+                        &mut machine,
+                        209,
+                        [OUT, 0, event_type, u32::from(initially_signaled), 0],
+                        TARGET,
+                    ),
+                    Ok(SUCCESS)
+                );
+                let handle = machine.memory.load_u32(GuestAddr(OUT)).unwrap();
+                let created = objects.snapshot();
+                assert_eq!(
+                    created.objects[0].state,
+                    ObjectState::Event {
+                        manual_reset,
+                        signaled: initially_signaled,
+                    }
+                );
+                assert_eq!(created.transitions[0].operation, "create");
+                assert_ne!(handle, OUT);
+                let wait = [handle, 1, 0, 0, 0];
+                let result = objects.service(&mut machine, 253, wait, TARGET);
+                if initially_signaled {
+                    assert_eq!(result, Ok(SUCCESS));
+                    assert_eq!(
+                        objects.snapshot().objects[0].state,
+                        ObjectState::Event {
+                            manual_reset,
+                            signaled: manual_reset,
+                        }
+                    );
+                } else {
+                    assert!(result.is_err());
+                    assert_eq!(objects.snapshot(), created);
+                }
+                let before_second_wait = objects.snapshot();
+                let second = objects.service(&mut machine, 253, wait, TARGET);
+                if initially_signaled && manual_reset {
+                    assert_eq!(second, Ok(SUCCESS));
+                } else {
+                    assert!(second.is_err());
+                    assert_eq!(objects.snapshot(), before_second_wait);
+                }
+                assert_eq!(
+                    objects.service(&mut machine, 207, [handle, 0, 0, 0, 0], TARGET),
+                    Ok(SUCCESS)
+                );
+                let closed = objects.snapshot();
+                assert!(closed.objects.is_empty() && closed.handles.is_empty());
+                assert!(closed.transitions.last().unwrap().destroyed);
+                assert_eq!(
+                    objects.service(&mut machine, 207, [handle, 0, 0, 0, 0], TARGET),
+                    Ok(INVALID_HANDLE)
+                );
+                assert_eq!(objects.snapshot(), closed);
+            }
+        }
+    }
+
+    #[test]
+    fn event_creation_rejects_unknown_inputs_and_faults_before_ownership_or_output() {
+        for variant in 0..14 {
+            let (mut machine, mut objects) = fixture();
+            let mut args = [OUT, 0, 1, 0, 0];
+            match variant {
+                0 => args[0] = 0,
+                1 => args[0] = OUT + 1,
+                2 => args[0] = 0x9990,
+                3 => args[1] = ATTR,
+                4 => args[2] = 2,
+                5 => args[3] = 2,
+                6..=9 => machine.invalidate_gpr(variant - 3, 0x7770),
+                10 => machine.exclusive_single_thread = false,
+                11 => objects.next_handle = 0x5000_0000,
+                12 => objects.next_object = u32::MAX,
+                13 => objects.handles.resize(
+                    LIMIT,
+                    ObjectHandle {
+                        handle: 0x7770,
+                        object_id: 1,
+                    },
+                ),
+                _ => unreachable!(),
+            }
+            let before = objects.snapshot();
+            let bytes = machine.memory.read::<256>(GuestAddr(OUT), 4).unwrap();
+            assert!(
+                objects.service(&mut machine, 209, args, TARGET).is_err(),
+                "case {variant}"
+            );
+            assert_eq!(objects.snapshot(), before, "case {variant}");
+            assert_eq!(
+                machine.memory.read::<256>(GuestAddr(OUT), 4).unwrap(),
+                bytes
+            );
+        }
+    }
+
+    #[test]
+    fn unnamed_events_have_distinct_identity_and_do_not_require_unused_registers() {
+        let (mut machine, mut objects) = fixture();
+        machine.invalidate_gpr(7, 0x7770);
+        machine.invalidate_gpr(13, 0x7774);
+        for output in [OUT, OUT + 4] {
+            assert_eq!(
+                objects.service(&mut machine, 209, [output, 0, 1, 0, 0], TARGET),
+                Ok(SUCCESS)
+            );
+        }
+        let state = objects.snapshot();
+        assert_eq!(state.objects.len(), 2);
+        assert_ne!(state.handles[0].handle, state.handles[1].handle);
+        assert_ne!(state.handles[0].object_id, state.handles[1].object_id);
+        assert!(state.objects.iter().all(|o| o.name.is_none()));
+        assert!(!machine.gpr_known(7) && !machine.gpr_known(13));
     }
 
     #[test]

@@ -23,6 +23,9 @@ pub struct EmitOptions<'a> {
     /// Explicit starts of exact seven-word native atomic-increment blocks.
     /// Generic MSR/reservation opcodes remain unsupported.
     pub native_atomic_blocks: &'a [u32],
+    /// Separate exact seven-word decrement idiom; increment opt-in cannot
+    /// select this signed-immediate operation.
+    pub native_decrement_blocks: &'a [u32],
     /// Separate exact six-word exchange idiom; never selected by increment opt-in.
     pub native_exchange_blocks: &'a [u32],
     /// Separate exact seven-word register-add idiom. Increment/exchange
@@ -135,6 +138,12 @@ pub fn emit_with_options(
         .native_atomic_blocks
         .iter()
         .map(|&pc| (pc, native_block::Kind::Increment))
+        .chain(
+            options
+                .native_decrement_blocks
+                .iter()
+                .map(|&pc| (pc, native_block::Kind::Decrement)),
+        )
         .chain(
             options
                 .native_exchange_blocks
@@ -493,7 +502,7 @@ pub fn emit_with_options(
                     };
                     format!("m.ctx.gpr[{d}] = {base}.wrapping_add({imm}_i64 as u64);")
                 }
-                32 => format!("m.ctx.gpr[{d}] = u64::from(m.memory.load_u32(m.ea({a},{imm}))?);"),
+                32 => format!("m.ctx.gpr[{d}] = u64::from(m.memory.load_u32_ram(m.ea({a},{imm}))?);"),
                 33 if a != 0 && a != d => format!(
                     "let ea = m.ea({a},{imm}); let value = m.memory.load_u32(ea)?; m.ctx.gpr[{d}] = u64::from(value); m.ctx.gpr[{a}] = u64::from(ea.0);"
                 ),
@@ -520,7 +529,7 @@ pub fn emit_with_options(
                     )
                 }
                 54 => format!("m.memory.store_u64(m.ea({a},{imm}),m.ctx.fpr[{d}].to_bits())?;"),
-                62 if w & 3 == 0 => format!("m.memory.store_u64(m.ea({a},{imm}),m.ctx.gpr[{d}])?;"),
+                62 if w & 3 == 0 => format!("m.memory.store_u64_ram(m.ea({a},{imm}),m.ctx.gpr[{d}])?;"),
                 58 if w & 3 == 1 && a != 0 && a != d => format!(
                     "let ea = m.ea({a},{}); let value = m.memory.load_u64(ea)?; m.ctx.gpr[{d}] = value; m.ctx.gpr[{a}] = u64::from(ea.0);",
                     imm & !3
@@ -948,6 +957,33 @@ pub fn emit_with_options(
                 31 if xo == 6 && w & 1 == 0 => format!(
                     "let shift = (m.indexed_ea({a},{b}).0 & 15) as u8; for lane in 0..16 {{ m.ctx.vr[{d}][lane] = shift + lane as u8; }}"
                 ),
+                31 if xo == 103 && w & 1 == 0 => format!(
+                    "m.ctx.vr[{d}] = m.memory.read::<16>(GuestAddr(m.indexed_ea({a},{b}).0 & !15),16)?;"
+                ),
+                31 if xo == 231 && w & 1 == 0 => format!(
+                    "m.memory.write(GuestAddr(m.indexed_ea({a},{b}).0 & !15),m.ctx.vr[{d}],16)?;"
+                ),
+                // The reached Xenon DCBZL / DCBZ128 encoding, not plain DCBZ.
+                // Guest memory is ordinary owned RAM; no cache/MMIO state is modeled.
+                31 if xo == 1014 && d == 1 && w & 1 == 0 => format!(
+                    "m.memory.write(GuestAddr(m.indexed_ea({a},{b}).0 & !127),[0;128],128)?;"
+                ),
+                4 if w & 63 == 43 => {
+                    let control = ((w >> 6) & 31) as usize;
+                    format!("let left = m.ctx.vr[{a}]; let right = m.ctx.vr[{b}]; let control = m.ctx.vr[{control}]; m.ctx.vr[{d}] = std::array::from_fn(|i| {{ let index = usize::from(control[i] & 31); if index < 16 {{ left[index] }} else {{ right[index - 16] }} }});")
+                }
+                5 if w & 0x210 == 0 => {
+                    let destination = d | (((w >> 2) & 3) as usize * 32);
+                    let left = a | (((w >> 5) & 1) as usize * 32) | (((w >> 10) & 1) as usize * 64);
+                    let right = b | ((w & 3) as usize * 32);
+                    let control = ((w >> 6) & 7) as usize;
+                    format!("let left = m.ctx.vr[{left}]; let right = m.ctx.vr[{right}]; let control = m.ctx.vr[{control}]; m.ctx.vr[{destination}] = std::array::from_fn(|i| {{ let index = usize::from(control[i] & 31); if index < 16 {{ left[index] }} else {{ right[index - 16] }} }});")
+                }
+                4 if matches!(w & 0x7f3, 0x503 | 0x543) => {
+                    let v = d | (((w >> 2) & 3) as usize * 32);
+                    let method = if w & 0x7f3 == 0x503 { "store_vector_left" } else { "store_vector_right" };
+                    format!("m.memory.{method}(m.indexed_ea({a},{b}),m.ctx.vr[{v}])?;")
+                }
                 4 if w & 3 == 3 && (w >> 4) & 127 == 12 => {
                     let v = d | (((w >> 2) & 3) as usize * 32);
                     format!(

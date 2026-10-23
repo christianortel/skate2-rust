@@ -64,6 +64,14 @@ foreach ($entry in $state.runtime_source_sha256.PSObject.Properties) {
     }
     Assert-Digest (Join-Path $projectRoot "crates/$($parts[0])/src/$($parts[1])") $entry.Value
 }
+if ($null -ne $state.runtime_manifest_sha256) {
+    foreach ($entry in $state.runtime_manifest_sha256.PSObject.Properties) {
+        if ($entry.Name -notin @('native-platform', 'ppc-runtime', 'skate-runtime', 'skate-import')) {
+            throw 'Unexpected runtime manifest key in execution report.'
+        }
+        Assert-Digest (Join-Path $projectRoot "crates/$($entry.Name)/Cargo.toml") $entry.Value
+    }
+}
 
 $files = [ordered]@{
     'execution.json' = $reportPath

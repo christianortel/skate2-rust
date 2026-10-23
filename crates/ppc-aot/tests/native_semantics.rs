@@ -365,11 +365,20 @@ fn compiled_doubleword_byte_and_integer_operations_preserve_guest_endianness() {
     assert_eq!((m.ctx.gpr[9], m.ctx.gpr[10]), (0, 0));
     let mut m = machine();
     m.ctx.gpr[3] = 0x2004;
+    m.ctx.gpr[4] = 0x0123456789abcdef;
     assert!(matches!(
         fixture::dispatch(&mut m, 0x1160),
         Err(Fault::Misaligned { alignment: 8, .. })
     ));
-    assert_eq!(m.memory.read::<16>(GuestAddr(0x2000), 1).unwrap(), [0; 16]);
+    // Ordinary STD completes; the following LD still uses its separately
+    // bounded aligned-load contract and must fault before reading a value.
+    assert_eq!(m.last_pc, Some(0x1164));
+    assert_eq!(
+        m.memory.read::<16>(GuestAddr(0x2000), 1).unwrap(),
+        [
+            0, 0, 0, 0, 1, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0, 0, 0, 0
+        ]
+    );
 }
 
 #[test]

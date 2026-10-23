@@ -6,6 +6,7 @@ mod content_files;
 mod counted_strings;
 mod named_objects;
 mod synchronization;
+mod thread_objects;
 mod time;
 mod timebase;
 mod tls;
@@ -21,6 +22,7 @@ use skate_import::{
     xex_image::extract_image,
 };
 use std::collections::BTreeMap;
+pub use thread_objects::{ThreadObjectsSnapshot, ThreadTransition};
 pub use timebase::{SKATE2_TIMEBASE_HZ, TimebaseRead, TimebaseSnapshot};
 pub use virtual_memory::PhysicalAllocationSnapshot;
 
@@ -36,6 +38,8 @@ pub struct BootLayout {
     pub processor_control: u32,
     pub initial_thread: u32,
     pub initial_thread_id: u32,
+    /// Opaque native object-type identity; no console structure is fabricated.
+    pub thread_type_identity: u32,
 }
 impl Default for BootLayout {
     fn default() -> Self {
@@ -48,6 +52,7 @@ impl Default for BootLayout {
             processor_control: 0x71300000,
             initial_thread: 0x71400000,
             initial_thread_id: 1,
+            thread_type_identity: 0x71500000,
         }
     }
 }
@@ -88,6 +93,7 @@ pub struct NativeKernel {
     named_objects: named_objects::NativeNamedObjects,
     content_files: content_files::NativeContentFiles,
     timebase: timebase::NativeTimebase,
+    thread_objects: thread_objects::NativeThreadObjects,
     pub calls: Vec<ServiceCall>,
 }
 
@@ -185,6 +191,26 @@ impl BootState {
             GuestAddr(module_import.value_address),
             layout.module_export_cell,
         )?;
+        // Resolve the reached symbolic data import to a native type identity.
+        // It is an opaque token, never a guessed X_OBJECT_TYPE memory layout.
+        let thread_type_import = loader
+            .libraries
+            .iter()
+            .filter(|library| library.name == "xboxkrnl.exe")
+            .flat_map(|library| &library.imports)
+            .find(|entry| entry.ordinal == 27 && entry.thunk_address.is_none())
+            .ok_or("supported executable thread-object type import missing")?;
+        if machine
+            .memory
+            .load_u32(GuestAddr(thread_type_import.value_address))?
+            != 0x0001_001b
+        {
+            return Err("supported executable thread-object type import encoding mismatch".into());
+        }
+        machine.memory.store_u32(
+            GuestAddr(thread_type_import.value_address),
+            layout.thread_type_identity,
+        )?;
         machine.ctx.gpr[1] = u64::from(layout.stack_base + loader.default_stack_size - 256);
         machine.ctx.lr = 0xffff_fffc;
         let imports = loader
@@ -216,6 +242,10 @@ impl BootState {
             named_objects: named_objects::NativeNamedObjects::new(layout.initial_thread),
             content_files: content_files::NativeContentFiles::default(),
             timebase: timebase::NativeTimebase::default(),
+            thread_objects: thread_objects::NativeThreadObjects::new(
+                layout.initial_thread,
+                layout.thread_type_identity,
+            ),
             calls: Vec::new(),
         };
         Ok(Self {
@@ -228,6 +258,9 @@ impl BootState {
 }
 
 impl NativeKernel {
+    pub fn thread_objects_snapshot(&self) -> ThreadObjectsSnapshot {
+        self.thread_objects.snapshot()
+    }
     /// Samples from the real monotonic clock owned by this native title kernel.
     pub fn timebase_snapshot(&self) -> TimebaseSnapshot {
         self.timebase.snapshot()
@@ -363,10 +396,13 @@ impl Services for NativeKernel {
             ("xboxkrnl.exe", 240) => 0xff << 3,
             ("xboxkrnl.exe", 232 | 247) => 0b1_1111 << 3,
             ("xboxkrnl.exe", 212 | 218) => (0b111 << 3) | (1 << 13),
-            ("xboxkrnl.exe", 213) => 0b1111 << 3,
+            ("xboxkrnl.exe", 209 | 213) => 0b1111 << 3,
             ("xboxkrnl.exe", 242) => (0b11 << 3) | (1 << 13),
             ("xboxkrnl.exe", 243) => 0b111 << 3,
             ("xboxkrnl.exe", 253) => (0b1111 << 3) | (1 << 13),
+            ("xboxkrnl.exe", 272 | 151) => (0b111 << 3) | (1 << 13),
+            ("xboxkrnl.exe", 153) => (0b11 << 3) | (1 << 13),
+            ("xboxkrnl.exe", 261) => (1 << 3) | (1 << 13),
             _ => return Err(Fault::ServiceUnavailable { target }),
         };
         machine.require_known_gprs(required)?;
@@ -404,6 +440,13 @@ impl Services for NativeKernel {
             None
         } else {
             let word_result = match (library.as_str(), ordinal) {
+                ("xboxkrnl.exe", 272 | 261 | 153 | 151) => self.thread_objects.service(
+                    machine,
+                    &self.named_objects,
+                    ordinal,
+                    arguments,
+                    target,
+                )?,
                 ("xboxkrnl.exe", 207)
                     if content_files::NativeContentFiles::is_file_handle_namespace(
                         arguments[0],
@@ -421,7 +464,7 @@ impl Services for NativeKernel {
                             .service(machine, ordinal, inputs, target)?,
                     )
                 }
-                ("xboxkrnl.exe", 207 | 212 | 213 | 218 | 242 | 243 | 253) => Some(
+                ("xboxkrnl.exe", 207 | 209 | 212 | 213 | 218 | 242 | 243 | 253) => Some(
                     self.named_objects
                         .service(machine, ordinal, arguments, target)?,
                 ),
@@ -608,6 +651,7 @@ mod tests {
             named_objects: named_objects::NativeNamedObjects::new(0x4000),
             content_files: content_files::NativeContentFiles::default(),
             timebase: timebase::NativeTimebase::default(),
+            thread_objects: thread_objects::NativeThreadObjects::new(0x4000, 0x9000),
             calls: Vec::new(),
         };
         (machine, kernel)
@@ -1133,6 +1177,45 @@ mod tests {
         assert!(!failed.completed);
         assert_eq!(failed.result, None);
         assert_eq!(machine.ctx.gpr[3], u64::from(handle));
+    }
+
+    #[test]
+    fn event_creation_routes_four_inputs_without_concretizing_other_registers() {
+        let (mut machine, mut kernel) = fixture();
+        machine.exclusive_single_thread = true;
+        machine
+            .memory
+            .map(GuestAddr(0x3000), vec![0xa5; 8])
+            .unwrap();
+        kernel.imports.insert(0x2060, ("xboxkrnl.exe".into(), 209));
+        machine.ctx.gpr[3..7].copy_from_slice(&[0x3000, 0, 1, 0]);
+        machine.invalidate_gpr(6, 0x9000);
+        assert!(kernel.call(&mut machine, 0x2060).is_err());
+        assert!(kernel.named_objects_snapshot().objects.is_empty());
+        assert_eq!(
+            machine.memory.load_u32(GuestAddr(0x3000)).unwrap(),
+            0xa5a5_a5a5
+        );
+        assert!(!kernel.calls[0].completed);
+        machine.mark_gprs_known(1 << 6);
+        machine.invalidate_gpr(7, 0x9004);
+        machine.invalidate_gpr(13, 0x9008);
+        kernel.call(&mut machine, 0x2060).unwrap();
+        assert_eq!(kernel.calls[1].result, Some(0));
+        assert_eq!(kernel.calls[1].arguments[4], None);
+        let snapshot = kernel.named_objects_snapshot();
+        assert_eq!(
+            snapshot.objects[0].state,
+            named_objects::ObjectState::Event {
+                manual_reset: false,
+                signaled: false,
+            }
+        );
+        assert_eq!(
+            snapshot.handles[0].handle,
+            machine.memory.load_u32(GuestAddr(0x3000)).unwrap()
+        );
+        assert!(!machine.gpr_known(7) && !machine.gpr_known(13));
     }
 
     #[test]

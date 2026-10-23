@@ -41,7 +41,8 @@ struct Region {
 }
 
 /// Sparse host allocations, independent of guest addresses or host pointer width.
-/// Scalar accesses must be naturally aligned and cannot span mappings.
+/// Scalar structure accesses are naturally aligned. Explicit ordinary-RAM
+/// instruction helpers also admit unaligned accesses; no access spans mappings.
 #[derive(Clone, Debug, Default)]
 pub struct GuestMemory {
     regions: Vec<Region>,
@@ -198,6 +199,30 @@ impl GuestMemory {
     pub fn load_u32(&self, address: GuestAddr) -> Result<u32, Fault> {
         Ok(u32::from_be_bytes(self.read(address, 4)?))
     }
+    /// Ordinary big-endian RAM word load, including unaligned addresses.
+    /// All mappings here are owned RAM; MMIO and special cache attributes are
+    /// unsupported. Retain this restriction if other region types are added.
+    /// Native structures and reservation operations use the aligned API above.
+    pub fn load_u32_ram(&self, address: GuestAddr) -> Result<u32, Fault> {
+        Self::validate_ram_scalar_boundary(address, 4)?;
+        Ok(u32::from_be_bytes(self.read(address, 1)?))
+    }
+    fn validate_ram_scalar_boundary(address: GuestAddr, width: u32) -> Result<(), Fault> {
+        let last = address.0.checked_add(width - 1).ok_or(Fault::Unmapped {
+            address,
+            length: width as usize,
+        })?;
+        // The admitted 32-bit address space has 256 MiB segments. Ordinary
+        // big-endian scalar accesses may be unaligned within a segment, but
+        // crossing a segment still raises an alignment exception (Book III 5.5.8).
+        if address.0 >> 28 != last >> 28 {
+            return Err(Fault::Misaligned {
+                address,
+                alignment: width,
+            });
+        }
+        Ok(())
+    }
     /// Load the addressed suffix of one aligned vector into its left bytes,
     /// zeroing the tail. Bytes before the effective address are not accessed.
     pub fn load_vector_left(&self, address: GuestAddr) -> Result<[u8; 16], Fault> {
@@ -219,6 +244,21 @@ impl GuestMemory {
         }
         Ok(value)
     }
+    /// Store the leading vector bytes into the addressed suffix of its aligned
+    /// block. Bytes before the effective address are neither read nor written.
+    pub fn store_vector_left(&mut self, address: GuestAddr, value: [u8; 16]) -> Result<(), Fault> {
+        let length = 16 - (address.0 & 15) as usize;
+        self.write_slice(address, &value[..length], 1)
+    }
+    /// Store trailing vector bytes into the aligned prefix before the effective
+    /// address. An aligned effective address performs no memory access.
+    pub fn store_vector_right(&mut self, address: GuestAddr, value: [u8; 16]) -> Result<(), Fault> {
+        let length = (address.0 & 15) as usize;
+        if length != 0 {
+            self.write_slice(GuestAddr(address.0 & !15), &value[16 - length..], 1)?;
+        }
+        Ok(())
+    }
     pub fn store_u32(&mut self, address: GuestAddr, value: u32) -> Result<(), Fault> {
         self.write(address, value.to_be_bytes(), 4)
     }
@@ -227,6 +267,13 @@ impl GuestMemory {
     }
     pub fn store_u64(&mut self, address: GuestAddr, value: u64) -> Result<(), Fault> {
         self.write(address, value.to_be_bytes(), 8)
+    }
+    /// Ordinary big-endian RAM doubleword store. Validate all eight bytes in a
+    /// single owned mapping before writing, including for unaligned addresses.
+    /// This is not an atomic store or an access to device/cache-inhibited memory.
+    pub fn store_u64_ram(&mut self, address: GuestAddr, value: u64) -> Result<(), Fault> {
+        Self::validate_ram_scalar_boundary(address, 8)?;
+        self.write(address, value.to_be_bytes(), 1)
     }
 }
 
@@ -375,13 +422,51 @@ impl Machine {
         saved_state_register: usize,
         disable_register: usize,
     ) -> Result<(), Fault> {
+        self.reconstruct_atomic_unit(
+            pc,
+            [
+                address_register,
+                result_register,
+                saved_state_register,
+                disable_register,
+            ],
+            false,
+        )
+    }
+    /// Separately selected ADDI -1 idiom. The zero-extended loaded word is
+    /// decremented at full 64-bit width; only the low word is stored back.
+    pub fn reconstruct_atomic_decrement(
+        &mut self,
+        pc: u32,
+        address_register: usize,
+        result_register: usize,
+        saved_state_register: usize,
+        disable_register: usize,
+    ) -> Result<(), Fault> {
+        self.reconstruct_atomic_unit(
+            pc,
+            [
+                address_register,
+                result_register,
+                saved_state_register,
+                disable_register,
+            ],
+            true,
+        )
+    }
+    fn reconstruct_atomic_unit(
+        &mut self,
+        pc: u32,
+        registers: [usize; 4],
+        decrement: bool,
+    ) -> Result<(), Fault> {
         self.last_pc = Some(pc);
-        let registers = [
+        let [
             address_register,
             result_register,
             saved_state_register,
             disable_register,
-        ];
+        ] = registers;
         if !self.exclusive_single_thread
             || self.native_block_budget == 0
             || result_register == 0
@@ -396,7 +481,11 @@ impl Machine {
         self.require_known_gprs((1 << address_register) | (1 << disable_register))?;
         let address = GuestAddr(self.ctx.gpr[address_register] as u32);
         let previous = self.memory.load_u32(address)?;
-        let result = u64::from(previous) + 1;
+        let result = if decrement {
+            u64::from(previous).wrapping_sub(1)
+        } else {
+            u64::from(previous) + 1
+        };
         self.reconstructed_blocks
             .try_reserve(1)
             .map_err(|_| Fault::InvalidMapping)?;
@@ -408,7 +497,11 @@ impl Machine {
         self.native_block_budget -= 1;
         self.reconstructed_blocks.push(ReconstructedBlock {
             pc,
-            kind: "exclusive_word_increment",
+            kind: if decrement {
+                "exclusive_word_decrement"
+            } else {
+                "exclusive_word_increment"
+            },
             address,
             previous,
             result,

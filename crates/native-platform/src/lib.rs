@@ -3,6 +3,7 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 use std::{fs::File, io};
+pub mod thread;
 
 /// Actual information queried from an already-open native file handle.
 /// Times are unsigned FILETIME ticks (100 ns since 1601-01-01 UTC).

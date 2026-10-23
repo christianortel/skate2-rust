@@ -137,10 +137,13 @@ fn table_load_faults_preserve_ctr_and_destination_before_branch() {
             }
             _ => {
                 m.ctx.gpr[3] = 0x2001;
-                m.memory.map(GuestAddr(0x2000), vec![0; 8]).unwrap();
-                Fault::Misaligned {
+                // Ordinary LWZ admits unaligned RAM, but cannot borrow the
+                // last byte from a separate adjacent mapping.
+                m.memory.map(GuestAddr(0x2000), vec![0; 4]).unwrap();
+                m.memory.map(GuestAddr(0x2004), vec![0; 4]).unwrap();
+                Fault::Unmapped {
                     address: GuestAddr(0x2001),
-                    alignment: 4,
+                    length: 4,
                 }
             }
         };

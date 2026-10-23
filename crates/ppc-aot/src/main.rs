@@ -14,6 +14,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut external = Vec::new();
     let mut excluded = Vec::new();
     let mut native_atomic = Vec::new();
+    let mut native_decrement = Vec::new();
     let mut native_exchange = Vec::new();
     let mut native_add = Vec::new();
     let mut native_compare_exchange = Vec::new();
@@ -30,6 +31,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             excluded.push((hex(a)?, hex(b)?));
         } else if let Some(value) = arg.strip_prefix("--native-atomic=") {
             native_atomic.push(hex(value)?);
+        } else if let Some(value) = arg.strip_prefix("--native-decrement=") {
+            native_decrement.push(hex(value)?);
         } else if let Some(value) = arg.strip_prefix("--native-exchange=") {
             native_exchange.push(hex(value)?);
         } else if let Some(value) = arg.strip_prefix("--native-add=") {
@@ -48,6 +51,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     options.external_targets = &external;
     options.excluded_ranges = &excluded;
     options.native_atomic_blocks = &native_atomic;
+    options.native_decrement_blocks = &native_decrement;
     options.native_exchange_blocks = &native_exchange;
     options.native_add_blocks = &native_add;
     options.native_compare_exchange_blocks = &native_compare_exchange;

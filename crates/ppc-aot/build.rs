@@ -122,6 +122,7 @@ fn main() {
             native_exchange_blocks: &[],
             native_add_blocks: &[],
             native_compare_exchange_blocks: &[],
+            native_decrement_blocks: &[],
             local_indirect_edges: &[],
         },
     )
@@ -233,6 +234,7 @@ fn main() {
             native_exchange_blocks: &[],
             native_add_blocks: &[],
             native_compare_exchange_blocks: &[],
+            native_decrement_blocks: &[],
             local_indirect_edges: &[],
         },
     )
@@ -1485,4 +1487,155 @@ fn main() {
     source.push_str(&metadata);
     std::fs::write(out.join("doubleword_calibration.rs"), source)
         .expect("write full-width trap/divide fixtures");
+
+    let mut image = Vec::new();
+    let mut functions = Vec::new();
+    let mut metadata = String::from("pub const CASES: &[(u32,bool,usize,usize,i16)] = &[\n");
+    for store in [false, true] {
+        for register in 0..32_u32 {
+            for base in [0, register, (register + 1) % 32] {
+                for displacement in [i16::MIN, -4, 0, 4, 32764] {
+                    let word = ((if store { 62 } else { 32 }) << 26)
+                        | (register << 21)
+                        | (base << 16)
+                        | u32::from(displacement as u16);
+                    let address = 0x190000 + image.len() as u32;
+                    image.extend_from_slice(&word.to_be_bytes());
+                    image.extend_from_slice(&0x4e800020_u32.to_be_bytes());
+                    functions.push(emitter::Function {
+                        address,
+                        instructions: 2,
+                    });
+                    metadata.push_str(&format!(
+                        "({address},{store},{register},{base},{displacement}),\n"
+                    ));
+                }
+            }
+        }
+    }
+    metadata.push_str("];\n");
+    let mut source = emitter::emit(&image, 0x190000, &functions)
+        .expect("strict ordinary RAM load/store fixtures translate");
+    source.push_str(&metadata);
+    std::fs::write(out.join("ordinary_ram.rs"), source).expect("write ordinary RAM fixtures");
+
+    let mut image = Vec::new();
+    let mut functions = Vec::new();
+    let mut metadata = String::from("pub const PERMUTES: &[(u32,usize,usize,usize,usize)] = &[\n");
+    for extended in [false, true] {
+        let limit = if extended { 128 } else { 32 };
+        for d in 0..limit {
+            for (i, (a, b)) in [
+                (d, d),
+                (d, (d + 37) % limit),
+                ((d + 79) % limit, d),
+                ((d + 37) % limit, (d + 79) % limit),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let c = (d + i as u32) % if extended { 8 } else { 32 };
+                let word = if extended {
+                    (5 << 26)
+                        | ((d & 31) << 21)
+                        | ((a & 31) << 16)
+                        | ((b & 31) << 11)
+                        | ((d >> 5) << 2)
+                        | (b >> 5)
+                        | (a & 32)
+                        | ((a & 64) << 4)
+                        | (c << 6)
+                } else {
+                    (4 << 26) | (d << 21) | (a << 16) | (b << 11) | (c << 6) | 43
+                };
+                let address = 0x1a0000 + image.len() as u32;
+                image.extend_from_slice(&word.to_be_bytes());
+                image.extend_from_slice(&0x4e800020_u32.to_be_bytes());
+                functions.push(emitter::Function {
+                    address,
+                    instructions: 2,
+                });
+                metadata.push_str(&format!("({address},{d},{a},{b},{c}),\n"));
+            }
+        }
+    }
+    metadata.push_str("];\npub const MEMORY: &[(u32,u8,usize,usize,usize)] = &[\n");
+    for kind in 0..5 {
+        for v in 0..if kind < 2 { 128 } else { 32 } {
+            for (a, b) in [(0, v % 32), (v % 32, 0), ((v + 5) % 32, (v + 7) % 32)] {
+                let word = match kind {
+                    0 | 1 => {
+                        (4 << 26)
+                            | ((v & 31) << 21)
+                            | (a << 16)
+                            | (b << 11)
+                            | ((v >> 5) << 2)
+                            | if kind == 0 { 0x503 } else { 0x543 }
+                    }
+                    2 => x_form(v, a, b, 103, false),
+                    3 => x_form(v, a, b, 231, false),
+                    _ => x_form(1, a, b, 1014, false),
+                };
+                let address = 0x1a0000 + image.len() as u32;
+                image.extend_from_slice(&word.to_be_bytes());
+                image.extend_from_slice(&0x4e800020_u32.to_be_bytes());
+                functions.push(emitter::Function {
+                    address,
+                    instructions: 2,
+                });
+                metadata.push_str(&format!("({address},{kind},{v},{a},{b}),\n"));
+            }
+        }
+    }
+    metadata.push_str("];\n");
+    let mut source = emitter::emit(&image, 0x1a0000, &functions)
+        .expect("strict original copy instruction fixtures translate");
+    source.push_str(&metadata);
+    std::fs::write(out.join("copy_instructions.rs"), source)
+        .expect("write copy instruction fixtures");
+
+    let mut image = Vec::new();
+    let mut functions = Vec::new();
+    let mut sites = Vec::new();
+    let mut metadata = String::from("pub const CASES: &[(u32,[usize;4])] = &[\n");
+    for rotation in 0..32_u32 {
+        let r: [u32; 4] = std::array::from_fn(|i| (rotation + i as u32) % 32);
+        let [address_register, result, saved, disable] = r;
+        if result == 0 {
+            continue;
+        }
+        let words = [
+            0x7c0000a6 | saved << 21,
+            0x7c010164 | disable << 21,
+            0x7c000028 | result << 21 | address_register << 11,
+            0x3800ffff | result << 21 | result << 16,
+            0x7c00012d | result << 21 | address_register << 11,
+            0x7c010164 | saved << 21,
+            0x4082ffe8,
+            0x4e800020,
+        ];
+        let address = 0x1b0000 + image.len() as u32;
+        image.extend(words.into_iter().flat_map(u32::to_be_bytes));
+        functions.push(emitter::Function {
+            address,
+            instructions: words.len(),
+        });
+        sites.push(address);
+        metadata.push_str(&format!("({address},{r:?}),\n"));
+    }
+    metadata.push_str("];\n");
+    let mut source = emitter::emit_with_options(
+        &image,
+        0x1b0000,
+        &functions,
+        &emitter::EmitOptions {
+            native_decrement_blocks: &sites,
+            allow_untranslated_edges: true,
+            ..emitter::EmitOptions::default()
+        },
+    )
+    .expect("exact native decrement fixtures translate");
+    source.push_str(&metadata);
+    std::fs::write(out.join("native_decrement.rs"), source)
+        .expect("write native decrement fixtures");
 }
