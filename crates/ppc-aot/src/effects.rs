@@ -10,7 +10,8 @@ pub fn gprs(word: u32) -> Option<(u32, u32)> {
     let rb = 1 << b;
     let ea = if a == 0 { 0 } else { ra };
     Some(match word >> 26 {
-        3 | 10 | 11 => (ra, 0),
+        2 if d == 0 => (0, 0),
+        2 | 3 | 10 | 11 => (ra, 0),
         7 | 8 | 12 | 13 => (ra, rd),
         14 | 15 => (ea, rd),
         20 => (rd | ra, ra),
@@ -30,13 +31,14 @@ pub fn gprs(word: u32) -> Option<(u32, u32)> {
         4 if (word & 0x7ff == 780 && b == 0) || word & 0x7ff == 1024 => (0, 0),
         4 if matches!(word & 63, 46 | 47) => (0, 0),
         5 if matches!(word & 0x3d0, 0x90 | 0x1d0 | 0x2d0) => (0, 0),
+        6 if matches!(word & 0x3d0, 0x280 | 0x2c0) => (0, 0),
         6 if word & 0x7f0 == 0x2b0 || (word & 0x7f0 == 0x670 && a == 0) => (0, 0),
         6 if word & 0x7f0 == 0x730 && a < 4 => (0, 0),
         6 if word & 0xfff3 == 0x770 => (0, 0),
         6 if word & 0x630 == 0x210 => (0, 0),
         6 if word & 0x7f0 == 0x7f0 && matches!(a, 4 | 16) => (0, 0),
         31 => match (word >> 1) & 1023 {
-            8 | 10 | 136 | 138 | 233 | 235 | 459 | 491 | 266 | 40 => (ra | rb, rd),
+            8 | 10 | 136 | 138 | 233 | 235 | 457 | 459 | 491 | 266 | 40 => (ra | rb, rd),
             954 | 986 | 824 | 26 => (rd, ra),
             21 | 23 | 87 => (ea | rb, rd),
             24 | 28 | 60 | 124 | 316 | 444 => (rd | rb, ra),
@@ -45,7 +47,7 @@ pub fn gprs(word: u32) -> Option<(u32, u32)> {
             983 => (ea | rb, 0),
             278 | 246 | 6 => (ea | rb, 0),
             0 | 32 => (ra | rb, 0),
-            339 => (0, rd),
+            339 | 371 => (0, rd),
             467 => (rd, 0),
             _ => return None,
         },

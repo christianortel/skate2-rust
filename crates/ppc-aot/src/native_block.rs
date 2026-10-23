@@ -9,6 +9,7 @@ pub struct AtomicIncrement {
 pub const WORDS: usize = 7;
 pub const EXCHANGE_WORDS: usize = 6;
 pub const ADD_WORDS: usize = 7;
+pub const COMPARE_EXCHANGE_WORDS: usize = 11;
 #[derive(Clone, Copy)]
 pub struct AtomicExchange {
     pub address: usize,
@@ -23,10 +24,16 @@ pub struct AtomicAdd {
     pub registers: [usize; 6],
 }
 #[derive(Clone, Copy)]
+pub struct AtomicCompareExchange {
+    /// Address, loaded old word, expected word, desired word, saved MSR, disable.
+    pub registers: [usize; 6],
+}
+#[derive(Clone, Copy)]
 pub enum Kind {
     Increment,
     Exchange,
     Add,
+    CompareExchange,
 }
 impl Kind {
     pub fn words(self) -> usize {
@@ -34,6 +41,7 @@ impl Kind {
             Self::Increment => WORDS,
             Self::Exchange => EXCHANGE_WORDS,
             Self::Add => ADD_WORDS,
+            Self::CompareExchange => COMPARE_EXCHANGE_WORDS,
         }
     }
     pub fn recognize(self, words: &[u32]) -> Option<Operation> {
@@ -41,6 +49,7 @@ impl Kind {
             Self::Increment => atomic_increment(words).map(Operation::Increment),
             Self::Exchange => atomic_exchange(words).map(Operation::Exchange),
             Self::Add => atomic_add(words).map(Operation::Add),
+            Self::CompareExchange => atomic_compare_exchange(words).map(Operation::CompareExchange),
         }
     }
 }
@@ -49,6 +58,7 @@ pub enum Operation {
     Increment(AtomicIncrement),
     Exchange(AtomicExchange),
     Add(AtomicAdd),
+    CompareExchange(AtomicCompareExchange),
 }
 impl Operation {
     pub fn words(self) -> usize {
@@ -56,6 +66,7 @@ impl Operation {
             Self::Increment(_) => WORDS,
             Self::Exchange(_) => EXCHANGE_WORDS,
             Self::Add(_) => ADD_WORDS,
+            Self::CompareExchange(_) => COMPARE_EXCHANGE_WORDS,
         }
     }
     pub fn statement(self, pc: u32) -> String {
@@ -69,8 +80,46 @@ impl Operation {
                 b.address, b.result, b.source, b.saved, b.disable
             ),
             Self::Add(b) => format!("m.reconstruct_atomic_add(0x{pc:08x},{:?})?;", b.registers),
+            Self::CompareExchange(b) => format!(
+                "m.reconstruct_atomic_compare_exchange(0x{pc:08x},{:?})?;",
+                b.registers
+            ),
         }
     }
+}
+pub fn atomic_compare_exchange(words: &[u32]) -> Option<AtomicCompareExchange> {
+    if words.len() != COMPARE_EXCHANGE_WORDS {
+        return None;
+    }
+    let saved = ((words[0] >> 21) & 31) as usize;
+    let disable = ((words[1] >> 21) & 31) as usize;
+    let old = ((words[2] >> 21) & 31) as usize;
+    let address = ((words[2] >> 11) & 31) as usize;
+    let expected = ((words[3] >> 11) & 31) as usize;
+    let desired = ((words[5] >> 21) & 31) as usize;
+    let registers = [address, old, expected, desired, saved, disable];
+    if registers
+        .iter()
+        .enumerate()
+        .any(|(i, r)| registers[..i].contains(r))
+    {
+        return None;
+    }
+    let exact = [
+        0x7c0000a6 | (saved as u32) << 21,
+        0x7c010164 | (disable as u32) << 21,
+        0x7c000028 | (old as u32) << 21 | (address as u32) << 11,
+        // CMPW CR6,old,expected; all reserved bits and L=0 are exact.
+        0x7f000000 | (old as u32) << 16 | (expected as u32) << 11,
+        0x409a0014, // BNE CR6 to old-value store below.
+        0x7c00012d | (desired as u32) << 21 | (address as u32) << 11,
+        0x7c010164 | (saved as u32) << 21,
+        0x4082ffe4, // Retry only the equality-path reservation failure.
+        0x4800000c, // Join immediately after the complete block.
+        0x7c00012d | (old as u32) << 21 | (address as u32) << 11,
+        0x7c010164 | (saved as u32) << 21,
+    ];
+    (words == exact).then_some(AtomicCompareExchange { registers })
 }
 pub fn atomic_add(words: &[u32]) -> Option<AtomicAdd> {
     if words.len() != ADD_WORDS {

@@ -7,6 +7,7 @@ mod counted_strings;
 mod named_objects;
 mod synchronization;
 mod time;
+mod timebase;
 mod tls;
 mod virtual_memory;
 
@@ -20,6 +21,7 @@ use skate_import::{
     xex_image::extract_image,
 };
 use std::collections::BTreeMap;
+pub use timebase::{SKATE2_TIMEBASE_HZ, TimebaseRead, TimebaseSnapshot};
 pub use virtual_memory::PhysicalAllocationSnapshot;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -85,6 +87,7 @@ pub struct NativeKernel {
     tls: tls::NativeTls,
     named_objects: named_objects::NativeNamedObjects,
     content_files: content_files::NativeContentFiles,
+    timebase: timebase::NativeTimebase,
     pub calls: Vec<ServiceCall>,
 }
 
@@ -212,6 +215,7 @@ impl BootState {
             )?,
             named_objects: named_objects::NativeNamedObjects::new(layout.initial_thread),
             content_files: content_files::NativeContentFiles::default(),
+            timebase: timebase::NativeTimebase::default(),
             calls: Vec::new(),
         };
         Ok(Self {
@@ -224,6 +228,11 @@ impl BootState {
 }
 
 impl NativeKernel {
+    /// Samples from the real monotonic clock owned by this native title kernel.
+    pub fn timebase_snapshot(&self) -> TimebaseSnapshot {
+        self.timebase.snapshot()
+    }
+
     /// Explicitly expose only files listed by this imported title's manifest.
     /// Unsupported guest file operations remain unavailable after mounting.
     pub fn mount_game_content(&mut self, root: impl AsRef<std::path::Path>) -> std::io::Result<()> {
@@ -289,6 +298,16 @@ impl NativeKernel {
 }
 
 impl Services for NativeKernel {
+    fn read_timebase(
+        &mut self,
+        _machine: &mut Machine,
+        pc: u32,
+    ) -> std::result::Result<u64, Fault> {
+        self.timebase
+            .read(pc)
+            .map_err(|_| Fault::TimebaseUnavailable { pc })
+    }
+
     fn call(&mut self, machine: &mut Machine, target: u32) -> std::result::Result<(), Fault> {
         let (library, ordinal) = self
             .imports
@@ -588,10 +607,85 @@ mod tests {
             tls: tls::NativeTls::new(64, 0x4000, 0x5000).unwrap(),
             named_objects: named_objects::NativeNamedObjects::new(0x4000),
             content_files: content_files::NativeContentFiles::default(),
+            timebase: timebase::NativeTimebase::default(),
             calls: Vec::new(),
         };
         (machine, kernel)
     }
+    #[test]
+    fn native_timebase_hook_records_real_reads_without_changing_machine_state() {
+        let (mut machine, mut kernel) = fixture();
+        for register in 0..32 {
+            machine.ctx.gpr[register] = 0x1122_3344_5566_0000 | register as u64;
+            machine.invalidate_gpr(register, 0x9000 + 4 * register as u32);
+            machine.ctx.fpr[register] = register as f64 + 0.5;
+        }
+        machine.ctx.vr = [[0xa5; 16]; 128];
+        machine.ctx.lr = 0x1234;
+        machine.ctx.ctr = 0x5678;
+        machine.ctx.cr = 0x2468;
+        machine.ctx.cr_unknown_mask = 0x1000;
+        machine.ctx.xer = 0xe000_0000;
+        machine.ctx.fpscr = 0x246;
+        machine.ctx.fpscr_unknown_mask = 0x100;
+        machine.ctx.fpr_integer_mask = 0x5555_5555;
+        machine.last_pc = Some(0x8000);
+        machine.calls.push(0x8004);
+        let context = format!("{:?}", machine.ctx);
+        let memory = machine.memory.read::<128>(GuestAddr(0x1000), 4).unwrap();
+        let control = (
+            machine.call_budget,
+            machine.instruction_budget,
+            machine.native_block_budget,
+            machine.exclusive_single_thread,
+        );
+        let first = kernel.read_timebase(&mut machine, 0x8237_0408).unwrap();
+        let second = kernel.read_timebase(&mut machine, 0x8237_0414).unwrap();
+        let snapshot = kernel.timebase_snapshot();
+        assert_eq!(snapshot.reads.len(), 2);
+        assert_eq!(snapshot.source, "std::time::Instant");
+        assert_eq!(snapshot.epoch_origin, "native_kernel_creation");
+        assert_eq!(snapshot.frequency_hz, 49_875_000);
+        assert!(first <= second);
+        assert!(snapshot.reads[0].elapsed_nanoseconds <= snapshot.reads[1].elapsed_nanoseconds);
+        for (receipt, (pc, ticks)) in snapshot
+            .reads
+            .iter()
+            .zip([(0x8237_0408, first), (0x8237_0414, second)])
+        {
+            assert_eq!(receipt.pc, pc);
+            assert_eq!(receipt.ticks, ticks);
+            assert_eq!(
+                u128::from(ticks),
+                receipt.elapsed_nanoseconds * 49_875_000 / 1_000_000_000
+            );
+        }
+        assert_eq!(format!("{:?}", machine.ctx), context);
+        assert_eq!(
+            machine.memory.read::<128>(GuestAddr(0x1000), 4).unwrap(),
+            memory
+        );
+        assert_eq!(machine.last_pc, Some(0x8000));
+        assert_eq!(machine.calls, [0x8004]);
+        assert!(machine.reconstructed_blocks.is_empty());
+        assert!(kernel.calls.is_empty());
+        assert_eq!(
+            (
+                machine.call_budget,
+                machine.instruction_budget,
+                machine.native_block_budget,
+                machine.exclusive_single_thread,
+            ),
+            control
+        );
+        for register in 0..32 {
+            assert_eq!(
+                machine.gpr_unknown_origin(register),
+                Some(0x9000 + 4 * register as u32)
+            );
+        }
+    }
+
     #[test]
     fn current_thread_duplicate_service_guards_consumed_inputs_and_records_real_handle() {
         let (mut machine, mut kernel) = fixture();

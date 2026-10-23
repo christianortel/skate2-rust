@@ -121,6 +121,7 @@ fn main() {
             native_atomic_blocks: &[],
             native_exchange_blocks: &[],
             native_add_blocks: &[],
+            native_compare_exchange_blocks: &[],
             local_indirect_edges: &[],
         },
     )
@@ -231,6 +232,7 @@ fn main() {
             native_atomic_blocks: &[],
             native_exchange_blocks: &[],
             native_add_blocks: &[],
+            native_compare_exchange_blocks: &[],
             local_indirect_edges: &[],
         },
     )
@@ -1336,4 +1338,151 @@ fn main() {
     source.push_str(&metadata);
     std::fs::write(out.join("indexed_doubleword.rs"), source)
         .expect("write indexed doubleword fixtures");
+
+    let mut image = Vec::new();
+    let mut functions = Vec::new();
+    let mut sites = Vec::new();
+    let mut metadata = String::from("pub const CASES: &[(u32,[usize;6])] = &[\n");
+    for rotation in 0..32_u32 {
+        let r: [u32; 6] = std::array::from_fn(|i| (rotation + i as u32) % 32);
+        let [a, old, expected, desired, saved, disable] = r;
+        let words = [
+            0x7c0000a6 | saved << 21,
+            0x7c010164 | disable << 21,
+            0x7c000028 | old << 21 | a << 11,
+            0x7f000000 | old << 16 | expected << 11,
+            0x409a0014,
+            0x7c00012d | desired << 21 | a << 11,
+            0x7c010164 | saved << 21,
+            0x4082ffe4,
+            0x4800000c,
+            0x7c00012d | old << 21 | a << 11,
+            0x7c010164 | saved << 21,
+            0x4e800020,
+        ];
+        let address = 0x150000 + image.len() as u32;
+        image.extend(words.into_iter().flat_map(u32::to_be_bytes));
+        functions.push(emitter::Function {
+            address,
+            instructions: words.len(),
+        });
+        sites.push(address);
+        metadata.push_str(&format!("({address},{r:?}),\n"));
+    }
+    metadata.push_str("];\n");
+    let mut source = emitter::emit_with_options(
+        &image,
+        0x150000,
+        &functions,
+        &emitter::EmitOptions {
+            allow_untranslated_edges: true,
+            native_compare_exchange_blocks: &sites,
+            ..emitter::EmitOptions::default()
+        },
+    )
+    .expect("exact native compare/exchange fixtures translate");
+    source.push_str(&metadata);
+    std::fs::write(out.join("native_compare_exchange.rs"), source)
+        .expect("write native compare/exchange fixtures");
+
+    let mut image = Vec::new();
+    let mut functions = Vec::new();
+    for destination in 0..32_u32 {
+        let word = 0x7c0c42e6 | destination << 21;
+        let address = 0x160000 + image.len() as u32;
+        image.extend_from_slice(&word.to_be_bytes());
+        image.extend_from_slice(&0x4e800020_u32.to_be_bytes());
+        functions.push(emitter::Function {
+            address,
+            instructions: 2,
+        });
+    }
+    let source = emitter::emit(&image, 0x160000, &functions)
+        .expect("strict full-width timebase observation fixtures translate");
+    std::fs::write(out.join("timebase.rs"), source).expect("write timebase fixtures");
+
+    let mut image = Vec::new();
+    let mut functions = Vec::new();
+    let mut metadata = String::from("pub const CASES: &[(u32,bool,usize,usize,usize)] = &[\n");
+    for d in 0..128_u32 {
+        for (a, b) in [
+            (d, d),
+            (d, (d + 37) % 128),
+            ((d + 79) % 128, d),
+            ((d + 37) % 128, (d + 79) % 128),
+        ] {
+            for maximum in [false, true] {
+                let word = (6 << 26)
+                    | ((d & 31) << 21)
+                    | ((a & 31) << 16)
+                    | ((b & 31) << 11)
+                    | ((d >> 5) << 2)
+                    | (b >> 5)
+                    | (a & 32)
+                    | ((a & 64) << 4)
+                    | if maximum { 0x280 } else { 0x2c0 };
+                let address = 0x170000 + image.len() as u32;
+                image.extend_from_slice(&word.to_be_bytes());
+                image.extend_from_slice(&0x4e800020_u32.to_be_bytes());
+                functions.push(emitter::Function {
+                    address,
+                    instructions: 2,
+                });
+                metadata.push_str(&format!("({address},{maximum},{d},{a},{b}),\n"));
+            }
+        }
+    }
+    metadata.push_str("];\n");
+    let mut source = emitter::emit(&image, 0x170000, &functions)
+        .expect("strict vector min/max fixtures translate");
+    source.push_str(&metadata);
+    std::fs::write(out.join("vector_minmax.rs"), source).expect("write vector min/max fixtures");
+
+    let mut image = Vec::new();
+    let mut functions = Vec::new();
+    let mut metadata = String::from("pub const TRAPS: &[(u32,usize,u8,i16,u32)] = &[\n");
+    for options in 0..32_u32 {
+        for (i, immediate) in [i16::MIN, -255, -1, 0, 1, 255, i16::MAX]
+            .into_iter()
+            .enumerate()
+        {
+            let a = (options * 7 + i as u32) % 32;
+            let word = (2 << 26) | (options << 21) | (a << 16) | u32::from(immediate as u16);
+            let address = 0x180000 + image.len() as u32;
+            image.extend_from_slice(&word.to_be_bytes());
+            image.extend_from_slice(&0x4e800020_u32.to_be_bytes());
+            functions.push(emitter::Function {
+                address,
+                instructions: 2,
+            });
+            metadata.push_str(&format!("({address},{a},{options},{immediate},{word}),\n"));
+        }
+    }
+    metadata.push_str("];\npub const DIVIDES: &[(u32,usize,usize,usize)] = &[\n");
+    for d in 0..32_u32 {
+        for (a, b) in [
+            (0, 0),
+            (d, d),
+            (d, (d + 1) % 32),
+            ((d + 1) % 32, d),
+            ((d + 1) % 32, (d + 2) % 32),
+            (0, (d + 1) % 32),
+            ((d + 1) % 32, 0),
+        ] {
+            let address = 0x180000 + image.len() as u32;
+            image.extend_from_slice(&x_form(d, a, b, 457, false).to_be_bytes());
+            image.extend_from_slice(&0x4e800020_u32.to_be_bytes());
+            functions.push(emitter::Function {
+                address,
+                instructions: 2,
+            });
+            metadata.push_str(&format!("({address},{d},{a},{b}),\n"));
+        }
+    }
+    metadata.push_str("];\n");
+    let mut source = emitter::emit(&image, 0x180000, &functions)
+        .expect("strict full-width trap/divide fixtures translate");
+    source.push_str(&metadata);
+    std::fs::write(out.join("doubleword_calibration.rs"), source)
+        .expect("write full-width trap/divide fixtures");
 }

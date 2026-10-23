@@ -28,6 +28,9 @@ pub struct EmitOptions<'a> {
     /// Separate exact seven-word register-add idiom. Increment/exchange
     /// opt-ins cannot select it, and all six register roles must be distinct.
     pub native_add_blocks: &'a [u32],
+    /// Separate exact eleven-word compare/exchange idiom, including both
+    /// successful conditional-store paths and the signed CR6 comparison.
+    pub native_compare_exchange_blocks: &'a [u32],
     /// Explicit (BCTR site, same-function code target) pairs. Only exact,
     /// non-linking BCTR is accepted; unlisted dynamic targets fault. This is
     /// native CFG lowering, never a runtime instruction decoder.
@@ -144,6 +147,12 @@ pub fn emit_with_options(
                 .iter()
                 .map(|&pc| (pc, native_block::Kind::Add)),
         )
+        .chain(
+            options
+                .native_compare_exchange_blocks
+                .iter()
+                .map(|&pc| (pc, native_block::Kind::CompareExchange)),
+        )
     {
         let size = kind.words() * 4;
         let end = u64::from(pc) + size as u64;
@@ -233,7 +242,8 @@ pub fn emit_with_options(
             ));
         }
     }
-    // No direct edge may enter the middle of an indivisible native operation.
+    // Only branches already verified inside the same native pattern may target
+    // its interior. No ordinary code or different block may enter the middle.
     for f in functions {
         let offset = f
             .address
@@ -257,7 +267,12 @@ pub fn emit_with_options(
                 continue;
             }
             let word = u32::from_be_bytes(*word);
-            if matches!(word >> 26, 16 | 18) && interior(control::branch_target(pc, word)) {
+            let target = control::branch_target(pc, word);
+            let verified_internal_edge = native_blocks.iter().any(|(&start, block)| {
+                let end = u64::from(start) + block.words() as u64 * 4;
+                pc >= start && u64::from(pc) < end && target > start && u64::from(target) < end
+            });
+            if matches!(word >> 26, 16 | 18) && interior(target) && !verified_internal_edge {
                 return Err(format!(
                     "direct edge enters native reconstruction at {pc:08x}"
                 ));
@@ -373,6 +388,10 @@ pub fn emit_with_options(
             writeln!(output, " m.step(0x{pc:08x})?;").unwrap();
             let lowered = (|| -> Result<String, InstructionError> {
                 Ok(match w >> 26 {
+                2 if d == 0 => String::new(),
+                2 => format!(
+                    "let signed = (m.ctx.gpr[{a}] as i64).cmp(&{imm}_i64); let unsigned = m.ctx.gpr[{a}].cmp(&({imm}_i64 as u64)); let conditions = (match signed {{ std::cmp::Ordering::Less => 16, std::cmp::Ordering::Greater => 8, std::cmp::Ordering::Equal => 4 }}) | (match unsigned {{ std::cmp::Ordering::Less => 2, std::cmp::Ordering::Greater => 1, std::cmp::Ordering::Equal => 0 }}); if conditions & {d} != 0 {{ return Err(Fault::GuestTrap {{ pc:0x{pc:08x}, word:0x{w:08x} }}); }}"
+                ),
                 3 => format!(
                     "m.trap_word_immediate(m.ctx.gpr[{a}],{imm}_i16,{d},0x{pc:08x},0x{w:08x})?;"
                 ),
@@ -389,6 +408,9 @@ pub fn emit_with_options(
                 31 if xo == 986 && b == 0 && w & 1 == 0 => {
                     format!("m.ctx.gpr[{a}] = m.ctx.gpr[{d}] as i32 as i64 as u64;")
                 }
+                31 if xo == 457 && w & 1 == 0 => format!(
+                    "m.ctx.gpr[{d}] = m.ctx.gpr[{a}].checked_div(m.ctx.gpr[{b}]).ok_or(Fault::UnsupportedIntegerState)?;"
+                ),
                 31 if xo == 459 && w & 1 == 0 => format!(
                     "m.ctx.gpr[{d}] = u64::from((m.ctx.gpr[{a}] as u32).checked_div(m.ctx.gpr[{b}] as u32).ok_or(Fault::UnsupportedIntegerState)?);"
                 ),
@@ -719,6 +741,12 @@ pub fn emit_with_options(
                         )
                     }
                 }
+                31 if xo == 371
+                    && w & 1 == 0
+                    && (((w >> 16) & 31) | ((w >> 6) & 0x3e0)) == 268 =>
+                {
+                    format!("let value = services.read_timebase(m,0x{pc:08x})?; m.ctx.gpr[{d}] = value;")
+                }
                 31 if xo == 339 && w & 1 == 0 => {
                     let spr = ((w >> 16) & 31) | ((w >> 6) & 0x3e0);
                     match spr {
@@ -909,6 +937,13 @@ pub fn emit_with_options(
                         0x1d0 => format!("m.ctx.vr[{destination}] = ppc_runtime::vector_fp::sparse_dot(m.ctx.vr[{left}],m.ctx.vr[{right}])?;"),
                         _ => format!("let left = m.ctx.vr[{left}]; let right = m.ctx.vr[{right}]; m.ctx.vr[{destination}] = std::array::from_fn(|i| left[i] | right[i]);"),
                     }
+                }
+                6 if matches!(w & 0x3d0, 0x280 | 0x2c0) => {
+                    let destination = d | (((w >> 2) & 3) as usize * 32);
+                    let left = a | (((w >> 5) & 1) as usize * 32) | (((w >> 10) & 1) as usize * 64);
+                    let right = b | ((w & 3) as usize * 32);
+                    let maximum = w & 0x3d0 == 0x280;
+                    format!("m.ctx.vr[{destination}] = ppc_runtime::vector_fp::min_max(m.ctx.vr[{left}],m.ctx.vr[{right}],{maximum})?;")
                 }
                 31 if xo == 6 && w & 1 == 0 => format!(
                     "let shift = (m.indexed_ea({a},{b}).0 & 15) as u8; for lane in 0..16 {{ m.ctx.vr[{d}][lane] = shift + lane as u8; }}"

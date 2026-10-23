@@ -137,6 +137,30 @@ pub fn multiply(a: [u8; 16], b: [u8; 16]) -> Result<[u8; 16], Fault> {
     lanes(|lane| result(product(parts(word(&a, lane))?, parts(word(&b, lane))?)))
 }
 
+/// Per-lane min/max of normal or signed-zero operands. Integer ordering keeps
+/// -0 below +0, as required by the vector ISA, without host floating modes.
+/// Nonfinite/subnormal operands reject before any destination is returned.
+pub fn min_max(a: [u8; 16], b: [u8; 16], maximum: bool) -> Result<[u8; 16], Fault> {
+    lanes(|lane| {
+        let a = word(&a, lane);
+        let b = word(&b, lane);
+        parts(a)?;
+        parts(b)?;
+        let order = |bits: u32| {
+            if bits >> 31 != 0 {
+                !bits
+            } else {
+                bits ^ 0x8000_0000
+            }
+        };
+        Ok(if (order(a) > order(b)) == maximum {
+            a
+        } else {
+            b
+        })
+    })
+}
+
 /// One fused rounding: a*c+b, or -(a*c-b) for negative multiply-subtract.
 pub fn fused(
     a: [u8; 16],

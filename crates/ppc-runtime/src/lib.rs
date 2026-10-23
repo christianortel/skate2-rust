@@ -19,6 +19,7 @@ pub enum Fault {
     ExecutionBudgetExhausted,
     UntranslatedCode(u32),
     ServiceUnavailable { target: u32 },
+    TimebaseUnavailable { pc: u32 },
     UnsupportedBranchState,
     UnsupportedIntegerState,
     GuestTrap { pc: u32, word: u32 },
@@ -520,6 +521,67 @@ impl Machine {
         });
         Ok(())
     }
+    /// Reconstruct the separately verified eleven-word compare/exchange block.
+    /// Both paths perform a checked store: a mismatch writes the loaded word
+    /// back. Exclusive ownership admits successful reservation stores only;
+    /// this does not implement reservations, interrupts, MSR, or concurrency.
+    /// Register order: address, old, expected, desired, saved MSR, disable.
+    pub fn reconstruct_atomic_compare_exchange(
+        &mut self,
+        pc: u32,
+        registers: [usize; 6],
+    ) -> Result<(), Fault> {
+        self.last_pc = Some(pc);
+        if !self.exclusive_single_thread
+            || self.native_block_budget == 0
+            || registers.iter().any(|&r| r >= 32)
+            || registers
+                .iter()
+                .enumerate()
+                .any(|(i, r)| registers[..i].contains(r))
+        {
+            return Err(Fault::NativeReconstructionUnavailable { pc });
+        }
+        let [
+            address_register,
+            old_register,
+            expected_register,
+            desired_register,
+            saved_register,
+            disable_register,
+        ] = registers;
+        self.require_known_gprs(
+            (1 << address_register) | (1 << expected_register) | (1 << disable_register),
+        )?;
+        let address = GuestAddr(self.ctx.gpr[address_register] as u32);
+        let previous = self.memory.load_u32(address)?;
+        let expected = self.ctx.gpr[expected_register] as u32;
+        let stored = if previous == expected {
+            self.require_known_gprs(1 << desired_register)?;
+            self.ctx.gpr[desired_register] as u32
+        } else {
+            previous
+        };
+        self.reconstructed_blocks
+            .try_reserve(1)
+            .map_err(|_| Fault::InvalidMapping)?;
+        self.memory.store_u32(address, stored)?;
+        self.ctx.gpr[old_register] = u64::from(previous);
+        self.mark_gprs_known(1 << old_register);
+        self.invalidate_gpr(saved_register, pc);
+        self.compare_word(6, previous, expected, true);
+        self.set_cr_field(0, 2 | ((self.ctx.xer >> 31) & 1));
+        self.native_block_budget -= 1;
+        self.reconstructed_blocks.push(ReconstructedBlock {
+            pc,
+            kind: "exclusive_word_compare_exchange",
+            address,
+            previous,
+            result: u64::from(previous),
+            stored,
+        });
+        Ok(())
+    }
     /// The emitted native statement sequence calls this for bounded execution
     /// and fault attribution. No guest word is fetched or decoded here.
     pub fn step(&mut self, pc: u32) -> Result<(), Fault> {
@@ -771,6 +833,12 @@ impl Machine {
 /// Missing services must return a fault; the CPU has no success stubs.
 pub trait Services {
     fn call(&mut self, machine: &mut Machine, target: u32) -> Result<(), Fault>;
+    /// Native timebase observation at an original instruction boundary. A host
+    /// must supply its clock explicitly; absent providers never invent ticks.
+    /// The emitter commits the destination only after this method succeeds.
+    fn read_timebase(&mut self, _machine: &mut Machine, pc: u32) -> Result<u64, Fault> {
+        Err(Fault::TimebaseUnavailable { pc })
+    }
 }
 pub struct RejectServices;
 impl Services for RejectServices {
