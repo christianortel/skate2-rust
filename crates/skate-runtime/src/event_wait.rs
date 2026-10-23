@@ -1,6 +1,7 @@
 //! Event waits owned by a native process frontend. The caller must release its
 //! process lease while pending, recheck after notifications, and stop on faults.
-//! No event-setting import, timer wait, timeout or alert delivery is inferred.
+//! Original event signals are handled separately. Timeout and alert delivery
+//! remain unsupported here; timer waits have their own retained request type.
 use crate::{NativeKernel, ServiceCall};
 use ppc_runtime::{Fault, Machine};
 

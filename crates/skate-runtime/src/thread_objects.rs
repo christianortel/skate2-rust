@@ -93,9 +93,9 @@ impl NativeThreadObjects {
             references: self.references,
             bound_to_current_rust_thread: self.native.ensure_current().is_ok(),
             scheduling_policy: if self.children.is_empty() {
-                "Windows current bound Rust thread only; normal process class; priority increment zero; affinity bit n = CPU n in sole group0; masks must fit u32; no new threads or scheduling simulation"
+                "Windows current bound Rust thread only; normal process class; priority increments zero or two; affinity bit n = CPU n in sole group0; masks must fit u32; no new threads or scheduling simulation"
             } else {
-                "Registered actual Rust threads; current-thread or parked-child commands only; normal process class; priority increment zero; affinity bit n = CPU n in sole group0; masks fit u32"
+                "Registered actual Rust threads; current-thread or parked-child commands only; normal process class; priority increments zero or two; affinity bit n = CPU n in sole group0; masks fit u32"
             },
             transitions: self.transitions.clone(),
             children: self
@@ -282,16 +282,16 @@ impl NativeThreadObjects {
                 Ok(None)
             }
             153 => {
-                if args[1] != 0 {
+                if !matches!(args[1], 0 | 2) {
                     return Err(unavailable(target));
                 }
                 self.reserve_transition(target)?;
                 let change = if args[0] == current {
-                    CurrentThread::bind().set_normal_priority()
+                    CurrentThread::bind().set_priority_increment(args[1] as i32)
                 } else {
                     self.control(args[0])
                         .ok_or_else(|| unavailable(target))?
-                        .set_normal_priority()
+                        .set_priority_increment(args[1] as i32)
                 }
                 .map_err(|_| unavailable(target))?;
                 self.transitions.push(ThreadTransition::Priority {
@@ -529,6 +529,39 @@ mod tests {
         })
         .join()
         .unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn priority_two_requires_owned_known_inputs_and_preserves_audit_on_rejection() {
+        std::thread::spawn(|| {
+            let (mut m, objects, mut thread) = fixture();
+            let before = thread.native.scheduling_state().unwrap();
+            let mut guard = thread.native.scheduling_guard().unwrap();
+            assert!(call(&mut thread, &mut m, &objects, 153, [THREAD, 2, 0]).is_err());
+            call(&mut thread, &mut m, &objects, 272, [0xffff_fffe, TYPE, 0x3000]).unwrap();
+            let referenced = thread.snapshot();
+            for args in [[THREAD, 1, 0], [THREAD, 3, 0], [THREAD, 16, 0], [THREAD, (-16i32) as u32, 0], [0x5555, 2, 0]] {
+                assert!(call(&mut thread, &mut m, &objects, 153, args).is_err());
+                assert_eq!(thread.snapshot(), referenced);
+                assert_eq!(thread.native.scheduling_state().unwrap(), before);
+            }
+            for register in [3, 4, 13] {
+                m.invalidate_gpr(register, 0x8888);
+                assert!(thread.service(&mut m, &objects, 153, [THREAD, 2, 0, 0, 0], TARGET).is_err());
+                m.mark_gprs_known(1 << register);
+                assert_eq!(thread.snapshot(), referenced);
+                assert_eq!(thread.native.scheduling_state().unwrap(), before);
+            }
+            assert_eq!(call(&mut thread, &mut m, &objects, 153, [THREAD, 2, 0]), Ok(Some(before.priority_increment as u32)));
+            assert_eq!(thread.native.scheduling_state().unwrap().priority_increment, 2);
+            assert!(matches!(thread.transitions.last(), Some(ThreadTransition::Priority { previous_increment, current_increment: 2 }) if *previous_increment == before.priority_increment));
+            assert_eq!(thread.references, 1);
+            assert_eq!(call(&mut thread, &mut m, &objects, 153, [THREAD, 0, 0]), Ok(Some(2)));
+            call(&mut thread, &mut m, &objects, 261, [THREAD, 0, 0]).unwrap();
+            guard.restore().unwrap();
+            assert_eq!(thread.native.scheduling_state().unwrap(), before);
+        }).join().unwrap();
     }
 
     #[cfg(windows)]

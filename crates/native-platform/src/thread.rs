@@ -58,11 +58,22 @@ impl CurrentThread {
         platform::state()
     }
 
-    /// The reached title request is increment zero. Other priority policies
-    /// are intentionally absent; this calls the OS and verifies the result.
+    /// Preserve the original normal-priority API for callers requesting zero.
     pub fn set_normal_priority(&self) -> io::Result<PriorityChange> {
+        self.set_priority_increment(0)
+    }
+
+    /// Apply the reached unsaturated increments relative to a normal process.
+    /// Other increments and process classes remain explicitly unsupported.
+    pub fn set_priority_increment(&self, requested: i32) -> io::Result<PriorityChange> {
         self.ensure_current()?;
-        platform::set_normal_priority()
+        if !matches!(requested, 0 | 2) {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "native thread priority supports only reached increments zero and two",
+            ));
+        }
+        platform::set_priority_increment(requested)
     }
 
     pub fn set_affinity_mask(&self, requested: u32) -> io::Result<AffinityChange> {
@@ -304,16 +315,18 @@ mod platform {
         Ok(previous)
     }
 
-    pub(super) fn set_normal_priority() -> io::Result<PriorityChange> {
+    pub(super) fn set_priority_increment(requested: i32) -> io::Result<PriorityChange> {
         let previous = priority()?;
-        write_priority(0)?;
+        write_priority(requested)?;
         match priority() {
-            Ok(0) => Ok(PriorityChange {
-                previous,
-                current: 0,
-            }),
+            Ok(current) if current == requested => Ok(PriorityChange { previous, current }),
             result => {
                 write_priority(previous)?;
+                if priority()? != previous {
+                    return Err(io::Error::other(
+                        "native thread priority rollback did not match captured state",
+                    ));
+                }
                 Err(result.err().unwrap_or_else(|| {
                     io::Error::other("OS did not retain requested native thread priority")
                 }))
@@ -380,7 +393,7 @@ mod platform {
     pub(super) fn state() -> io::Result<SchedulingState> {
         Err(unsupported())
     }
-    pub(super) fn set_normal_priority() -> io::Result<PriorityChange> {
+    pub(super) fn set_priority_increment(_: i32) -> io::Result<PriorityChange> {
         Err(unsupported())
     }
     pub(super) fn set_affinity_mask(_: u32) -> io::Result<AffinityChange> {
@@ -400,6 +413,52 @@ mod platform {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
+    #[test]
+    fn reached_priority_two_uses_real_relative_priority_and_restores_on_unwind() {
+        let parent = CurrentThread::bind();
+        let parent_before = parent.scheduling_state().unwrap();
+        std::thread::spawn(|| {
+            let bound = CurrentThread::bind();
+            let before = bound.scheduling_state().unwrap();
+            let mut guard = bound.scheduling_guard().unwrap();
+            bound.set_normal_priority().unwrap();
+            assert_eq!(
+                bound.set_priority_increment(2).unwrap(),
+                PriorityChange {
+                    previous: 0,
+                    current: 2
+                }
+            );
+            let raised = bound.scheduling_state().unwrap();
+            assert_eq!(raised.priority_increment, 2);
+            assert_eq!(raised.affinity_mask, before.affinity_mask);
+            for invalid in [-16, -2, -1, 1, 3, 15, 16, i32::MAX] {
+                assert!(bound.set_priority_increment(invalid).is_err());
+                assert_eq!(bound.scheduling_state().unwrap(), raised);
+            }
+            assert_eq!(
+                bound.set_normal_priority().unwrap(),
+                PriorityChange {
+                    previous: 2,
+                    current: 0
+                }
+            );
+            guard.restore().unwrap();
+            assert_eq!(bound.scheduling_state().unwrap(), before);
+            let unwind = std::panic::catch_unwind(|| {
+                let _restore = bound.scheduling_guard().unwrap();
+                bound.set_priority_increment(2).unwrap();
+                panic!("exercise priority-two restoration");
+            });
+            assert!(unwind.is_err());
+            assert_eq!(bound.scheduling_state().unwrap(), before);
+        })
+        .join()
+        .unwrap();
+        assert_eq!(parent.scheduling_state().unwrap(), parent_before);
+    }
+
     #[cfg(windows)]
     #[test]
     fn real_description_round_trip_rejects_nul_and_changes_only_bound_worker() {
@@ -448,6 +507,7 @@ mod tests {
                 io::ErrorKind::PermissionDenied
             );
             assert!(bound.set_normal_priority().is_err());
+            assert!(bound.set_priority_increment(2).is_err());
             assert!(bound.set_affinity_mask(1).is_err());
             assert!(bound.description().is_err());
             assert!(bound.set_description("foreign").is_err());

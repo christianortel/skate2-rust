@@ -56,6 +56,17 @@ pub struct ObjectHandle {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct EventSignalReceipt {
+    pub handle: u32,
+    pub object_id: u32,
+    pub manual_reset: bool,
+    pub previously_signaled: bool,
+    pub resulting_signaled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub granted_wait_id: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct NamedObjectsSnapshot {
     pub thread: u32,
     pub next_object_id: u32,
@@ -77,6 +88,12 @@ pub struct PendingEventWait {
     pub object_id: u32,
     pub handle: u32,
     pub thread: u32,
+    #[serde(skip_serializing_if = "event_wait_not_granted")]
+    pub granted: bool,
+}
+
+fn event_wait_not_granted(granted: &bool) -> bool {
+    !granted
 }
 
 /// Non-cloneable reference to a retained event, independent of its handle.
@@ -448,6 +465,64 @@ impl NativeNamedObjects {
         Ok(TimerWaitPoll::Completed)
     }
 
+    /// Reached ordinal 246 takes an event handle and a null previous-state
+    /// output. The owned predicate changes only under the process lease;
+    /// its frontend must notify parked host waiters after this commit.
+    pub(super) fn signal_event(
+        &mut self,
+        machine: &Machine,
+        args: [u32; 2],
+        target: u32,
+    ) -> Result<EventSignalReceipt, Fault> {
+        if !machine.exclusive_single_thread || args[1] != 0 {
+            return Err(unavailable(target));
+        }
+        machine.require_known_gprs((0b11 << 3) | (1 << 13))?;
+        self.thread(machine, target)?;
+        let index = self.index(args[0]).ok_or_else(|| unavailable(target))?;
+        let ObjectState::Event {
+            manual_reset,
+            signaled,
+        } = self.objects[index].state
+        else {
+            return Err(unavailable(target));
+        };
+        if self.transitions.len() >= 100_000 {
+            return Err(unavailable(target));
+        }
+        self.transitions
+            .try_reserve(1)
+            .map_err(|_| unavailable(target))?;
+        // Grant an auto-reset release at the signal operation, not when a
+        // host waiter eventually gets scheduled. Otherwise two signals to
+        // two already-waiting threads could collapse into one Boolean bit.
+        let eligible = if manual_reset {
+            None
+        } else {
+            self.pending_event_waits
+                .iter()
+                .position(|wait| wait.object_id == self.objects[index].id && !wait.granted)
+        };
+        let resulting_signaled = manual_reset || eligible.is_none();
+        let receipt = EventSignalReceipt {
+            handle: args[0],
+            object_id: self.objects[index].id,
+            manual_reset,
+            previously_signaled: signaled,
+            resulting_signaled,
+            granted_wait_id: eligible.map(|i| self.pending_event_waits[i].id),
+        };
+        if let Some(i) = eligible {
+            self.pending_event_waits[i].granted = true;
+        }
+        self.objects[index].state = ObjectState::Event {
+            manual_reset,
+            signaled: resulting_signaled,
+        };
+        self.record("event_set", args[0], index, false);
+        Ok(receipt)
+    }
+
     #[cfg(test)]
     pub(super) fn signal_event_for_test(&mut self, handle: u32) {
         // Primitive fixture only: no title signal import or its ABI is implied.
@@ -470,10 +545,14 @@ impl NativeNamedObjects {
         machine.require_known_gprs((0b1111 << 3) | (1 << 13))?;
         let thread = self.thread(machine, target)?;
         let index = self.index(args[0]).ok_or_else(|| unavailable(target))?;
-        if !matches!(self.objects[index].state, ObjectState::Event { .. })
-            || self.pending_event_waits.len() >= LIMIT
-            || self.transitions.len() >= 100_000
-        {
+        let ObjectState::Event {
+            manual_reset,
+            signaled,
+        } = self.objects[index].state
+        else {
+            return Err(unavailable(target));
+        };
+        if self.pending_event_waits.len() >= LIMIT || self.transitions.len() >= 100_000 {
             return Err(unavailable(target));
         }
         let next = self
@@ -492,7 +571,14 @@ impl NativeNamedObjects {
             object_id: self.objects[index].id,
             handle: args[0],
             thread,
+            granted: !manual_reset && signaled,
         });
+        if !manual_reset && signaled {
+            self.objects[index].state = ObjectState::Event {
+                manual_reset: false,
+                signaled: false,
+            };
+        }
         self.next_wait = next;
         self.record("wait_begin", args[0], index, false);
         Ok(RetainedEventWait {
@@ -534,7 +620,7 @@ impl NativeNamedObjects {
         else {
             return Err(unavailable(target));
         };
-        if !signaled {
+        if !pending.granted && !signaled {
             return Ok(false);
         }
         if self.transitions.len() >= 100_000 {
@@ -546,7 +632,9 @@ impl NativeNamedObjects {
         let pending = self.pending_event_waits.remove(pending_index);
         self.objects[index].state = ObjectState::Event {
             manual_reset,
-            signaled: manual_reset,
+            // A separately granted waiter must not consume a later stored
+            // auto-reset signal intended for another/future wait.
+            signaled: signaled && (manual_reset || pending.granted),
         };
         let destroyed = !self
             .handles
@@ -1087,6 +1175,61 @@ mod tests {
             Ok(SUCCESS)
         );
         machine.memory.load_u32(GuestAddr(OUT)).unwrap()
+    }
+
+    #[test]
+    fn auto_event_grants_do_not_consume_a_later_stored_signal() {
+        let (mut m, mut objects) = fixture();
+        objects
+            .service(&mut m, 209, [OUT, 0, 1, 0, 0], TARGET)
+            .unwrap();
+        let handle = m.memory.load_u32(GuestAddr(OUT)).unwrap();
+        let first = objects
+            .retain_event_wait(&m, [handle, 1, 0, 0], TARGET)
+            .unwrap();
+        let second = objects
+            .retain_event_wait(&m, [handle, 1, 0, 0], TARGET)
+            .unwrap();
+        for _ in 0..4 {
+            objects.signal_event(&m, [handle, 0], TARGET).unwrap();
+        }
+        assert!(objects.poll_event_wait(&m, &second, TARGET).unwrap());
+        assert!(objects.poll_event_wait(&m, &first, TARGET).unwrap());
+        let third = objects
+            .retain_event_wait(&m, [handle, 1, 0, 0], TARGET)
+            .unwrap();
+        let fourth = objects
+            .retain_event_wait(&m, [handle, 1, 0, 0], TARGET)
+            .unwrap();
+        assert!(!objects.poll_event_wait(&m, &fourth, TARGET).unwrap());
+        assert!(objects.poll_event_wait(&m, &third, TARGET).unwrap());
+        assert!(!objects.poll_event_wait(&m, &fourth, TARGET).unwrap());
+    }
+
+    #[test]
+    fn event_signal_wrong_type_and_audit_capacity_preserve_pending_grants() {
+        let (mut m, mut objects) = fixture();
+        let mutant = create(&mut m, &mut objects, 0);
+        let before = objects.snapshot();
+        assert!(objects.signal_event(&m, [mutant, 0], TARGET).is_err());
+        assert_eq!(objects.snapshot(), before);
+        objects
+            .service(&mut m, 209, [OUT, 0, 1, 0, 0], TARGET)
+            .unwrap();
+        let event = m.memory.load_u32(GuestAddr(OUT)).unwrap();
+        let wait = objects
+            .retain_event_wait(&m, [event, 1, 0, 0], TARGET)
+            .unwrap();
+        objects
+            .transitions
+            .resize(100_000, objects.transitions[0].clone());
+        let before = objects.snapshot();
+        assert!(objects.signal_event(&m, [event, 0], TARGET).is_err());
+        assert_eq!(objects.snapshot(), before);
+        objects.transitions.truncate(3);
+        assert!(!objects.poll_event_wait(&m, &wait, TARGET).unwrap());
+        objects.signal_event(&m, [event, 0], TARGET).unwrap();
+        assert!(objects.poll_event_wait(&m, &wait, TARGET).unwrap());
     }
 
     const DUE: u32 = OUT + 0x80;

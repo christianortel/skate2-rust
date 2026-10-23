@@ -50,6 +50,7 @@ fn rotate_insert(source: u32, target: u32, shift: u32, begin: u32) -> u32 {
         | ((shift & 32) >> 4)
 }
 fn main() {
+    write_add_record_fixtures();
     write_floating_fused_fixtures();
     write_floating_move_fixtures();
     println!("cargo:rerun-if-changed=src/lib.rs");
@@ -1773,6 +1774,70 @@ fn main() {
     let source =
         emitter::emit(&image, 0x1d0000, &functions).expect("native process fixtures translate");
     std::fs::write(out.join("process_threads.rs"), source).expect("write process fixtures");
+}
+
+fn write_add_record_fixtures() {
+    let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    let mut image = Vec::new();
+    let mut functions = Vec::new();
+    let mut metadata = String::from("pub const CASES: &[(u32,usize,usize,usize,bool)] = &[\n");
+    let mut layouts = vec![(11, 10, 11)]; // Reached original word 7D6A5A15.
+    for d in 0..32 {
+        let next = (d + 1) % 32;
+        layouts.extend([
+            (d, next, (d + 2) % 32),
+            (d, d, next),
+            (d, next, d),
+            (d, d, d),
+            (d, next, next),
+            (d, 0, next),
+            (d, next, 0),
+        ]);
+    }
+    for (d, a, b) in layouts {
+        for record in [false, true] {
+            let address = 0x200000 + image.len() as u32;
+            image.extend_from_slice(&x_form(d, a, b, 266, record).to_be_bytes());
+            image.extend_from_slice(&0x4e800020_u32.to_be_bytes());
+            functions.push(emitter::Function {
+                address,
+                instructions: 2,
+            });
+            metadata.push_str(&format!("({address},{d},{a},{b},{record}),\n"));
+        }
+    }
+    metadata.push_str("];\n");
+    image.resize(0x2120, 0);
+    for (offset, words) in [
+        (
+            0x2000,
+            vec![0x7d6a5a15_u32, 0x41820008, 0x38a00063, 0x4e800020],
+        ),
+        (0x2020, vec![0x7d6a5a15, 0x40000008, 0x38a00063, 0x4e800020]),
+        (0x2100, vec![0x7d6a5e14, 0x38a00063, 0x4e800020]),
+        (0x2110, vec![0x7d6a5e15, 0x38a00063, 0x4e800020]),
+    ] {
+        for (i, word) in words.iter().enumerate() {
+            image[offset + i * 4..offset + i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+        }
+        functions.push(emitter::Function {
+            address: 0x200000 + offset as u32,
+            instructions: words.len(),
+        });
+    }
+    let mut source = emitter::emit_with_options(
+        &image,
+        0x200000,
+        &functions,
+        &emitter::EmitOptions {
+            allow_untranslated_edges: true,
+            fault_unsupported_instructions: true,
+            ..Default::default()
+        },
+    )
+    .expect("recording ADD fixtures and explicit OE boundaries translate");
+    source.push_str(&metadata);
+    std::fs::write(out.join("add_record.rs"), source).expect("write recording ADD fixtures");
 }
 
 fn write_floating_move_fixtures() {

@@ -1535,3 +1535,20 @@
 82cf3c00 3
 82cf3c10 22
 82cf3c68 12
+
+# Complete original146-record initializer, explicit constructors and runtime array; independently predicted before61.
+8284CB98 5514
+8283EB50 21
+8284CB50 17
+82861338 39
+828613D8 44
+82C8D950 19
+82C8D99C 19
+82CF3C98 13
+8283E9F0 88
+82CF3CD0 3
+82C8A7E0 20
+82C8A830 21
+
+# Reached original heap-cache coalescer, complete independent raw/Ghidra closure.
+82A05570 101

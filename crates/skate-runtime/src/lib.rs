@@ -5,6 +5,7 @@
 mod content_cache;
 mod content_files;
 mod counted_strings;
+mod event_signal;
 mod event_wait;
 pub mod host_thread;
 mod named_objects;
@@ -22,7 +23,7 @@ mod virtual_memory;
 pub use content_cache::{ContentCacheReadReceipt, ContentCacheReceipt, ContentCacheSnapshot};
 pub use content_files::{ContentFileSnapshot, ContentFilesSnapshot};
 pub use event_wait::EventWaitRequest;
-pub use named_objects::NamedObjectsSnapshot;
+pub use named_objects::{EventSignalReceipt, NamedObjectsSnapshot};
 use ppc_runtime::{Fault, GuestAddr, Machine, Services};
 use serde::Serialize;
 use skate_import::{
@@ -102,6 +103,9 @@ pub enum ServiceOutput {
     },
     TimerArmed {
         receipt: TimerArmReceipt,
+    },
+    EventSignaled {
+        receipt: EventSignalReceipt,
     },
     ContentCacheConfigured {
         receipt: ContentCacheReceipt,
@@ -305,8 +309,8 @@ impl BootState {
 }
 
 impl NativeKernel {
-    /// A successful native timer arm changes this revision. Process frontends
-    /// notify parked hosts after observing a change, never after ordinary calls.
+    /// Successful timer arms and event signals change this revision. Process
+    /// frontends notify parked hosts after a change, not after ordinary calls.
     pub fn wait_notification_generation(&self) -> u64 {
         self.wait_notification_generation
     }
@@ -402,7 +406,7 @@ impl Services for NativeKernel {
         let argument_count = match (library.as_str(), ordinal) {
             ("xam.xex", 977) => 1,
             ("xboxkrnl.exe", 310) => 1,
-            ("xboxkrnl.exe", 33) => 2,
+            ("xboxkrnl.exe", 33 | 246) => 2,
             ("xboxkrnl.exe", 13) => 7,
             ("xboxkrnl.exe", 186 | 223) => 6,
             ("xboxkrnl.exe", 210 | 240 | 250) => 8,
@@ -459,6 +463,7 @@ impl Services for NativeKernel {
             ("xboxkrnl.exe", 242) => (0b11 << 3) | (1 << 13),
             ("xboxkrnl.exe", 243) => 0b111 << 3,
             ("xboxkrnl.exe", 253) => (0b1111 << 3) | (1 << 13),
+            ("xboxkrnl.exe", 246) => (0b11 << 3) | (1 << 13),
             ("xboxkrnl.exe", 250) => (0xff << 3) | (1 << 13),
             ("xboxkrnl.exe", 272 | 151) => (0b111 << 3) | (1 << 13),
             ("xboxkrnl.exe", 153) => (0b11 << 3) | (1 << 13),
@@ -547,6 +552,10 @@ impl Services for NativeKernel {
                         .expect("call recorded")
                         .outputs
                         .push(ServiceOutput::ContentCacheConfigured { receipt });
+                    Some(0)
+                }
+                ("xboxkrnl.exe", 246) => {
+                    self.signal_event(machine, target)?;
                     Some(0)
                 }
                 ("xboxkrnl.exe", 250) => {

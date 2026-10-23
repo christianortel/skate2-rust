@@ -24,7 +24,7 @@ pub enum HostThreadExit {
 enum Command {
     Resume,
     Cancel,
-    Priority(mpsc::SyncSender<io::Result<PriorityChange>>),
+    Priority(i32, mpsc::SyncSender<io::Result<PriorityChange>>),
     Affinity(u32, mpsc::SyncSender<io::Result<AffinityChange>>),
     Description(String, mpsc::SyncSender<io::Result<DescriptionChange>>),
 }
@@ -118,7 +118,7 @@ impl HostThreadControl {
         Ok(())
     }
 
-    pub(crate) fn set_normal_priority(&self) -> io::Result<PriorityChange> {
+    pub(crate) fn set_priority_increment(&self, requested: i32) -> io::Result<PriorityChange> {
         let phase = self.0.phase.lock().map_err(|_| unavailable())?;
         if *phase != HostThreadPhase::Suspended {
             return Err(unavailable());
@@ -126,7 +126,7 @@ impl HostThreadControl {
         let (send, receive) = mpsc::sync_channel(1);
         self.0
             .commands
-            .send(Command::Priority(send))
+            .send(Command::Priority(requested, send))
             .map_err(|_| unavailable())?;
         // The child handles this command without the process lease or phase lock.
         receive.recv().map_err(|_| unavailable())?
@@ -193,8 +193,8 @@ impl HostThread {
             }
             loop {
                 match receive.recv() {
-                    Ok(Command::Priority(response)) => {
-                        let _ = response.send(binding.set_normal_priority());
+                    Ok(Command::Priority(requested, response)) => {
+                        let _ = response.send(binding.set_priority_increment(requested));
                     }
                     Ok(Command::Affinity(mask, response)) => {
                         let _ = response.send(binding.set_affinity_mask(mask));
@@ -273,6 +273,66 @@ impl Drop for HostThread {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[cfg(windows)]
+    #[test]
+    fn parked_child_priority_commands_apply_and_restore_before_entry() {
+        let parent = CurrentThread::bind();
+        let before = parent.scheduling_state().unwrap();
+        let host = HostThread::spawn_suspended("priority-two-gate".into(), || {
+            assert_eq!(
+                CurrentThread::bind()
+                    .scheduling_state()
+                    .unwrap()
+                    .priority_increment,
+                0
+            );
+            Ok(0)
+        })
+        .unwrap();
+        let control = host.control();
+        assert!(control.set_priority_increment(2).is_err());
+        control.commit().unwrap();
+        // Windows initializes a new thread at relative priority zero. Keep a
+        // checked reset guard active through every assertion and error path.
+        struct Reset(Option<HostThreadControl>);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                if let Some(control) = self.0.take() {
+                    control.set_priority_increment(0).unwrap();
+                }
+            }
+        }
+        let mut reset = Reset(Some(control.clone()));
+        assert_eq!(
+            control.set_priority_increment(2).unwrap(),
+            PriorityChange {
+                previous: 0,
+                current: 2
+            }
+        );
+        assert!(control.set_priority_increment(1).is_err());
+        assert_eq!(
+            control.set_priority_increment(2).unwrap(),
+            PriorityChange {
+                previous: 2,
+                current: 2
+            }
+        );
+        assert_eq!(
+            control.set_priority_increment(0).unwrap(),
+            PriorityChange {
+                previous: 2,
+                current: 0
+            }
+        );
+        reset.0 = None;
+        control.resume().unwrap();
+        assert!(control.set_priority_increment(2).is_err());
+        assert_eq!(host.join().unwrap(), HostThreadExit::Returned(Ok(0)));
+        assert!(control.set_priority_increment(2).is_err());
+        assert_eq!(parent.scheduling_state().unwrap(), before);
+    }
 
     #[test]
     fn actual_thread_cannot_enter_until_commit_and_resume() {

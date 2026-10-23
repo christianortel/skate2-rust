@@ -723,8 +723,9 @@ pub fn emit_with_options(
                 31 if xo == 983 && w & 1 == 0 => {
                     format!("m.store_fpr_word({d},m.indexed_ea({a},{b}))?;")
                 }
-                31 if xo == 266 && w & 1 == 0 => {
-                    format!("m.ctx.gpr[{d}] = m.ctx.gpr[{a}].wrapping_add(m.ctx.gpr[{b}]);")
+                31 if xo == 266 => {
+                    let record = if w & 1 != 0 { "m.record_result(value)?;" } else { "" };
+                    format!("let value = m.ctx.gpr[{a}].wrapping_add(m.ctx.gpr[{b}]); {record} m.ctx.gpr[{d}] = value;")
                 }
                 31 if xo == 40 => {
                     let record = if w & 1 != 0 {
