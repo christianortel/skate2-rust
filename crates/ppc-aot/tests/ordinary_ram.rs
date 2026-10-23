@@ -44,15 +44,74 @@ fn memory(m: &Machine) -> Vec<(GuestAddr, Vec<u8>)> {
 }
 
 #[test]
+fn reached_catalog_doubleword_load_keeps_base_and_uses_all_eight_bytes() {
+    let address = 0x821632b4;
+    let mut m = machine(30, 1252, address);
+    m.memory
+        .map(
+            GuestAddr(address),
+            vec![0x91, 0x28, 0xc3, 0x44, 0xf5, 0x66, 0x07, 0x88],
+        )
+        .unwrap();
+    m.invalidate_gpr(8, 0x3450);
+    let before = m.ctx.clone();
+    let before_memory = memory(&m);
+    compiled::dispatch(&mut m, compiled::CATALOG_LD).unwrap();
+    let mut expected = before.gpr;
+    expected[8] = 0x9128c344f5660788;
+    assert_eq!(m.ctx.gpr, expected);
+    assert_eq!(m.gpr_unknown_origin(8), None);
+    other_state(&m, &before);
+    assert_eq!(memory(&m), before_memory);
+}
+
+#[test]
+fn doubleword_update_and_indexed_loads_retain_their_strict_alignment_contract() {
+    for entry in [compiled::STRICT_LDU, compiled::STRICT_LDX] {
+        for residue in 0..8 {
+            let address = 0x1078 + residue;
+            let mut m = machine(30, 1252, address);
+            m.ctx.gpr[9] = 1252;
+            m.invalidate_gpr(8, 0x3450);
+            m.memory.map(GuestAddr(0x1078), vec![0x81; 16]).unwrap();
+            let before = m.ctx.clone();
+            let before_memory = memory(&m);
+            let result = compiled::dispatch(&mut m, entry);
+            if residue == 0 {
+                result.unwrap();
+                let mut expected = before.gpr;
+                expected[8] = 0x8181818181818181;
+                if entry == compiled::STRICT_LDU {
+                    expected[30] = u64::from(address);
+                }
+                assert_eq!(m.ctx.gpr, expected);
+                assert_eq!(m.gpr_unknown_origin(8), None);
+            } else {
+                assert_eq!(
+                    result,
+                    Err(Fault::Misaligned {
+                        address: GuestAddr(address),
+                        alignment: 8
+                    })
+                );
+                assert_eq!(m.ctx.gpr, before.gpr);
+                assert_eq!(m.gpr_unknown_origin(8), Some(0x3450));
+            }
+            other_state(&m, &before);
+            assert_eq!(memory(&m), before_memory);
+        }
+    }
+}
+
+#[test]
 fn loads_and_stores_cover_all_registers_aliases_offsets_and_preserved_state() {
-    for &(entry, store, register, base, displacement) in compiled::CASES {
+    for &(entry, store, width, register, base, displacement) in compiled::CASES {
         for residue in 0..8 {
             let address = if base == 0 {
                 displacement as i32 as u32
             } else {
                 0x107c + residue
             };
-            let width = if store { 8 } else { 4 };
             if u64::from(address) + width as u64 > 1_u64 << 32 {
                 continue;
             }
@@ -76,7 +135,7 @@ fn loads_and_stores_cover_all_registers_aliases_offsets_and_preserved_state() {
                     expected_memory[offset + i] = (before.gpr[register] >> (56 - i * 8)) as u8;
                 }
             } else {
-                expected_gprs[register] = expected_memory[offset..offset + 4]
+                expected_gprs[register] = expected_memory[offset..offset + width]
                     .iter()
                     .fold(0_u64, |v, b| v * 256 + u64::from(*b));
             }
@@ -100,8 +159,7 @@ fn loads_and_stores_cover_all_registers_aliases_offsets_and_preserved_state() {
 
 #[test]
 fn missing_bytes_adjacent_regions_and_wraparound_fail_without_mutation() {
-    for &(entry, store, register, base, displacement) in compiled::CASES {
-        let width = if store { 8 } else { 4 };
+    for &(entry, store, width, register, base, displacement) in compiled::CASES {
         for requested_address in [0x107f, 0xfffffffd] {
             let address = if base == 0 {
                 displacement as i32 as u32
@@ -148,7 +206,7 @@ fn missing_bytes_adjacent_regions_and_wraparound_fail_without_mutation() {
 
 #[test]
 fn consumed_address_and_store_value_provenance_precedes_memory_effects() {
-    for &(entry, store, register, base, displacement) in compiled::CASES {
+    for &(entry, store, _width, register, base, displacement) in compiled::CASES {
         let address = if base == 0 {
             displacement as i32 as u32
         } else {
@@ -178,7 +236,7 @@ fn consumed_address_and_store_value_provenance_precedes_memory_effects() {
 
 #[test]
 fn segment_crossing_is_rejected_even_inside_one_owned_ram_region() {
-    for &(entry, store, register, base, displacement) in compiled::CASES {
+    for &(entry, store, width, register, base, displacement) in compiled::CASES {
         if base == 0 {
             continue;
         }
@@ -195,7 +253,7 @@ fn segment_crossing_is_rejected_even_inside_one_owned_ram_region() {
             compiled::dispatch(&mut m, entry),
             Err(Fault::Misaligned {
                 address: GuestAddr(address),
-                alignment: if store { 8 } else { 4 }
+                alignment: width as u32
             })
         );
         assert_eq!(m.ctx.gpr, before.gpr);

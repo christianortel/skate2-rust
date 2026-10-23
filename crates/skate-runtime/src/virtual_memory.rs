@@ -72,6 +72,26 @@ impl Default for NativeVirtualMemory {
 }
 
 impl NativeVirtualMemory {
+    pub(super) fn validate_runtime_pages(
+        &self,
+        machine: &Machine,
+        added_bytes: u64,
+        target: u32,
+    ) -> Result<(), Fault> {
+        let counts = self
+            .mapped_page_counts(machine)
+            .ok_or(Fault::ServiceUnavailable { target })?;
+        let current =
+            counts.into_iter().map(u64::from).sum::<u64>() * u64::from(ACCOUNTING_PAGE_BYTES);
+        if current
+            .checked_add(added_bytes)
+            .is_none_or(|bytes| bytes > self.commit_limit)
+        {
+            return Err(Fault::ServiceUnavailable { target });
+        }
+        Ok(())
+    }
+
     pub fn for_title(image_base: u32, image_size: u32, stack_base: u32, stack_size: u32) -> Self {
         Self {
             image_range: Some((image_base, u64::from(image_base) + u64::from(image_size))),
@@ -502,6 +522,37 @@ impl NativeVirtualMemory {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn child_runtime_pages_share_the_existing_process_commit_budget() {
+        let mut machine = Machine::default();
+        let vm = NativeVirtualMemory {
+            commit_limit: 4 * 4096,
+            ..NativeVirtualMemory::default()
+        };
+        machine
+            .memory
+            .map_regions_atomic(vec![
+                (GuestAddr(0x1000), vec![0; 4]),
+                (GuestAddr(0x1008), vec![0; 4]),
+                (GuestAddr(0x8000), vec![0; 4096]),
+            ])
+            .unwrap();
+        assert_eq!(
+            vm.validate_runtime_pages(&machine, 2 * 4096, 0x1234),
+            Ok(())
+        );
+        assert!(
+            vm.validate_runtime_pages(&machine, 3 * 4096, 0x1234)
+                .is_err()
+        );
+        assert!(
+            vm.validate_runtime_pages(&machine, u64::MAX, 0x1234)
+                .is_err()
+        );
+        assert_eq!(machine.memory.regions().count(), 3);
+        assert_eq!(vm.committed_bytes, 0);
+    }
     const CELLS: u32 = 0x1000;
     const TARGET: u32 = 0x2000;
 

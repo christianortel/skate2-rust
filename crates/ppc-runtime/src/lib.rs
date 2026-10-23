@@ -2,6 +2,7 @@
 //! This is not a CPU interpreter and does not implement a complete Xenon CPU.
 #![forbid(unsafe_code)]
 
+pub mod process;
 pub mod vector_fp;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -9,22 +10,51 @@ pub struct GuestAddr(pub u32);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Fault {
-    Unmapped { address: GuestAddr, length: usize },
-    Misaligned { address: GuestAddr, alignment: u32 },
+    Unmapped {
+        address: GuestAddr,
+        length: usize,
+    },
+    Misaligned {
+        address: GuestAddr,
+        alignment: u32,
+    },
     InvalidMapping,
     UnsupportedTarget(u32),
-    UnsupportedReturn { expected: u32, actual: u32 },
+    UnsupportedReturn {
+        expected: u32,
+        actual: u32,
+    },
     UnsupportedFloatingPoint,
     CallBudgetExhausted,
     ExecutionBudgetExhausted,
     UntranslatedCode(u32),
-    ServiceUnavailable { target: u32 },
-    TimebaseUnavailable { pc: u32 },
+    ServiceUnavailable {
+        target: u32,
+    },
+    TimebaseUnavailable {
+        pc: u32,
+    },
     UnsupportedBranchState,
     UnsupportedIntegerState,
-    GuestTrap { pc: u32, word: u32 },
-    UnknownGpr { register: usize, provenance_pc: u32 },
-    NativeReconstructionUnavailable { pc: u32 },
+    GuestTrap {
+        pc: u32,
+        word: u32,
+    },
+    UnknownGpr {
+        register: usize,
+        provenance_pc: u32,
+    },
+    NativeReconstructionUnavailable {
+        pc: u32,
+    },
+    NativeProcessUnavailable,
+    NativeMemoryOrderingUnavailable {
+        pc: u32,
+    },
+    /// Native thread termination: unwinds only the compiled caller's stack.
+    ThreadExited {
+        code: u32,
+    },
 }
 
 impl std::fmt::Display for Fault {
@@ -264,6 +294,13 @@ impl GuestMemory {
     }
     pub fn load_u64(&self, address: GuestAddr) -> Result<u64, Fault> {
         Ok(u64::from_be_bytes(self.read(address, 8)?))
+    }
+    /// Ordinary big-endian RAM doubleword load, including unaligned addresses.
+    /// The complete access must fit one owned mapping and one architectural
+    /// segment. Device/cache-inhibited memory and atomic access are unsupported.
+    pub fn load_u64_ram(&self, address: GuestAddr) -> Result<u64, Fault> {
+        Self::validate_ram_scalar_boundary(address, 8)?;
+        Ok(u64::from_be_bytes(self.read(address, 1)?))
     }
     pub fn store_u64(&mut self, address: GuestAddr, value: u64) -> Result<(), Fault> {
         self.write(address, value.to_be_bytes(), 8)
@@ -926,6 +963,17 @@ impl Machine {
 /// Missing services must return a fault; the CPU has no success stubs.
 pub trait Services {
     fn call(&mut self, machine: &mut Machine, target: u32) -> Result<(), Fault>;
+    /// Cooperative native-thread boundary. The default single-thread provider
+    /// has no scheduling work. Emitted functions call this at entries and local
+    /// branch targets, never inside a reconstructed atomic operation.
+    fn checkpoint(&mut self, _machine: &mut Machine, _pc: u32) -> Result<(), Fault> {
+        Ok(())
+    }
+    /// Cumulative ordinary-RAM ordering needs an explicit process ownership
+    /// model. A CPU fence alone cannot make shared Rust byte buffers race-free.
+    fn lightweight_barrier(&mut self, _machine: &mut Machine, pc: u32) -> Result<(), Fault> {
+        Err(Fault::NativeMemoryOrderingUnavailable { pc })
+    }
     /// Native timebase observation at an original instruction boundary. A host
     /// must supply its clock explicitly; absent providers never invent ticks.
     /// The emitter commits the destination only after this method succeeds.

@@ -379,6 +379,9 @@ pub fn emit_with_options(
             }
             terminated = false;
             layout.before(pc, &mut output);
+            if pc == f.address || layout.is_target(pc) {
+                writeln!(output, " services.checkpoint(m,0x{pc:08x})?;").unwrap();
+            }
             if let Some(block) = native_blocks.get(&pc) {
                 writeln!(output, " // Audited native reconstruction at {pc:08x}: {} original words; no original-instruction steps.",block.words()).unwrap();
                 for (j, word) in words[i..i + block.words()].iter().enumerate() {
@@ -398,6 +401,7 @@ pub fn emit_with_options(
             let lowered = (|| -> Result<String, InstructionError> {
                 Ok(match w >> 26 {
                 2 if d == 0 => String::new(),
+                31 if w == 0x7c2004ac => format!("services.lightweight_barrier(m,0x{pc:08x})?;"),
                 2 => format!(
                     "let signed = (m.ctx.gpr[{a}] as i64).cmp(&{imm}_i64); let unsigned = m.ctx.gpr[{a}].cmp(&({imm}_i64 as u64)); let conditions = (match signed {{ std::cmp::Ordering::Less => 16, std::cmp::Ordering::Greater => 8, std::cmp::Ordering::Equal => 4 }}) | (match unsigned {{ std::cmp::Ordering::Less => 2, std::cmp::Ordering::Greater => 1, std::cmp::Ordering::Equal => 0 }}); if conditions & {d} != 0 {{ return Err(Fault::GuestTrap {{ pc:0x{pc:08x}, word:0x{w:08x} }}); }}"
                 ),
@@ -411,6 +415,12 @@ pub fn emit_with_options(
                     "m.ctx.gpr[{d}] = m.multiply_word(m.ctx.gpr[{a}],m.ctx.gpr[{b}],{})?;",
                     w & 1 != 0
                 ),
+                // PowerPC2.02 BookI p57 leaves MULHWU's upper32 destination bits
+                // undefined. Choose zero deterministically; this does not assert
+                // console upper-word parity. Rc forms remain unsupported.
+                31 if xo == 11 && w & 1 == 0 => format!(
+                    "m.ctx.gpr[{d}] = (u64::from(m.ctx.gpr[{a}] as u32) * u64::from(m.ctx.gpr[{b}] as u32)) >> 32;"
+                ),
                 31 if xo == 233 && w & 1 == 0 => {
                     format!("m.ctx.gpr[{d}] = m.ctx.gpr[{a}].wrapping_mul(m.ctx.gpr[{b}]);")
                 }
@@ -419,6 +429,9 @@ pub fn emit_with_options(
                 }
                 31 if xo == 457 && w & 1 == 0 => format!(
                     "m.ctx.gpr[{d}] = m.ctx.gpr[{a}].checked_div(m.ctx.gpr[{b}]).ok_or(Fault::UnsupportedIntegerState)?;"
+                ),
+                31 if xo == 489 && w & 1 == 0 => format!(
+                    "m.ctx.gpr[{d}] = (m.ctx.gpr[{a}] as i64).checked_div(m.ctx.gpr[{b}] as i64).ok_or(Fault::UnsupportedIntegerState)? as u64;"
                 ),
                 31 if xo == 459 && w & 1 == 0 => format!(
                     "m.ctx.gpr[{d}] = u64::from((m.ctx.gpr[{a}] as u32).checked_div(m.ctx.gpr[{b}] as u32).ok_or(Fault::UnsupportedIntegerState)?);"
@@ -485,8 +498,14 @@ pub fn emit_with_options(
                 31 if xo == 151 && w & 1 == 0 => {
                     format!("m.memory.store_u32(m.indexed_ea({a},{b}),m.ctx.gpr[{d}] as u32)?;")
                 }
+                31 if xo == 149 && w & 1 == 0 => {
+                    format!("m.memory.store_u64(m.indexed_ea({a},{b}),m.ctx.gpr[{d}])?;")
+                }
                 31 if xo == 215 && w & 1 == 0 => {
                     format!("m.memory.write(m.indexed_ea({a},{b}),[m.ctx.gpr[{d}] as u8],1)?;")
+                }
+                31 if xo == 407 && w & 1 == 0 => {
+                    format!("m.memory.write(m.indexed_ea({a},{b}),(m.ctx.gpr[{d}] as u16).to_be_bytes(),2)?;")
                 }
                 8 => format!("m.ctx.gpr[{d}] = m.subfic(m.ctx.gpr[{a}],{imm}_i16)?;"),
                 12 | 13 => format!(
@@ -521,7 +540,7 @@ pub fn emit_with_options(
                     "let ea = m.ea({a},{imm}); m.memory.write(ea,[m.ctx.gpr[{d}] as u8],1)?; m.ctx.gpr[{a}] = u64::from(ea.0);"
                 ),
                 58 if w & 3 == 0 => {
-                    format!("m.ctx.gpr[{d}] = m.memory.load_u64(m.ea({a},{imm}))?;")
+                    format!("m.ctx.gpr[{d}] = m.memory.load_u64_ram(m.ea({a},{imm}))?;")
                 }
                 50 => {
                     format!(

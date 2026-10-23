@@ -1,0 +1,619 @@
+//! Cooperative execution of compiled Rust on real host threads.
+//!
+//! Registers and Rust call stacks belong to individual threads. Exactly one
+//! thread owns process RAM and services at a time; ownership moves, never clones.
+//! Mutex release/acquire publishes every preceding ordinary-RAM access. This
+//! deliberately serializes title execution, not host work performed while a
+//! lease is released. It is not an instruction interpreter or a console scheduler.
+use crate::{Fault, GuestMemory, Machine, Services};
+use std::marker::PhantomData;
+use std::rc::Rc;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::thread::{self, ThreadId};
+
+struct ProcessState<K> {
+    memory: GuestMemory,
+    kernel: K,
+}
+
+struct Shared<K> {
+    state: Option<ProcessState<K>>,
+    owner: Option<ThreadId>,
+    next_ticket: u64,
+    serving: u64,
+    sessions: usize,
+    terminal: Option<Fault>,
+}
+
+struct Inner<K> {
+    shared: Mutex<Shared<K>>,
+    available: Condvar,
+    router: ServiceRouter<K>,
+}
+
+pub type ServiceRouter<K> = fn(&mut ProcessServices<K>, &mut Machine, u32) -> Result<(), Fault>;
+
+/// A process can be shared with actual host threads; its active lease cannot.
+pub struct ProcessCoordinator<K> {
+    inner: Arc<Inner<K>>,
+}
+
+impl<K> Clone for ProcessCoordinator<K> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+        }
+    }
+}
+
+impl<K: Services + Send> ProcessCoordinator<K> {
+    pub fn new(memory: GuestMemory, kernel: K) -> Self {
+        Self::with_router(memory, kernel, |services, machine, target| {
+            services.kernel_mut()?.call(machine, target)
+        })
+    }
+
+    /// A native frontend may stage a thread through the kernel, release the
+    /// process during blocking host work, then commit the acknowledged result.
+    pub fn with_router(memory: GuestMemory, kernel: K, router: ServiceRouter<K>) -> Self {
+        Self {
+            inner: Arc::new(Inner {
+                shared: Mutex::new(Shared {
+                    state: Some(ProcessState { memory, kernel }),
+                    owner: None,
+                    next_ticket: 0,
+                    serving: 0,
+                    sessions: 0,
+                    terminal: None,
+                }),
+                available: Condvar::new(),
+                router,
+            }),
+        }
+    }
+
+    fn lock(&self) -> Result<MutexGuard<'_, Shared<K>>, Fault> {
+        self.inner.shared.lock().map_err(|poisoned| {
+            let mut shared = poisoned.into_inner();
+            shared
+                .terminal
+                .get_or_insert(Fault::NativeProcessUnavailable);
+            self.inner.available.notify_all();
+            Fault::NativeProcessUnavailable
+        })
+    }
+
+    fn check_running(&self) -> Result<(), Fault> {
+        match &self.lock()?.terminal {
+            Some(fault) => Err(fault.clone()),
+            None => Ok(()),
+        }
+    }
+
+    fn acquire(&self, new_session: bool) -> Result<ProcessState<K>, Fault> {
+        let mut shared = self.lock()?;
+        if let Some(fault) = &shared.terminal {
+            return Err(fault.clone());
+        }
+        // A second lease on the same host thread could never release the first.
+        if shared.owner == Some(thread::current().id()) {
+            return Err(Fault::NativeProcessUnavailable);
+        }
+        let ticket = shared.next_ticket;
+        let Some(next) = ticket.checked_add(1) else {
+            shared.terminal = Some(Fault::NativeProcessUnavailable);
+            self.inner.available.notify_all();
+            return Err(Fault::NativeProcessUnavailable);
+        };
+        shared.next_ticket = next;
+        loop {
+            if let Some(fault) = &shared.terminal {
+                return Err(fault.clone());
+            }
+            if shared.owner.is_none() && ticket == shared.serving {
+                if new_session {
+                    let Some(count) = shared.sessions.checked_add(1) else {
+                        shared.terminal = Some(Fault::NativeProcessUnavailable);
+                        self.inner.available.notify_all();
+                        return Err(Fault::NativeProcessUnavailable);
+                    };
+                    shared.sessions = count;
+                }
+                let state = shared.state.take().ok_or(Fault::NativeProcessUnavailable)?;
+                shared.owner = Some(thread::current().id());
+                shared.serving += 1; // ticket + 1 was checked before queuing.
+                return Ok(state);
+            }
+            shared = self.inner.available.wait(shared).map_err(|poisoned| {
+                let mut shared = poisoned.into_inner();
+                shared
+                    .terminal
+                    .get_or_insert(Fault::NativeProcessUnavailable);
+                self.inner.available.notify_all();
+                Fault::NativeProcessUnavailable
+            })?;
+        }
+    }
+
+    fn publish(&self, state: ProcessState<K>) -> Result<(), Fault> {
+        // Recover only to quarantine state and wake waiters. A poisoned process
+        // cannot execute again, but its final memory remains inspectable.
+        let mut shared = match self.inner.shared.lock() {
+            Ok(shared) => shared,
+            Err(poisoned) => {
+                let mut shared = poisoned.into_inner();
+                shared
+                    .terminal
+                    .get_or_insert(Fault::NativeProcessUnavailable);
+                shared
+            }
+        };
+        assert_eq!(shared.owner, Some(thread::current().id()));
+        assert!(shared.state.is_none());
+        shared.state = Some(state);
+        shared.owner = None;
+        self.inner.available.notify_all();
+        match &shared.terminal {
+            Some(fault) => Err(fault.clone()),
+            None => Ok(()),
+        }
+    }
+
+    /// First failure wins. Waiting title threads wake with that exact failure;
+    /// an active thread observes it at its next cooperative boundary.
+    pub fn stop(&self, fault: Fault) {
+        let mut shared = self.inner.shared.lock().unwrap_or_else(|p| p.into_inner());
+        shared.terminal.get_or_insert(fault);
+        self.inner.available.notify_all();
+    }
+
+    pub fn lease<'a>(&self, machine: &'a mut Machine) -> Result<ProcessSession<'a, K>, Fault> {
+        if machine.memory.regions().next().is_some() {
+            return Err(Fault::NativeProcessUnavailable);
+        }
+        let state = self.acquire(true)?;
+        let previous_exclusive = machine.exclusive_single_thread;
+        machine.memory = state.memory;
+        machine.exclusive_single_thread = true;
+        Ok(ProcessSession {
+            machine,
+            services: ProcessServices {
+                coordinator: self.clone(),
+                kernel: Some(state.kernel),
+                quantum: 64,
+                remaining: 64,
+                // Native state must be returned by the owning host thread.
+                not_send: PhantomData,
+            },
+            previous_exclusive,
+        })
+    }
+
+    /// Only after stopping and returning every lease. Never a live RAM snapshot.
+    pub fn take_stopped_state(&self) -> Result<(GuestMemory, K), Fault> {
+        let mut shared = self.inner.shared.lock().unwrap_or_else(|p| p.into_inner());
+        if shared.terminal.is_none() || shared.owner.is_some() || shared.sessions != 0 {
+            return Err(Fault::NativeProcessUnavailable);
+        }
+        let state = shared.state.take().ok_or(Fault::NativeProcessUnavailable)?;
+        Ok((state.memory, state.kernel))
+    }
+}
+
+/// Services valid only while this thread owns the process lease.
+pub struct ProcessServices<K> {
+    coordinator: ProcessCoordinator<K>,
+    kernel: Option<K>,
+    quantum: usize,
+    remaining: usize,
+    not_send: PhantomData<Rc<()>>,
+}
+
+impl<K: Services + Send> ProcessServices<K> {
+    pub fn coordinator(&self) -> ProcessCoordinator<K> {
+        self.coordinator.clone()
+    }
+
+    pub fn kernel_mut(&mut self) -> Result<&mut K, Fault> {
+        self.coordinator.check_running()?;
+        self.kernel.as_mut().ok_or(Fault::NativeProcessUnavailable)
+    }
+
+    /// A bound on native basic-block/function checkpoints, not original CPU time.
+    pub fn set_quantum(&mut self, quantum: usize) -> Result<(), Fault> {
+        if quantum == 0 {
+            return Err(Fault::NativeProcessUnavailable);
+        }
+        self.quantum = quantum;
+        self.remaining = quantum;
+        Ok(())
+    }
+
+    fn release(&mut self, machine: &mut Machine) -> Result<(), Fault> {
+        let kernel = self.kernel.take().ok_or(Fault::NativeProcessUnavailable)?;
+        let memory = std::mem::take(&mut machine.memory);
+        machine.exclusive_single_thread = false;
+        self.coordinator.publish(ProcessState { memory, kernel })
+    }
+
+    /// The callback cannot borrow the released kernel or RAM. It may wait for
+    /// actual host I/O/events while other compiled title threads own the process.
+    pub fn with_released<T>(
+        &mut self,
+        machine: &mut Machine,
+        work: impl FnOnce() -> Result<T, Fault>,
+    ) -> Result<T, Fault> {
+        self.release(machine)?;
+        let result = work();
+        if let Err(fault) = &result
+            && !matches!(fault, Fault::ThreadExited { .. })
+        {
+            self.coordinator.stop(fault.clone());
+        }
+        let state = self.coordinator.acquire(false)?;
+        machine.memory = state.memory;
+        self.kernel = Some(state.kernel);
+        machine.exclusive_single_thread = true;
+        self.remaining = self.quantum;
+        result
+    }
+
+    pub fn yield_now(&mut self, machine: &mut Machine) -> Result<(), Fault> {
+        self.with_released(machine, || {
+            thread::yield_now();
+            Ok(())
+        })
+    }
+}
+
+impl<K: Services + Send> Services for ProcessServices<K> {
+    fn call(&mut self, machine: &mut Machine, target: u32) -> Result<(), Fault> {
+        self.coordinator.check_running()?;
+        (self.coordinator.inner.router)(self, machine, target)
+    }
+
+    fn checkpoint(&mut self, machine: &mut Machine, pc: u32) -> Result<(), Fault> {
+        self.kernel_mut()?.checkpoint(machine, pc)?;
+        self.remaining -= 1;
+        if self.remaining == 0 {
+            self.yield_now(machine)?;
+        }
+        Ok(())
+    }
+
+    fn read_timebase(&mut self, machine: &mut Machine, pc: u32) -> Result<u64, Fault> {
+        self.kernel_mut()?.read_timebase(machine, pc)
+    }
+
+    fn lightweight_barrier(&mut self, machine: &mut Machine, pc: u32) -> Result<(), Fault> {
+        self.coordinator.check_running()?;
+        if self.kernel.is_none() || !machine.exclusive_single_thread {
+            return Err(Fault::NativeMemoryOrderingUnavailable { pc });
+        }
+        // Only owned coherent RAM exists in GuestMemory. Exclusive lease
+        // ownership plus mutex publication supplies cumulative visibility; the
+        // fence additionally orders native accesses on this actual host thread.
+        // This is deliberately stronger than PPC LWSYNC (including store-load).
+        // It does not establish MMIO, DMA or console device/cache semantics.
+        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+        self.yield_now(machine)
+    }
+}
+
+pub struct ProcessSession<'a, K: Services + Send> {
+    machine: &'a mut Machine,
+    services: ProcessServices<K>,
+    previous_exclusive: bool,
+}
+
+impl<K: Services + Send> ProcessSession<'_, K> {
+    /// Invoke actual compiled Rust. Failure stops the process; native stack
+    /// frames remain on their original host thread across cooperative yields.
+    pub fn run(
+        &mut self,
+        compiled: impl FnOnce(&mut Machine, &mut ProcessServices<K>) -> Result<(), Fault>,
+    ) -> Result<(), Fault> {
+        self.services.coordinator.check_running()?;
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            compiled(self.machine, &mut self.services)
+        }));
+        match result {
+            Ok(result) => {
+                if let Err(fault) = &result
+                    && !matches!(fault, Fault::ThreadExited { .. })
+                {
+                    self.services.coordinator.stop(fault.clone());
+                }
+                result
+            }
+            Err(panic) => {
+                self.services
+                    .coordinator
+                    .stop(Fault::NativeProcessUnavailable);
+                std::panic::resume_unwind(panic)
+            }
+        }
+    }
+}
+
+impl<K: Services + Send> Drop for ProcessSession<'_, K> {
+    fn drop(&mut self) {
+        if thread::panicking() {
+            self.services
+                .coordinator
+                .stop(Fault::NativeProcessUnavailable);
+        }
+        if self.services.kernel.is_some() {
+            let _ = self.services.release(self.machine);
+        }
+        let mut shared = self
+            .services
+            .coordinator
+            .inner
+            .shared
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        shared.sessions = shared
+            .sessions
+            .checked_sub(1)
+            .expect("registered process session");
+        self.machine.exclusive_single_thread = self.previous_exclusive;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::GuestAddr;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    #[derive(Default)]
+    struct Kernel {
+        calls: usize,
+    }
+    impl Services for Kernel {
+        fn call(&mut self, _: &mut Machine, target: u32) -> Result<(), Fault> {
+            assert_eq!(target, 7);
+            self.calls += 1;
+            Ok(())
+        }
+        fn read_timebase(&mut self, _: &mut Machine, pc: u32) -> Result<u64, Fault> {
+            Ok(u64::from(pc) + 123)
+        }
+    }
+    fn process() -> ProcessCoordinator<Kernel> {
+        let mut memory = GuestMemory::default();
+        memory.map(GuestAddr(0x1000), vec![0; 16]).unwrap();
+        ProcessCoordinator::new(memory, Kernel::default())
+    }
+
+    #[test]
+    fn actual_threads_share_one_allocation_and_kernel_but_keep_registers() {
+        let p = process();
+        let mut handles = Vec::new();
+        for index in 0..4 {
+            let p = p.clone();
+            handles.push(thread::spawn(move || {
+                let mut m = Machine::default();
+                m.ctx.gpr[3] = index;
+                m.invalidate_gpr(9, 0x1234);
+                let mut pointer = 0;
+                {
+                    let mut session = p.lease(&mut m).unwrap();
+                    session
+                        .run(|m, s| {
+                            s.set_quantum(1)?;
+                            pointer = m.memory.regions().next().unwrap().1.as_ptr() as usize;
+                            for _ in 0..200 {
+                                assert!(m.exclusive_single_thread);
+                                let value = m.memory.load_u32(GuestAddr(0x1000))?;
+                                m.memory.store_u32(GuestAddr(0x1000), value + 1)?;
+                                s.call(m, 7)?;
+                                assert_eq!(s.read_timebase(m, 100)?, 223);
+                                s.checkpoint(m, 0)?;
+                                assert_eq!(m.ctx.gpr[3], index);
+                                assert_eq!(m.gpr_unknown_origin(9), Some(0x1234));
+                                assert_eq!(
+                                    m.memory.regions().next().unwrap().1.as_ptr() as usize,
+                                    pointer
+                                );
+                            }
+                            Ok(())
+                        })
+                        .unwrap();
+                }
+                assert!(!m.exclusive_single_thread);
+                assert!(m.memory.regions().next().is_none());
+                pointer
+            }));
+        }
+        let pointers: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        assert!(pointers.iter().all(|p| *p == pointers[0]));
+        assert!(p.take_stopped_state().is_err());
+        p.stop(Fault::NativeProcessUnavailable);
+        let (memory, kernel) = p.take_stopped_state().unwrap();
+        assert_eq!(memory.load_u32(GuestAddr(0x1000)).unwrap(), 800);
+        assert_eq!(kernel.calls, 800);
+        assert!(p.take_stopped_state().is_err());
+    }
+
+    #[test]
+    fn release_allows_host_wait_and_preserves_the_native_call_stack() {
+        let p = process();
+        let (ready, wait_ready) = mpsc::channel();
+        let (done, wait_done) = mpsc::channel();
+        let other = p.clone();
+        let worker = thread::spawn(move || {
+            wait_ready.recv_timeout(Duration::from_secs(5)).unwrap();
+            let mut m = Machine::default();
+            other
+                .lease(&mut m)
+                .unwrap()
+                .run(|m, s| {
+                    m.memory.store_u32(GuestAddr(0x1000), 42)?;
+                    s.call(m, 7)
+                })
+                .unwrap();
+            done.send(()).unwrap();
+        });
+        let mut m = Machine::default();
+        p.lease(&mut m)
+            .unwrap()
+            .run(|m, s| {
+                let local = Box::new(0x1234_u64);
+                let pointer = &*local as *const u64;
+                s.with_released(m, || {
+                    ready.send(()).unwrap();
+                    wait_done
+                        .recv_timeout(Duration::from_secs(5))
+                        .map_err(|_| Fault::NativeProcessUnavailable)
+                })?;
+                assert_eq!(pointer, &*local as *const u64);
+                assert_eq!(*local, 0x1234);
+                assert!(m.exclusive_single_thread);
+                assert_eq!(m.memory.load_u32(GuestAddr(0x1000))?, 42);
+                Ok(())
+            })
+            .unwrap();
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn failure_wakes_waiters_and_retains_final_memory_without_retry() {
+        let p = process();
+        let mut m = Machine::default();
+        let mut session = p.lease(&mut m).unwrap();
+        let other = p.clone();
+        let worker = thread::spawn(move || {
+            let mut m = Machine::default();
+            other.lease(&mut m).err()
+        });
+        let expected = Fault::UntranslatedCode(0x1234);
+        assert_eq!(
+            session.run(|m, _| {
+                m.memory.store_u32(GuestAddr(0x1000), 12)?;
+                Err(expected.clone())
+            }),
+            Err(expected.clone())
+        );
+        assert_eq!(worker.join().unwrap(), Some(expected.clone()));
+        assert!(p.take_stopped_state().is_err());
+        drop(session);
+        let (memory, _) = p.take_stopped_state().unwrap();
+        assert_eq!(memory.load_u32(GuestAddr(0x1000)).unwrap(), 12);
+        assert_eq!(p.lease(&mut m).err(), Some(expected));
+    }
+
+    #[test]
+    fn caught_panic_still_stops_process_and_normal_thread_exit_does_not() {
+        let p = process();
+        let mut m = Machine::default();
+        {
+            let mut session = p.lease(&mut m).unwrap();
+            assert_eq!(
+                session.run(|_, _| Err(Fault::ThreadExited { code: 9 })),
+                Err(Fault::ThreadExited { code: 9 })
+            );
+        }
+        {
+            let mut session = p.lease(&mut m).unwrap();
+            assert_eq!(
+                session
+                    .run(|m, s| s
+                        .with_released(m, || Err::<(), _>(Fault::ThreadExited { code: 17 }))),
+                Err(Fault::ThreadExited { code: 17 })
+            );
+        }
+        let mut session = p.lease(&mut m).unwrap();
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = session.run(|_, _| panic!("injected title panic"));
+            }))
+            .is_err()
+        );
+        assert_eq!(
+            session.run(|_, _| Ok(())),
+            Err(Fault::NativeProcessUnavailable)
+        );
+        drop(session);
+        assert!(p.take_stopped_state().is_ok());
+    }
+
+    #[test]
+    fn unrelated_memory_nested_leases_and_zero_quantum_are_rejected() {
+        let p = process();
+        let mut unrelated = Machine::default();
+        unrelated.memory.map(GuestAddr(8), vec![5; 8]).unwrap();
+        assert!(p.lease(&mut unrelated).is_err());
+        assert_eq!(
+            unrelated.memory.load_u64(GuestAddr(8)).unwrap(),
+            0x0505050505050505
+        );
+        let mut m = Machine::default();
+        p.lease(&mut m)
+            .unwrap()
+            .run(|_, s| {
+                assert!(p.lease(&mut Machine::default()).is_err());
+                assert!(s.set_quantum(0).is_err());
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn queued_threads_acquire_before_a_releasing_owner_can_reacquire() {
+        let p = process();
+        let mut m = Machine::default();
+        let mut session = p.lease(&mut m).unwrap();
+        let other = p.clone();
+        let worker = thread::spawn(move || {
+            let mut m = Machine::default();
+            other
+                .lease(&mut m)
+                .unwrap()
+                .run(|m, _| m.memory.store_u32(GuestAddr(0x1000), 1))
+                .unwrap();
+        });
+        // Wait only for ticket registration, not title execution under our lease.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while p.lock().unwrap().next_ticket < 2 {
+            assert!(std::time::Instant::now() < deadline);
+            thread::yield_now();
+        }
+        session
+            .run(|m, s| {
+                s.yield_now(m)?;
+                assert_eq!(m.memory.load_u32(GuestAddr(0x1000))?, 1);
+                Ok(())
+            })
+            .unwrap();
+        drop(session);
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn stopped_state_cannot_be_taken_while_a_released_session_is_in_host_work() {
+        let p = process();
+        let (released, is_released) = mpsc::channel();
+        let (finish, finished) = mpsc::channel();
+        let other = p.clone();
+        let worker = thread::spawn(move || {
+            let mut m = Machine::default();
+            let result = other.lease(&mut m).unwrap().run(|m, s| {
+                s.with_released(m, || {
+                    released.send(()).unwrap();
+                    finished.recv_timeout(Duration::from_secs(5)).unwrap();
+                    Ok(())
+                })
+            });
+            assert_eq!(result, Err(Fault::UntranslatedCode(42)));
+        });
+        is_released.recv_timeout(Duration::from_secs(5)).unwrap();
+        p.stop(Fault::UntranslatedCode(42));
+        assert!(p.take_stopped_state().is_err());
+        finish.send(()).unwrap();
+        worker.join().unwrap();
+        assert!(p.take_stopped_state().is_ok());
+    }
+}

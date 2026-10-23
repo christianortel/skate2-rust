@@ -172,7 +172,7 @@ fn signed_division_guards_both_sources_and_restores_only_written_knowledge() {
 }
 
 #[test]
-fn signed_division_rejects_overflow_enabled_and_doubleword_forms() {
+fn signed_division_overflow_and_doubleword_record_boundaries_remain_explicit() {
     for xo in [491 | 512, 489, 489 | 512] {
         for record in [0, 1] {
             let word = (31 << 26) | (5 << 21) | (3 << 16) | (4 << 11) | (xo << 1) | record;
@@ -180,7 +180,7 @@ fn signed_division_rejects_overflow_enabled_and_doubleword_forms() {
                 .into_iter()
                 .flat_map(u32::to_be_bytes)
                 .collect();
-            assert!(
+            assert_eq!(
                 emit(
                     &bytes,
                     0,
@@ -189,7 +189,8 @@ fn signed_division_rejects_overflow_enabled_and_doubleword_forms() {
                         instructions: 2
                     }]
                 )
-                .is_err()
+                .is_ok(),
+                xo == 489 && record == 0
             );
         }
     }

@@ -808,23 +808,23 @@ fn main() {
         (
             0x80000,
             &[
-                0x38600007, 0x90640000, 0x7c6323d2, 0x38600063, 0x90640000, 0x4e800020,
+                0x38600007, 0x90640000, 0x7c6323d3, 0x38600063, 0x90640000, 0x4e800020,
             ],
         ),
-        (0x80040, &[0x7ca322d2, 0x38a00063, 0x4e800020]), // unsupported DIVD
+        (0x80040, &[0x7ca322d2, 0x38a00063, 0x4e800020]), // unadmitted arithmetic opcode
         (
             0x80100,
             &[
-                0x2c030000, 0x4182000c, 0x7c6323d2, 0x38a00063, 0x38a00007, 0x4e800020,
+                0x2c030000, 0x4182000c, 0x7c6323d3, 0x38a00063, 0x38a00007, 0x4e800020,
             ],
         ),
         (
             0x80140,
             &[
-                0x38a00000, 0x38a50001, 0x2c050003, 0x4180fff8, 0x48000008, 0x7c6323d2, 0x4e800020,
+                0x38a00000, 0x38a50001, 0x2c050003, 0x4180fff8, 0x48000008, 0x7c6323d3, 0x4e800020,
             ],
         ),
-        (0x80200, &[0x4e800420, 0x7c6323d2, 0x38a00009, 0x4e800020]),
+        (0x80200, &[0x4e800420, 0x7c6323d3, 0x38a00009, 0x4e800020]),
         (0x80300, &[0x42000005, 0x38a00063, 0x4e800020]), // unsupported linked conditional
         (0x80400, &[0x7ca102a6, 0x38a00063, 0x4e800020]), // unsupported MFSPR XER
     ];
@@ -1490,12 +1490,12 @@ fn main() {
 
     let mut image = Vec::new();
     let mut functions = Vec::new();
-    let mut metadata = String::from("pub const CASES: &[(u32,bool,usize,usize,i16)] = &[\n");
-    for store in [false, true] {
+    let mut metadata = String::from("pub const CASES: &[(u32,bool,usize,usize,usize,i16)] = &[\n");
+    for (opcode, store, width) in [(32, false, 4), (62, true, 8), (58, false, 8)] {
         for register in 0..32_u32 {
             for base in [0, register, (register + 1) % 32] {
                 for displacement in [i16::MIN, -4, 0, 4, 32764] {
-                    let word = ((if store { 62 } else { 32 }) << 26)
+                    let word = (opcode << 26)
                         | (register << 21)
                         | (base << 16)
                         | u32::from(displacement as u16);
@@ -1507,17 +1507,94 @@ fn main() {
                         instructions: 2,
                     });
                     metadata.push_str(&format!(
-                        "({address},{store},{register},{base},{displacement}),\n"
+                        "({address},{store},{width},{register},{base},{displacement}),\n"
                     ));
                 }
             }
         }
     }
     metadata.push_str("];\n");
+    for (name, word) in [
+        ("CATALOG_LD", 0xe91e04e4_u32), // ld r8,1252(r30), reached original catalog load
+        ("STRICT_LDU", 0xe91e04e5),     // ldu r8,1252(r30)
+        ("STRICT_LDX", x_form(8, 30, 9, 21, false)),
+    ] {
+        let address = 0x190000 + image.len() as u32;
+        image.extend_from_slice(&word.to_be_bytes());
+        image.extend_from_slice(&0x4e800020_u32.to_be_bytes());
+        functions.push(emitter::Function {
+            address,
+            instructions: 2,
+        });
+        metadata.push_str(&format!("pub const {name}: u32 = {address};\n"));
+    }
     let mut source = emitter::emit(&image, 0x190000, &functions)
         .expect("strict ordinary RAM load/store fixtures translate");
     source.push_str(&metadata);
     std::fs::write(out.join("ordinary_ram.rs"), source).expect("write ordinary RAM fixtures");
+
+    let mut image = Vec::new();
+    let mut functions = Vec::new();
+    let mut metadata = String::from("pub const CASES: &[(u32,usize,usize,usize)] = &[\n");
+    let roles = (0..32).flat_map(|d| {
+        [
+            (d, 0, 0),
+            (d, d, d),
+            (d, 0, (d + 1) % 32),
+            (d, (d + 1) % 32, 0),
+            (d, (d + 1) % 32, (d + 2) % 32),
+            (d, d, (d + 1) % 32),
+            (d, (d + 1) % 32, d),
+        ]
+    });
+    for (d, a, b) in roles.chain([(11, 31, 8)]) {
+        let address = 0x1e0000 + image.len() as u32;
+        let word = x_form(d, a, b, 407, false);
+        image.extend_from_slice(&word.to_be_bytes());
+        image.extend_from_slice(&0x4e800020_u32.to_be_bytes());
+        functions.push(emitter::Function {
+            address,
+            instructions: 2,
+        });
+        metadata.push_str(&format!("({address},{d},{a},{b}),\n"));
+    }
+    metadata.push_str("];\n");
+    let mut source = emitter::emit(&image, 0x1e0000, &functions)
+        .expect("strict indexed halfword store fixtures translate");
+    source.push_str(&metadata);
+    std::fs::write(out.join("indexed_halfword.rs"), source)
+        .expect("write indexed halfword store fixtures");
+
+    let mut image = Vec::new();
+    let mut functions = Vec::new();
+    let mut metadata = String::from("pub const CASES: &[(u32,usize,usize,usize)] = &[\n");
+    let roles = (0..32).flat_map(|d| {
+        [
+            (d, 0, 0),
+            (d, d, d),
+            (d, 0, (d + 1) % 32),
+            (d, (d + 1) % 32, 0),
+            (d, (d + 1) % 32, (d + 2) % 32),
+            (d, d, (d + 1) % 32),
+            (d, (d + 1) % 32, d),
+        ]
+    });
+    for (d, a, b) in roles.chain([(6, 8, 7)]) {
+        let address = 0x1f0000 + image.len() as u32;
+        image.extend_from_slice(&x_form(d, a, b, 11, false).to_be_bytes());
+        image.extend_from_slice(&0x4e800020_u32.to_be_bytes());
+        functions.push(emitter::Function {
+            address,
+            instructions: 2,
+        });
+        metadata.push_str(&format!("({address},{d},{a},{b}),\n"));
+    }
+    metadata.push_str("];\n");
+    let mut source = emitter::emit(&image, 0x1f0000, &functions)
+        .expect("strict multiply-high unsigned word fixtures translate");
+    source.push_str(&metadata);
+    std::fs::write(out.join("multiply_high_word.rs"), source)
+        .expect("write multiply-high unsigned word fixtures");
 
     let mut image = Vec::new();
     let mut functions = Vec::new();
@@ -1638,4 +1715,60 @@ fn main() {
     source.push_str(&metadata);
     std::fs::write(out.join("native_decrement.rs"), source)
         .expect("write native decrement fixtures");
+
+    let mut image = Vec::new();
+    let mut functions = Vec::new();
+    let mut metadata = String::from("pub const CASES: &[(u32,bool,usize,usize,usize)] = &[\n");
+    for store in [false, true] {
+        for d in 0..32 {
+            for (a, b) in [
+                (d, d),
+                (0, (d + 1) % 32),
+                ((d + 1) % 32, 0),
+                ((d + 1) % 32, (d + 2) % 32),
+                ((d + 1) % 32, d),
+            ] {
+                let address = 0x1c0000 + image.len() as u32;
+                let word = x_form(d, a, b, if store { 149 } else { 489 }, false);
+                image.extend_from_slice(&word.to_be_bytes());
+                image.extend_from_slice(&0x4e800020_u32.to_be_bytes());
+                functions.push(emitter::Function {
+                    address,
+                    instructions: 2,
+                });
+                metadata.push_str(&format!("({address},{store},{d},{a},{b}),\n"));
+            }
+        }
+    }
+    metadata.push_str("];\n");
+    let mut source = emitter::emit(&image, 0x1c0000, &functions)
+        .expect("strict indexed store and signed doubleword division fixtures translate");
+    source.push_str(&metadata);
+    std::fs::write(out.join("worker_scalar.rs"), source).expect("write worker scalar fixtures");
+
+    let programs: &[(u32, &[u32])] = &[
+        // Wait on shared RAM using a real compiled loop, retaining its caller.
+        (0x1d0000, &[0x80640000, 0x2c030000, 0x4182fff8, 0x4e800020]),
+        (
+            0x1d0020,
+            &[0x7d8802a6, 0x4bffffdd, 0x38a50001, 0x7d8803a6, 0x4e800020],
+        ),
+        (0x1d0040, &[0x90640000, 0x7c2004ac, 0x4e800020]),
+        (0x1d0050, &[0x7c2004ac, 0x4e800020]),
+    ];
+    let mut image = vec![0; 0x58];
+    let mut functions = Vec::new();
+    for &(address, words) in programs {
+        let offset = (address - 0x1d0000) as usize;
+        for (i, word) in words.iter().enumerate() {
+            image[offset + i * 4..offset + i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+        }
+        functions.push(emitter::Function {
+            address,
+            instructions: words.len(),
+        });
+    }
+    let source =
+        emitter::emit(&image, 0x1d0000, &functions).expect("native process fixtures translate");
+    std::fs::write(out.join("process_threads.rs"), source).expect("write process fixtures");
 }

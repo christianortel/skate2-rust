@@ -4,12 +4,15 @@
 
 mod content_files;
 mod counted_strings;
+pub mod host_thread;
 mod named_objects;
 mod synchronization;
 mod thread_objects;
+mod thread_runtime;
 mod time;
 mod timebase;
 mod tls;
+pub mod video;
 mod virtual_memory;
 
 pub use content_files::{ContentFileSnapshot, ContentFilesSnapshot};
@@ -22,7 +25,11 @@ use skate_import::{
     xex_image::extract_image,
 };
 use std::collections::BTreeMap;
-pub use thread_objects::{ThreadObjectsSnapshot, ThreadTransition};
+pub use thread_objects::{ChildThreadObjectSnapshot, ThreadObjectsSnapshot, ThreadTransition};
+pub use thread_runtime::{
+    ChildThreadLayout, ChildThreadSnapshot, CommittedThreadSpawn, PreparedThreadSpawn,
+    ThreadCreateRequest, ThreadExitRequest, ThreadResumeRequest, ThreadServiceRequest,
+};
 pub use timebase::{SKATE2_TIMEBASE_HZ, TimebaseRead, TimebaseSnapshot};
 pub use virtual_memory::PhysicalAllocationSnapshot;
 
@@ -82,6 +89,9 @@ pub enum ServiceOutput {
     PhysicalFreed {
         allocation: PhysicalAllocationSnapshot,
     },
+    NativeVideoMode {
+        receipt: video::VideoModeReceipt,
+    },
 }
 
 pub struct NativeKernel {
@@ -94,6 +104,7 @@ pub struct NativeKernel {
     content_files: content_files::NativeContentFiles,
     timebase: timebase::NativeTimebase,
     thread_objects: thread_objects::NativeThreadObjects,
+    thread_runtime: thread_runtime::NativeThreadRuntime,
     pub calls: Vec<ServiceCall>,
 }
 
@@ -148,6 +159,7 @@ impl BootState {
             GuestAddr(layout.module_export_cell),
             layout.module.to_be_bytes().to_vec(),
         )?;
+        let thread_template = tls[..loader.tls.data_size as usize].to_vec();
         if !tls.is_empty() {
             machine.memory.map(GuestAddr(layout.tls), tls)?;
         }
@@ -163,6 +175,17 @@ impl BootState {
                 layout.initial_thread.to_be_bytes().to_vec(),
             ),
             (GuestAddr(layout.processor_control + 0x150), vec![0; 4]),
+            // The actual initial title thread is alive. Original 82C72648
+            // reads +4's low byte, returning 259 while zero; it observes the
+            // stored exit code only after a completed native thread exit.
+            (
+                GuestAddr(layout.initial_thread + thread_runtime::THREAD_SIGNAL_OFFSET),
+                0_u32.to_be_bytes().to_vec(),
+            ),
+            (
+                GuestAddr(layout.initial_thread + thread_runtime::THREAD_EXIT_CODE_OFFSET),
+                thread_runtime::THREAD_STILL_ACTIVE.to_be_bytes().to_vec(),
+            ),
             (GuestAddr(layout.initial_thread + 0x73), vec![1]),
             // Storage for the title thread's last-error word. On the reached
             // path translated SetLastError writes this before GetLastError
@@ -245,6 +268,11 @@ impl BootState {
             thread_objects: thread_objects::NativeThreadObjects::new(
                 layout.initial_thread,
                 layout.thread_type_identity,
+            ),
+            thread_runtime: thread_runtime::NativeThreadRuntime::new(
+                thread_template,
+                loader.tls.slot_count,
+                loader.default_stack_size,
             ),
             calls: Vec::new(),
         };
@@ -348,6 +376,9 @@ impl Services for NativeKernel {
             .cloned()
             .ok_or(Fault::ServiceUnavailable { target })?;
         let argument_count = match (library.as_str(), ordinal) {
+            ("xam.xex", 977) => 1,
+            ("xboxkrnl.exe", 310) => 1,
+            ("xboxkrnl.exe", 13) => 7,
             ("xboxkrnl.exe", 186 | 223) => 6,
             ("xboxkrnl.exe", 210 | 240) => 8,
             _ => 5,
@@ -382,6 +413,7 @@ impl Services for NativeKernel {
         // Validate only actual inputs. Volatile registers outside a service's
         // contract may remain unknown without fabricating values in evidence.
         let required = match (library.as_str(), ordinal) {
+            ("xam.xex", 977) => 1 << 3,
             ("xboxkrnl.exe", 132 | 198 | 302 | 404) => 1 << 3,
             ("xboxkrnl.exe", 299 | 300 | 303) => (1 << 3) | (1 << 4),
             ("xboxkrnl.exe", 204) => 0b1_1111 << 3,
@@ -404,9 +436,13 @@ impl Services for NativeKernel {
             ("xboxkrnl.exe", 272 | 151) => (0b111 << 3) | (1 << 13),
             ("xboxkrnl.exe", 153) => (0b11 << 3) | (1 << 13),
             ("xboxkrnl.exe", 261) => (1 << 3) | (1 << 13),
+            ("xboxkrnl.exe", 310) => (1 << 3) | (1 << 13),
             _ => return Err(Fault::ServiceUnavailable { target }),
         };
         machine.require_known_gprs(required)?;
+        if required & (1 << 13) != 0 && self.thread_runtime.has_children() {
+            self.thread_objects.validate_current(machine, target)?;
+        }
         let arguments = std::array::from_fn(|i| machine.ctx.gpr[3 + i] as u32);
         let result = if ordinal == 186 {
             let inputs = std::array::from_fn(|i| machine.ctx.gpr[3 + i] as u32);
@@ -441,6 +477,24 @@ impl Services for NativeKernel {
             None
         } else {
             let word_result = match (library.as_str(), ordinal) {
+                ("xam.xex", 977) => {
+                    // BootState verifies the supported XEX before constructing
+                    // this kernel. The adapter additionally requires one of
+                    // the six verified call sites and its original BL word.
+                    let receipt = video::query_native_wide_desktop(machine, target)?;
+                    self.calls
+                        .last_mut()
+                        .expect("call recorded")
+                        .outputs
+                        .push(ServiceOutput::NativeVideoMode { receipt });
+                    // Void API: the adapter invalidates r3 after the complete
+                    // output commit; no successful status is fabricated.
+                    None
+                }
+                ("xboxkrnl.exe", 310) => {
+                    self.notify_thread_name(machine, target)?;
+                    None
+                }
                 ("xboxkrnl.exe", 272 | 261 | 153 | 151) => self.thread_objects.service(
                     machine,
                     &self.named_objects,
@@ -618,7 +672,7 @@ mod tests {
         kernel.call(&mut machine, 0x2220).unwrap();
     }
 
-    fn fixture() -> (Machine, NativeKernel) {
+    pub(crate) fn fixture() -> (Machine, NativeKernel) {
         let mut header = vec![0; 128];
         for (offset, word) in [
             (0, u32::from_be_bytes(*b"XEX2")),
@@ -653,6 +707,7 @@ mod tests {
             content_files: content_files::NativeContentFiles::default(),
             timebase: timebase::NativeTimebase::default(),
             thread_objects: thread_objects::NativeThreadObjects::new(0x4000, 0x9000),
+            thread_runtime: thread_runtime::NativeThreadRuntime::new(vec![0; 8], 64, 262144),
             calls: Vec::new(),
         };
         (machine, kernel)
@@ -1062,6 +1117,168 @@ mod tests {
         assert!(kernel.call(&mut machine, 0x2040).is_err());
         assert!(!kernel.calls[1].completed);
         assert!(kernel.calls[1].outputs.is_empty());
+    }
+
+    #[test]
+    fn native_video_dispatch_rejects_unverified_calls_without_output_or_success() {
+        for case in 0..9 {
+            let (mut machine, mut kernel) = fixture();
+            let mut target = video::XAM_GET_VIDEO_MODE_TARGET;
+            let mut library = "xam.xex";
+            let mut ordinal = 977;
+            machine.exclusive_single_thread = true;
+            machine.last_pc = Some(0x829f_e6ac);
+            machine.ctx.gpr[3] = 0x3000;
+            machine
+                .memory
+                .map(GuestAddr(0x3000), vec![0xa5; 48])
+                .unwrap();
+            machine
+                .memory
+                .map(
+                    GuestAddr(0x829f_e6ac),
+                    0x4830_9a31_u32.to_be_bytes().to_vec(),
+                )
+                .unwrap();
+            match case {
+                0 => library = "xboxkrnl.exe",
+                1 => ordinal = 976,
+                2 => target += 16,
+                3 => machine.last_pc = Some(0x829f_e6a8),
+                4 => machine
+                    .memory
+                    .store_u32(GuestAddr(0x829f_e6ac), 0x6000_0000)
+                    .unwrap(),
+                5 => machine.invalidate_gpr(3, 0x1234),
+                6 => machine.exclusive_single_thread = false,
+                7 => machine.ctx.gpr[3] = 0x3004, // Entire output must fit.
+                8 => machine.ctx.gpr[3] = 0x1_0000_3000,
+                _ => unreachable!(),
+            }
+            kernel.imports.insert(target, (library.to_owned(), ordinal));
+            let registers = machine.ctx.gpr;
+            let origins: Vec<_> = (0..32).map(|i| machine.gpr_unknown_origin(i)).collect();
+            let before: Vec<_> = machine
+                .memory
+                .regions()
+                .map(|(a, b)| (a, b.to_vec()))
+                .collect();
+            assert!(kernel.call(&mut machine, target).is_err(), "case {case}");
+            assert_eq!(machine.ctx.gpr, registers);
+            assert_eq!(
+                (0..32)
+                    .map(|i| machine.gpr_unknown_origin(i))
+                    .collect::<Vec<_>>(),
+                origins
+            );
+            assert_eq!(
+                machine
+                    .memory
+                    .regions()
+                    .map(|(a, b)| (a, b.to_vec()))
+                    .collect::<Vec<_>>(),
+                before
+            );
+            assert_eq!(kernel.calls.len(), 1);
+            assert!(!kernel.calls[0].completed);
+            assert_eq!(kernel.calls[0].result, None);
+            assert!(kernel.calls[0].outputs.is_empty());
+            if library == "xam.xex" && ordinal == 977 {
+                assert_eq!(
+                    kernel.calls[0].arguments,
+                    [machine.gpr_known(3).then_some(registers[3] as u32)]
+                );
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires an actual primary Windows desktop matching NativeWideProgressiveDesktopV1"]
+    fn native_video_dispatch_records_real_desktop_and_void_provenance() {
+        let (mut machine, mut kernel) = fixture();
+        let target = video::XAM_GET_VIDEO_MODE_TARGET;
+        kernel.imports.insert(target, ("xam.xex".to_owned(), 977));
+        machine.exclusive_single_thread = true;
+        machine.last_pc = Some(0x829f_e6ac);
+        machine.ctx.gpr[3] = 0x3008;
+        for register in 4..8 {
+            machine.invalidate_gpr(register, 0x1234);
+        }
+        machine
+            .memory
+            .map(GuestAddr(0x3000), vec![0xa5; 64])
+            .unwrap();
+        machine
+            .memory
+            .map(
+                GuestAddr(0x829f_e6ac),
+                0x4830_9a31_u32.to_be_bytes().to_vec(),
+            )
+            .unwrap();
+        let registers = machine.ctx.gpr;
+        kernel.call(&mut machine, target).unwrap();
+        let call = &kernel.calls[0];
+        assert!(call.completed);
+        assert_eq!(call.arguments, [Some(0x3008)]);
+        assert_eq!(call.result, None);
+        assert_eq!(machine.ctx.gpr, registers);
+        assert_eq!(machine.gpr_unknown_origin(3), Some(0x829f_e6ac));
+        for register in 4..8 {
+            assert_eq!(machine.gpr_unknown_origin(register), Some(0x1234));
+        }
+        let [ServiceOutput::NativeVideoMode { receipt }] = call.outputs.as_slice() else {
+            panic!("missing actual display receipt");
+        };
+        assert_eq!(receipt.output_address, 0x3008);
+        assert_eq!(receipt.caller_pc, 0x829f_e6ac);
+        assert_eq!(
+            receipt.profile,
+            video::VideoProfile::NativeWideProgressiveDesktopV1
+        );
+        assert!(receipt.video_standard_is_native_unspecified);
+        assert_eq!(
+            receipt.output_words,
+            [
+                receipt.width,
+                receipt.height,
+                0,
+                1,
+                1,
+                (receipt.reported_refresh_hz as f32).to_bits(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                0
+            ]
+        );
+        let expected: Vec<_> = receipt
+            .output_words
+            .into_iter()
+            .flat_map(u32::to_be_bytes)
+            .collect();
+        assert_eq!(
+            machine
+                .memory
+                .read::<48>(GuestAddr(0x3008), 4)
+                .unwrap()
+                .as_slice(),
+            expected
+        );
+        assert_eq!(
+            machine.memory.read::<8>(GuestAddr(0x3000), 4).unwrap(),
+            [0xa5; 8]
+        );
+        assert_eq!(
+            machine.memory.read::<8>(GuestAddr(0x3038), 4).unwrap(),
+            [0xa5; 8]
+        );
+        assert_eq!(
+            serde_json::to_value(&call.outputs).unwrap()[0]["kind"],
+            "NativeVideoMode"
+        );
     }
 
     #[test]

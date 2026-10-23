@@ -74,6 +74,7 @@ pub struct ObjectTransition {
 
 pub struct NativeNamedObjects {
     thread: u32,
+    child_threads: Vec<u32>,
     objects: Vec<NamedObject>,
     handles: Vec<ObjectHandle>,
     next_object: u32,
@@ -89,6 +90,7 @@ impl NativeNamedObjects {
     pub fn new(initial_thread: u32) -> Self {
         Self {
             thread: initial_thread,
+            child_threads: Vec::new(),
             objects: Vec::new(),
             handles: Vec::new(),
             next_object: 1,
@@ -108,10 +110,44 @@ impl NativeNamedObjects {
         }
     }
 
-    pub(super) fn is_thread_handle(&self, handle: u32, thread: u32) -> bool {
-        self.index(handle).is_some_and(|index| {
-            self.objects[index].state == ObjectState::Thread { address: thread }
-        })
+    pub(super) fn thread_address(&self, handle: u32) -> Option<u32> {
+        let index = self.index(handle)?;
+        match self.objects[index].state {
+            ObjectState::Thread { address } => Some(address),
+            _ => None,
+        }
+    }
+
+    pub(super) fn create_thread_handle(
+        &mut self,
+        machine: &mut Machine,
+        thread: u32,
+        output: u32,
+        target: u32,
+    ) -> Result<u32, Fault> {
+        if thread == self.thread || self.child_threads.contains(&thread) {
+            return Err(unavailable(target));
+        }
+        // The lifecycle frontend bypasses service(), so it must reserve its
+        // audit record before create() can publish a handle or output word.
+        if self.transitions.len() >= 100_000 {
+            return Err(unavailable(target));
+        }
+        self.transitions
+            .try_reserve(1)
+            .map_err(|_| unavailable(target))?;
+        self.child_threads
+            .try_reserve(1)
+            .map_err(|_| unavailable(target))?;
+        self.create(
+            machine,
+            output,
+            0,
+            ObjectState::Thread { address: thread },
+            target,
+        )?;
+        self.child_threads.push(thread);
+        machine.memory.load_u32(GuestAddr(output))
     }
 
     pub(super) fn contains_handle(&self, handle: u32) -> bool {
@@ -120,12 +156,11 @@ impl NativeNamedObjects {
 
     fn thread(&self, machine: &Machine, target: u32) -> Result<u32, Fault> {
         machine.require_known_gprs(1 << 13)?;
-        if self.thread == 0
-            || super::synchronization::current_thread(machine, target)? != self.thread
-        {
+        let thread = super::synchronization::current_thread(machine, target)?;
+        if self.thread == 0 || (thread != self.thread && !self.child_threads.contains(&thread)) {
             return Err(unavailable(target));
         }
-        Ok(self.thread)
+        Ok(thread)
     }
 
     /// Console ABI arguments r3..r7, not desktop NT signatures. Only the
@@ -634,6 +669,31 @@ mod tests {
             Ok(SUCCESS)
         );
         machine.memory.load_u32(GuestAddr(OUT)).unwrap()
+    }
+
+    #[test]
+    fn child_handle_audit_limit_is_checked_before_any_publication() {
+        let (mut machine, mut objects) = fixture();
+        objects
+            .service(&mut machine, 209, [OUT + 8, 0, 0, 1, 0], TARGET)
+            .unwrap();
+        let sample = objects.transitions[0].clone();
+        objects.transitions.resize(99_999, sample);
+        let handle = objects
+            .create_thread_handle(&mut machine, 0x8000, OUT, TARGET)
+            .unwrap();
+        assert_eq!(objects.transitions.len(), 100_000);
+        assert_eq!(objects.thread_address(handle), Some(0x8000));
+        let before = objects.snapshot();
+        let output = machine.memory.read::<8>(GuestAddr(OUT), 4).unwrap();
+        assert!(
+            objects
+                .create_thread_handle(&mut machine, 0x9000, OUT + 4, TARGET)
+                .is_err()
+        );
+        assert_eq!(objects.snapshot(), before);
+        assert_eq!(objects.child_threads, vec![0x8000]);
+        assert_eq!(machine.memory.read::<8>(GuestAddr(OUT), 4).unwrap(), output);
     }
 
     #[test]

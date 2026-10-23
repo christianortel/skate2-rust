@@ -15,6 +15,10 @@ fn every_alignment_and_cacheline_crossing_has_exact_big_endian_bytes() {
             .iter()
             .fold(0_u32, |v, byte| (v << 8) + u32::from(*byte));
         assert_eq!(memory.load_u32_ram(address).unwrap(), expected_word);
+        let expected_doubleword = original[offset..offset + 8]
+            .iter()
+            .fold(0_u64, |v, byte| (v << 8) + u64::from(*byte));
+        assert_eq!(memory.load_u64_ram(address).unwrap(), expected_doubleword);
         assert_eq!(bytes(&memory)[0].1, original);
         if offset % 4 != 0 {
             assert_eq!(
@@ -26,6 +30,13 @@ fn every_alignment_and_cacheline_crossing_has_exact_big_endian_bytes() {
             );
         }
         if offset % 8 != 0 {
+            assert_eq!(
+                memory.load_u64(address),
+                Err(Fault::Misaligned {
+                    address,
+                    alignment: 8
+                })
+            );
             assert_eq!(
                 memory.store_u64(address, 0),
                 Err(Fault::Misaligned {
@@ -62,6 +73,13 @@ fn whole_access_must_fit_one_mapping_and_guest_address_space() {
                         .unwrap();
                 }
                 let before = bytes(&memory);
+                if width == 8 {
+                    assert_eq!(
+                        memory.load_u64_ram(address),
+                        Err(Fault::Unmapped { address, length: 8 })
+                    );
+                    assert_eq!(bytes(&memory), before);
+                }
                 let result = if width == 4 {
                     memory.load_u32_ram(address).map(|_| ())
                 } else {
@@ -83,6 +101,13 @@ fn whole_access_must_fit_one_mapping_and_guest_address_space() {
             memory.map(address, vec![0x71; remaining]).unwrap();
             memory.map(GuestAddr(0), vec![0x92; width]).unwrap();
             let before = bytes(&memory);
+            if width == 8 {
+                assert_eq!(
+                    memory.load_u64_ram(address),
+                    Err(Fault::Unmapped { address, length: 8 })
+                );
+                assert_eq!(bytes(&memory), before);
+            }
             let result = if width == 4 {
                 memory.load_u32_ram(address).map(|_| ())
             } else {
@@ -108,6 +133,16 @@ fn same_ram_mapping_does_not_hide_architectural_segment_boundary() {
     for width in [4, 8] {
         for remaining in 1..width {
             let address = GuestAddr(0x10000000 - remaining);
+            if width == 8 {
+                assert_eq!(
+                    memory.load_u64_ram(address),
+                    Err(Fault::Misaligned {
+                        address,
+                        alignment: 8
+                    })
+                );
+                assert_eq!(bytes(&memory), before);
+            }
             let result = if width == 4 {
                 memory.load_u32_ram(address).map(|_| ())
             } else {

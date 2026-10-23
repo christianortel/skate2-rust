@@ -3,6 +3,7 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 use std::{fs::File, io};
+pub mod display;
 pub mod thread;
 
 /// Actual information queried from an already-open native file handle.

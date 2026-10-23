@@ -30,6 +30,12 @@ pub struct AffinityChange {
     pub processor_group: u16,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DescriptionChange {
+    pub previous: String,
+    pub current: String,
+}
+
 impl CurrentThread {
     pub fn bind() -> Self {
         Self {
@@ -62,6 +68,23 @@ impl CurrentThread {
     pub fn set_affinity_mask(&self, requested: u32) -> io::Result<AffinityChange> {
         self.ensure_current()?;
         platform::set_affinity_mask(requested)
+    }
+
+    pub fn description(&self) -> io::Result<String> {
+        self.ensure_current()?;
+        platform::description()
+    }
+
+    /// Update the executing thread's real Windows description and read it back.
+    pub fn set_description(&self, requested: &str) -> io::Result<DescriptionChange> {
+        self.ensure_current()?;
+        if requested.contains('\0') || requested.encode_utf16().count() > 32767 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid native thread description",
+            ));
+        }
+        platform::set_description(requested)
     }
 
     /// Restore the real prior state at scope exit, including unwinding. A
@@ -106,17 +129,93 @@ impl Drop for SchedulingGuard {
 #[cfg(windows)]
 mod platform {
     use super::*;
+    use windows_sys::Win32::Foundation::LocalFree;
     use windows_sys::Win32::System::{
         SystemInformation::GROUP_AFFINITY,
         Threading::{
             GetActiveProcessorGroupCount, GetCurrentProcess, GetCurrentThread, GetPriorityClass,
-            GetProcessAffinityMask, GetThreadGroupAffinity, GetThreadPriority,
-            NORMAL_PRIORITY_CLASS, SetThreadAffinityMask, SetThreadPriority,
+            GetProcessAffinityMask, GetThreadDescription, GetThreadGroupAffinity,
+            GetThreadPriority, NORMAL_PRIORITY_CLASS, SetThreadAffinityMask, SetThreadDescription,
+            SetThreadPriority,
         },
     };
 
     fn unsupported(message: &'static str) -> io::Error {
         io::Error::new(io::ErrorKind::Unsupported, message)
+    }
+
+    fn check_hresult(code: i32) -> io::Result<()> {
+        if code < 0 {
+            Err(io::Error::other(format!(
+                "native thread description HRESULT 0x{:08x}",
+                code as u32
+            )))
+        } else {
+            Ok(())
+        }
+    }
+
+    struct DescriptionAllocation(*mut u16);
+    impl Drop for DescriptionAllocation {
+        fn drop(&mut self) {
+            // SAFETY: this allocation was returned by successful GetThreadDescription;
+            // Microsoft requires LocalFree, exactly once after all reads finish.
+            let result = unsafe { LocalFree(self.0.cast()) };
+            if !result.is_null() {
+                eprintln!("native thread description LocalFree failed");
+            }
+        }
+    }
+
+    pub(super) fn description() -> io::Result<String> {
+        let mut pointer = std::ptr::null_mut();
+        // SAFETY: fresh current-thread pseudo handle and aligned writable output.
+        // On success the OS supplies an owned NUL-terminated UTF-16 allocation.
+        check_hresult(unsafe { GetThreadDescription(GetCurrentThread(), &mut pointer) })?;
+        if pointer.is_null() {
+            return Err(io::Error::other("native thread description returned null"));
+        }
+        let allocation = DescriptionAllocation(pointer);
+        let mut length = 0;
+        while length < 32768 {
+            // SAFETY: successful API contract guarantees a NUL-terminated allocation;
+            // no reads occur after its terminator or after the guard frees it.
+            if unsafe { *allocation.0.add(length) } == 0 {
+                // SAFETY: every element of this prefix was read before the terminator.
+                let wide = unsafe { std::slice::from_raw_parts(allocation.0, length) };
+                return String::from_utf16(wide).map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "native thread description is invalid UTF-16",
+                    )
+                });
+            }
+            length += 1;
+        }
+        Err(unsupported(
+            "native thread description exceeds bounded policy",
+        ))
+    }
+
+    fn write_description(value: &str) -> io::Result<()> {
+        let wide: Vec<u16> = value.encode_utf16().chain(Some(0)).collect();
+        // SAFETY: borrowed live NUL-terminated UTF-16 buffer and this thread's
+        // fresh pseudo handle. Windows copies the text; it retains no pointer.
+        check_hresult(unsafe { SetThreadDescription(GetCurrentThread(), wide.as_ptr()) })
+    }
+
+    pub(super) fn set_description(requested: &str) -> io::Result<DescriptionChange> {
+        let previous = description()?;
+        write_description(requested)?;
+        match description() {
+            Ok(current) if current == requested => Ok(DescriptionChange { previous, current }),
+            result => {
+                write_description(&previous)?;
+                Err(result.err().unwrap_or_else(|| {
+                    io::Error::other("OS did not retain requested thread description")
+                }))
+            }
+        }
     }
 
     fn priority() -> io::Result<i32> {
@@ -290,11 +389,56 @@ mod platform {
     pub(super) fn restore(_: SchedulingState) -> io::Result<()> {
         Err(unsupported())
     }
+    pub(super) fn description() -> io::Result<String> {
+        Err(unsupported())
+    }
+    pub(super) fn set_description(_: &str) -> io::Result<DescriptionChange> {
+        Err(unsupported())
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
+    #[test]
+    fn real_description_round_trip_rejects_nul_and_changes_only_bound_worker() {
+        let parent = CurrentThread::bind();
+        let before = parent.description().unwrap();
+        std::thread::spawn(|| {
+            struct Restore {
+                binding: CurrentThread,
+                text: String,
+            }
+            impl Drop for Restore {
+                fn drop(&mut self) {
+                    self.binding.set_description(&self.text).unwrap();
+                }
+            }
+            let binding = CurrentThread::bind();
+            let _restore = Restore {
+                text: binding.description().unwrap(),
+                binding: binding.clone(),
+            };
+            let first = binding
+                .set_description("Skate2 load_thread \u{03bb}")
+                .unwrap();
+            assert_eq!(first.previous, _restore.text);
+            assert_eq!(first.current, "Skate2 load_thread \u{03bb}");
+            assert_eq!(binding.description().unwrap(), first.current);
+            assert_eq!(
+                binding.set_description("bad\0name").unwrap_err().kind(),
+                io::ErrorKind::InvalidInput
+            );
+            assert!(binding.set_description(&"x".repeat(32768)).is_err());
+            assert_eq!(binding.description().unwrap(), first.current);
+            assert_eq!(binding.set_description("").unwrap().previous, first.current);
+            assert_eq!(binding.description().unwrap(), "");
+        })
+        .join()
+        .unwrap();
+        assert_eq!(parent.description().unwrap(), before);
+    }
     #[test]
     fn binding_rejects_use_from_another_native_thread() {
         let bound = CurrentThread::bind();
@@ -305,6 +449,8 @@ mod tests {
             );
             assert!(bound.set_normal_priority().is_err());
             assert!(bound.set_affinity_mask(1).is_err());
+            assert!(bound.description().is_err());
+            assert!(bound.set_description("foreign").is_err());
         })
         .join()
         .unwrap();

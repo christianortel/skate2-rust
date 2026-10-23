@@ -1,5 +1,6 @@
 //! Owned references to the existing native title thread, separate from handles.
 //! Object type identities are opaque. No unobserved object-type layout is mapped.
+use super::host_thread::HostThreadControl;
 use native_platform::thread::CurrentThread;
 use ppc_runtime::{Fault, GuestAddr, Machine};
 use serde::Serialize;
@@ -26,6 +27,11 @@ pub enum ThreadTransition {
         process_mask: u32,
         processor_group: u16,
     },
+    Description {
+        address: u32,
+        previous: String,
+        current: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -36,6 +42,16 @@ pub struct ThreadObjectsSnapshot {
     pub bound_to_current_rust_thread: bool,
     pub scheduling_policy: &'static str,
     pub transitions: Vec<ThreadTransition>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub children: Vec<ChildThreadObjectSnapshot>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ChildThreadObjectSnapshot {
+    pub address: u32,
+    pub references: u32,
+    pub host_thread_id: String,
+    pub bound_to_current_rust_thread: bool,
 }
 
 pub(super) struct NativeThreadObjects {
@@ -44,6 +60,14 @@ pub(super) struct NativeThreadObjects {
     type_identity: u32,
     references: u32,
     transitions: Vec<ThreadTransition>,
+    children: Vec<ChildThreadObject>,
+}
+
+struct ChildThreadObject {
+    address: u32,
+    native: CurrentThread,
+    control: HostThreadControl,
+    references: u32,
 }
 
 fn unavailable(target: u32) -> Fault {
@@ -58,6 +82,7 @@ impl NativeThreadObjects {
             type_identity,
             references: 0,
             transitions: Vec::new(),
+            children: Vec::new(),
         }
     }
 
@@ -67,22 +92,92 @@ impl NativeThreadObjects {
             type_identity: self.type_identity,
             references: self.references,
             bound_to_current_rust_thread: self.native.ensure_current().is_ok(),
-            scheduling_policy: "Windows current bound Rust thread only; normal process class; priority increment zero; affinity bit n = CPU n in sole group0; masks must fit u32; no new threads or scheduling simulation",
+            scheduling_policy: if self.children.is_empty() {
+                "Windows current bound Rust thread only; normal process class; priority increment zero; affinity bit n = CPU n in sole group0; masks must fit u32; no new threads or scheduling simulation"
+            } else {
+                "Registered actual Rust threads; current-thread or parked-child commands only; normal process class; priority increment zero; affinity bit n = CPU n in sole group0; masks fit u32"
+            },
             transitions: self.transitions.clone(),
+            children: self
+                .children
+                .iter()
+                .map(|entry| ChildThreadObjectSnapshot {
+                    address: entry.address,
+                    references: entry.references,
+                    host_thread_id: format!("{:?}", entry.control.id()),
+                    bound_to_current_rust_thread: entry.native.ensure_current().is_ok(),
+                })
+                .collect(),
         }
     }
 
-    fn validate_current(&self, machine: &Machine, target: u32) -> Result<(), Fault> {
+    pub(super) fn validate_current(&self, machine: &Machine, target: u32) -> Result<u32, Fault> {
         machine.require_known_gprs(1 << 13)?;
+        let address = super::synchronization::current_thread(machine, target)?;
+        let native = if address == self.address {
+            &self.native
+        } else {
+            &self
+                .children
+                .iter()
+                .find(|entry| entry.address == address)
+                .ok_or_else(|| unavailable(target))?
+                .native
+        };
         if !machine.exclusive_single_thread
             || self.address == 0
             || self.type_identity == 0
-            || super::synchronization::current_thread(machine, target)? != self.address
-            || self.native.ensure_current().is_err()
+            || native.ensure_current().is_err()
         {
             return Err(unavailable(target));
         }
+        Ok(address)
+    }
+
+    pub(super) fn register(
+        &mut self,
+        address: u32,
+        control: HostThreadControl,
+        target: u32,
+    ) -> Result<(), Fault> {
+        if address == self.address
+            || self.children.iter().any(|entry| entry.address == address)
+            || self.children.len() >= 255
+        {
+            return Err(unavailable(target));
+        }
+        self.children
+            .try_reserve(1)
+            .map_err(|_| unavailable(target))?;
+        self.children.push(ChildThreadObject {
+            address,
+            native: control.binding(),
+            control,
+            references: 0,
+        });
         Ok(())
+    }
+
+    pub(super) fn rollback_registration(&mut self, address: u32) {
+        self.children.retain(|entry| entry.address != address);
+    }
+
+    pub(super) fn control(&self, address: u32) -> Option<&HostThreadControl> {
+        self.children
+            .iter()
+            .find(|entry| entry.address == address)
+            .map(|entry| &entry.control)
+    }
+
+    fn references_mut(&mut self, address: u32, target: u32) -> Result<&mut u32, Fault> {
+        if address == self.address {
+            return Ok(&mut self.references);
+        }
+        self.children
+            .iter_mut()
+            .find(|entry| entry.address == address)
+            .map(|entry| &mut entry.references)
+            .ok_or_else(|| unavailable(target))
     }
 
     fn reserve_transition(&mut self, target: u32) -> Result<(), Fault> {
@@ -92,6 +187,30 @@ impl NativeThreadObjects {
         self.transitions
             .try_reserve(1)
             .map_err(|_| unavailable(target))
+    }
+
+    pub(super) fn describe_suspended_child(
+        &mut self,
+        machine: &Machine,
+        address: u32,
+        name: String,
+        target: u32,
+    ) -> Result<(), Fault> {
+        self.validate_current(machine, target)?;
+        let control = self
+            .control(address)
+            .ok_or_else(|| unavailable(target))?
+            .clone();
+        self.reserve_transition(target)?;
+        let change = control
+            .set_description(name)
+            .map_err(|_| unavailable(target))?;
+        self.transitions.push(ThreadTransition::Description {
+            address,
+            previous: change.previous,
+            current: change.current,
+        });
+        Ok(())
     }
 
     pub(super) fn service(
@@ -109,13 +228,18 @@ impl NativeThreadObjects {
             _ => return Err(unavailable(target)),
         };
         machine.require_known_gprs(((1 << count) - 1) << 3)?;
-        self.validate_current(machine, target)?;
+        let current = self.validate_current(machine, target)?;
         if ordinal == 272 {
             if args[1] != self.type_identity || args[2] == 0 {
                 return Err(unavailable(target));
             }
             machine.memory.validate_range(GuestAddr(args[2]), 4, 4)?;
-            if args[0] != 0xffff_fffe && !objects.is_thread_handle(args[0], self.address) {
+            let address = if args[0] == 0xffff_fffe {
+                Some(current)
+            } else {
+                objects.thread_address(args[0])
+            };
+            let Some(address) = address else {
                 // A live object of another kind is not an invalid handle. Its
                 // typed-reference contract is outside this reached subset.
                 if objects.contains_handle(args[0])
@@ -124,32 +248,34 @@ impl NativeThreadObjects {
                     return Err(unavailable(target));
                 }
                 return Ok(Some(0xc000_0008));
-            }
+            };
             let next = self
-                .references
+                .references_mut(address, target)?
                 .checked_add(1)
                 .ok_or_else(|| unavailable(target))?;
             self.reserve_transition(target)?;
-            machine.memory.store_u32(GuestAddr(args[2]), self.address)?;
-            self.references = next;
+            machine.memory.store_u32(GuestAddr(args[2]), address)?;
+            *self.references_mut(address, target)? = next;
             self.transitions.push(ThreadTransition::Reference {
                 handle: args[0],
-                address: self.address,
+                address,
                 references: next,
             });
             return Ok(Some(0));
         }
         // Only pointers obtained from a currently owned reference are admitted.
-        if args[0] != self.address || self.references == 0 {
+        if *self.references_mut(args[0], target)? == 0 {
             return Err(unavailable(target));
         }
         match ordinal {
             261 => {
                 self.reserve_transition(target)?;
-                self.references -= 1;
+                let count = self.references_mut(args[0], target)?;
+                *count -= 1;
+                let references = *count;
                 self.transitions.push(ThreadTransition::Dereference {
-                    address: self.address,
-                    references: self.references,
+                    address: args[0],
+                    references,
                 });
                 // This original service has no established return value.
                 machine.invalidate_gpr(3, target);
@@ -160,10 +286,14 @@ impl NativeThreadObjects {
                     return Err(unavailable(target));
                 }
                 self.reserve_transition(target)?;
-                let change = self
-                    .native
-                    .set_normal_priority()
-                    .map_err(|_| unavailable(target))?;
+                let change = if args[0] == current {
+                    CurrentThread::bind().set_normal_priority()
+                } else {
+                    self.control(args[0])
+                        .ok_or_else(|| unavailable(target))?
+                        .set_normal_priority()
+                }
+                .map_err(|_| unavailable(target))?;
                 self.transitions.push(ThreadTransition::Priority {
                     previous_increment: change.previous,
                     current_increment: change.current,
@@ -176,10 +306,14 @@ impl NativeThreadObjects {
                 }
                 machine.memory.validate_range(GuestAddr(args[2]), 4, 4)?;
                 self.reserve_transition(target)?;
-                let change = self
-                    .native
-                    .set_affinity_mask(args[1])
-                    .map_err(|_| unavailable(target))?;
+                let change = if args[0] == current {
+                    CurrentThread::bind().set_affinity_mask(args[1])
+                } else {
+                    self.control(args[0])
+                        .ok_or_else(|| unavailable(target))?
+                        .set_affinity_mask(args[1])
+                }
+                .map_err(|_| unavailable(target))?;
                 // Exclusive ownership retains this prevalidated mapping across
                 // the OS call. No fallible allocation remains after the effect.
                 machine
