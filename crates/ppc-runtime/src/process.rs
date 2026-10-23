@@ -22,6 +22,7 @@ struct Shared<K> {
     next_ticket: u64,
     serving: u64,
     sessions: usize,
+    notification_generation: u64,
     terminal: Option<Fault>,
 }
 
@@ -36,6 +37,13 @@ pub type ServiceRouter<K> = fn(&mut ProcessServices<K>, &mut Machine, u32) -> Re
 /// A process can be shared with actual host threads; its active lease cannot.
 pub struct ProcessCoordinator<K> {
     inner: Arc<Inner<K>>,
+}
+
+/// A notification observation belongs to one process. Notifications only mean
+/// that a native condition may have changed; callers must recheck its predicate.
+pub struct ProcessNotification<K> {
+    inner: Arc<Inner<K>>,
+    generation: u64,
 }
 
 impl<K> Clone for ProcessCoordinator<K> {
@@ -64,6 +72,7 @@ impl<K: Services + Send> ProcessCoordinator<K> {
                     next_ticket: 0,
                     serving: 0,
                     sessions: 0,
+                    notification_generation: 0,
                     terminal: None,
                 }),
                 available: Condvar::new(),
@@ -165,6 +174,65 @@ impl<K: Services + Send> ProcessCoordinator<K> {
         let mut shared = self.inner.shared.lock().unwrap_or_else(|p| p.into_inner());
         shared.terminal.get_or_insert(fault);
         self.inner.available.notify_all();
+    }
+
+    /// Capture before inspecting a wait predicate while holding the process
+    /// lease. The generation persists if a signal arrives before the host parks.
+    pub fn notification(&self) -> Result<ProcessNotification<K>, Fault> {
+        let shared = self.lock()?;
+        if let Some(fault) = &shared.terminal {
+            return Err(fault.clone());
+        }
+        Ok(ProcessNotification {
+            inner: Arc::clone(&self.inner),
+            generation: shared.notification_generation,
+        })
+    }
+
+    /// Call after publishing a real condition change. This never supplies a
+    /// successful title wait result; the owning service must consume its signal.
+    pub fn notify_waiters(&self) -> Result<(), Fault> {
+        let mut shared = self.lock()?;
+        if let Some(fault) = &shared.terminal {
+            return Err(fault.clone());
+        }
+        let Some(next) = shared.notification_generation.checked_add(1) else {
+            shared.terminal = Some(Fault::NativeProcessUnavailable);
+            self.inner.available.notify_all();
+            return Err(Fault::NativeProcessUnavailable);
+        };
+        shared.notification_generation = next;
+        self.inner.available.notify_all();
+        Ok(())
+    }
+
+    /// Park only outside the process lease, normally inside with_released().
+    /// Publication/spurious wakes do not satisfy this predicate. Process stop
+    /// wakes every parked host thread with the exact first terminal fault.
+    pub fn wait_for_notification(&self, observation: ProcessNotification<K>) -> Result<(), Fault> {
+        if !Arc::ptr_eq(&self.inner, &observation.inner) {
+            return Err(Fault::NativeProcessUnavailable);
+        }
+        let mut shared = self.lock()?;
+        if shared.owner == Some(thread::current().id()) {
+            return Err(Fault::NativeProcessUnavailable);
+        }
+        loop {
+            if let Some(fault) = &shared.terminal {
+                return Err(fault.clone());
+            }
+            if shared.notification_generation != observation.generation {
+                return Ok(());
+            }
+            shared = self.inner.available.wait(shared).map_err(|poisoned| {
+                let mut shared = poisoned.into_inner();
+                shared
+                    .terminal
+                    .get_or_insert(Fault::NativeProcessUnavailable);
+                self.inner.available.notify_all();
+                Fault::NativeProcessUnavailable
+            })?;
+        }
     }
 
     pub fn lease<'a>(&self, machine: &'a mut Machine) -> Result<ProcessSession<'a, K>, Fault> {
@@ -477,6 +545,90 @@ mod tests {
             })
             .unwrap();
         worker.join().unwrap();
+    }
+
+    #[test]
+    fn early_notification_survives_release_and_foreign_or_owned_waits_reject() {
+        let p = process();
+        let foreign = process().notification().unwrap();
+        assert_eq!(
+            p.wait_for_notification(foreign),
+            Err(Fault::NativeProcessUnavailable)
+        );
+        let mut m = Machine::default();
+        p.lease(&mut m)
+            .unwrap()
+            .run(|_, _| {
+                assert_eq!(
+                    p.wait_for_notification(p.notification()?),
+                    Err(Fault::NativeProcessUnavailable)
+                );
+                Ok(())
+            })
+            .unwrap();
+        p.lease(&mut m)
+            .unwrap()
+            .run(|m, s| {
+                let observed = p.notification()?;
+                p.notify_waiters()?;
+                s.with_released(m, || p.wait_for_notification(observed))?;
+                assert!(m.exclusive_single_thread);
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn lease_publication_and_spurious_wakes_do_not_complete_notification_wait() {
+        let p = process();
+        let observation = p.notification().unwrap();
+        let (ready, receiver) = mpsc::channel();
+        let (done, completed) = mpsc::channel();
+        let other = p.clone();
+        let worker = thread::spawn(move || {
+            ready.send(()).unwrap();
+            done.send(other.wait_for_notification(observation)).unwrap();
+        });
+        receiver.recv_timeout(Duration::from_secs(5)).unwrap();
+        let mut m = Machine::default();
+        p.lease(&mut m)
+            .unwrap()
+            .run(|m, _| m.memory.store_u32(GuestAddr(0x1000), 99))
+            .unwrap();
+        p.inner.available.notify_all();
+        let early = completed.recv_timeout(Duration::from_millis(50));
+        let fault = Fault::UntranslatedCode(0x1234);
+        p.stop(fault.clone());
+        let terminal = completed.recv_timeout(Duration::from_secs(5));
+        worker.join().unwrap();
+        assert!(matches!(early, Err(mpsc::RecvTimeoutError::Timeout)));
+        assert_eq!(terminal.unwrap(), Err(fault));
+        assert_eq!(
+            p.take_stopped_state()
+                .unwrap()
+                .0
+                .load_u32(GuestAddr(0x1000))
+                .unwrap(),
+            99
+        );
+    }
+
+    #[test]
+    fn notification_generation_exhaustion_stops_and_wakes_all_waiters() {
+        let p = process();
+        p.lock().unwrap().notification_generation = u64::MAX;
+        let mut workers = Vec::new();
+        for _ in 0..3 {
+            let other = p.clone();
+            let observation = p.notification().unwrap();
+            workers.push(thread::spawn(move || {
+                other.wait_for_notification(observation)
+            }));
+        }
+        assert_eq!(p.notify_waiters(), Err(Fault::NativeProcessUnavailable));
+        for worker in workers {
+            assert_eq!(worker.join().unwrap(), Err(Fault::NativeProcessUnavailable));
+        }
     }
 
     #[test]

@@ -19,8 +19,12 @@ const STATUS_NO_MEMORY: u32 = 0xc000_0017;
 const PHYSICAL_CPU_BASE: u32 = 0xa000_0000;
 const PHYSICAL_SPAN: u32 = 0x2000_0000;
 const PHYSICAL_PROTECTION: u32 = 0x2000_0404;
+// Exact original graphics scratch-buffer request reached at 82C72270.
+// This is a native CPU-memory policy, not host write-combined or GPU memory.
+const SMALL_GRAPHICS_BUFFER: [u32; 6] = [0, 4800, 0x404, 0, u32::MAX, 32];
 
-/// A native allocation identity, not a host physical address or an alias.
+/// An owned ordinary-RAM allocation identity, not a host physical address,
+/// pinned buffer, cache-mode guarantee, GPU resource or address alias.
 /// Reusing a freed CPU address produces a new monotonically increasing ID.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub struct PhysicalAllocationSnapshot {
@@ -28,6 +32,7 @@ pub struct PhysicalAllocationSnapshot {
     pub cpu_base: u32,
     pub logical_offset: u32,
     pub size: u32,
+    /// Original requested attributes; not protection applied to the host Vec.
     pub protection: u32,
 }
 
@@ -214,11 +219,15 @@ impl NativeVirtualMemory {
             .copied()
     }
 
-    /// Own one zeroed buffer for the observed 64 KiB physical allocation form.
+    /// Own one zeroed CPU buffer for the observed 64 KiB allocation form or
+    /// the exact 4,800-byte graphics scratch-buffer request. The latter's
+    /// requested 32-byte alignment is satisfied by our 64 KiB placement.
     /// Arguments are type, size, protection, lowest logical address, highest
     /// inclusive logical address and alignment. Alignment zero uses 64 KiB.
     /// The canonical CPU aperture is A0000000..C0000000; logical offsets are
-    /// separate from those CPU addresses. No physical mirror is fabricated.
+    /// separate from those CPU addresses. Only the requested bytes are mapped;
+    /// quota charges their full 4 KiB page extent. No physical mirror, host
+    /// write-combine mode or GPU allocation is fabricated.
     /// A null result means genuine budget/address/storage exhaustion. Other
     /// unsupported forms fault before mutating mappings or ownership metadata.
     pub fn allocate_physical(
@@ -228,27 +237,29 @@ impl NativeVirtualMemory {
         target: u32,
     ) -> Result<u64, Fault> {
         let [kind, size, protection, lower, upper, alignment] = args;
-        if kind != 0
-            || protection != PHYSICAL_PROTECTION
-            || !matches!(alignment, 0 | PAGE_BYTES)
-            || size == 0
-            || !size.is_multiple_of(PAGE_BYTES)
-            || lower > upper
-        {
+        let large_form = kind == 0
+            && protection == PHYSICAL_PROTECTION
+            && matches!(alignment, 0 | PAGE_BYTES)
+            && size != 0
+            && size.is_multiple_of(PAGE_BYTES)
+            && lower <= upper;
+        if !large_form && args != SMALL_GRAPHICS_BUFFER {
             return Err(Fault::ServiceUnavailable { target });
         }
+        let accounting_bytes = u64::from(size).div_ceil(u64::from(ACCOUNTING_PAGE_BYTES))
+            * u64::from(ACCOUNTING_PAGE_BYTES);
         let Some(counts) = self.mapped_page_counts(machine) else {
             return Ok(0);
         };
         let mapped_bytes = u64::from(counts.iter().sum::<u32>()) * u64::from(ACCOUNTING_PAGE_BYTES);
-        if mapped_bytes + u64::from(size) > self.commit_limit {
+        if mapped_bytes + accounting_bytes > self.commit_limit {
             return Ok(0);
         }
         let first = u64::from(lower).div_ceil(u64::from(PAGE_BYTES)) * u64::from(PAGE_BYTES);
         let last = u64::from(upper.min(PHYSICAL_SPAN - 1));
         let mut chosen = None;
         for logical in (first..=last).step_by(PAGE_BYTES as usize) {
-            let end = logical + u64::from(size);
+            let end = logical + accounting_bytes;
             if end > last + 1 {
                 break;
             }
@@ -261,7 +272,11 @@ impl NativeVirtualMemory {
             let cpu_base = PHYSICAL_CPU_BASE + logical as u32;
             if machine
                 .memory
-                .range_is_unmapped(GuestAddr(cpu_base), size as usize)
+                // Keep each charged page free of foreign mappings, including
+                // the small buffer's unmapped tail. This makes the added
+                // union-page charge exact without packing unrelated owners
+                // into one accounting page.
+                .range_is_unmapped(GuestAddr(cpu_base), accounting_bytes as usize)
             {
                 chosen = Some((cpu_base, logical as u32));
                 break;
@@ -982,6 +997,171 @@ mod tests {
         let second = vm.physical_allocation_snapshot(base).unwrap();
         assert_eq!(second.id, first.id + 1);
         assert_eq!(machine.memory.read::<16>(crossing, 8).unwrap(), [0; 16]);
+    }
+
+    #[test]
+    fn small_graphics_buffer_has_exact_extent_and_owned_free_reuse() {
+        let (mut machine, mut vm) = fixture();
+        let pointer = vm
+            .allocate_physical(&mut machine, SMALL_GRAPHICS_BUFFER, TARGET)
+            .unwrap();
+        assert_eq!(pointer, 0xffff_ffff_a000_0000);
+        let base = pointer as u32;
+        assert!(base.is_multiple_of(32));
+        let first = vm.physical_allocation_snapshot(base).unwrap();
+        assert_eq!(first.size, 4800);
+        assert_eq!(first.protection, 0x404);
+        assert_eq!(first.logical_offset, 0);
+        assert_eq!(
+            machine
+                .memory
+                .regions()
+                .find(|(address, _)| address.0 == base)
+                .unwrap()
+                .1,
+            &[0; 4800]
+        );
+        machine
+            .memory
+            .write(GuestAddr(base + 4799), [0xa5], 1)
+            .unwrap();
+        assert!(machine.memory.read::<1>(GuestAddr(base + 4800), 1).is_err());
+        assert!(machine.memory.read::<1>(GuestAddr(0xc000_0000), 1).is_err());
+        for args in [[1, base], [0, base + 32], [0, base + 4800], [0, 0]] {
+            assert!(vm.free_physical(&mut machine, args, TARGET).is_err());
+            assert_eq!(vm.physical_allocation_snapshot(base), Some(first));
+            assert_eq!(
+                machine.memory.read::<1>(GuestAddr(base + 4799), 1).unwrap(),
+                [0xa5]
+            );
+        }
+        vm.free_physical(&mut machine, [0, base], TARGET).unwrap();
+        assert!(vm.physical_allocation_snapshot(base).is_none());
+        assert!(machine.memory.read::<1>(GuestAddr(base), 1).is_err());
+        assert!(vm.free_physical(&mut machine, [0, base], TARGET).is_err());
+        assert_eq!(
+            vm.allocate_physical(&mut machine, SMALL_GRAPHICS_BUFFER, TARGET),
+            Ok(pointer)
+        );
+        assert_eq!(
+            vm.physical_allocation_snapshot(base).unwrap().id,
+            first.id + 1
+        );
+        assert_eq!(
+            machine.memory.read::<1>(GuestAddr(base + 4799), 1).unwrap(),
+            [0]
+        );
+    }
+
+    #[test]
+    fn small_graphics_buffer_charges_two_pages_and_free_restores_quota() {
+        let (mut machine, mut vm) = fixture();
+        machine.memory.map(GuestAddr(0x1800), vec![0; 104]).unwrap();
+        assert_eq!(vm.mapped_page_counts(&machine), Some([0, 0, 0, 1, 0]));
+        vm.commit_limit = u64::from(ACCOUNTING_PAGE_BYTES) + 8191;
+        let regions = machine.memory.regions().count();
+        assert_eq!(
+            vm.allocate_physical(&mut machine, SMALL_GRAPHICS_BUFFER, TARGET),
+            Ok(0)
+        );
+        assert_eq!(machine.memory.regions().count(), regions);
+        assert!(vm.physical_allocations.is_empty());
+        assert_eq!(vm.next_physical_id, 1);
+        vm.commit_limit += 1;
+        assert_eq!(
+            vm.allocate_physical(&mut machine, SMALL_GRAPHICS_BUFFER, TARGET),
+            Ok(0xffff_ffff_a000_0000)
+        );
+        assert_eq!(vm.mapped_page_counts(&machine), Some([0, 0, 0, 1, 2]));
+        machine.memory.store_u32(GuestAddr(0x1800), 104).unwrap();
+        vm.query_statistics(&mut machine, 0x1800, TARGET).unwrap();
+        assert_eq!(machine.memory.load_u32(GuestAddr(0x180c)).unwrap(), 0);
+        assert_eq!(machine.memory.load_u32(GuestAddr(0x1818)).unwrap(), 2);
+        assert_eq!(
+            vm.allocate_physical(&mut machine, SMALL_GRAPHICS_BUFFER, TARGET),
+            Ok(0)
+        );
+        assert_eq!(vm.next_physical_id, 2);
+        assert_eq!(vm.reserved_bytes, 0);
+        assert_eq!(vm.committed_bytes, 0);
+        vm.free_physical(&mut machine, [0, PHYSICAL_CPU_BASE], TARGET)
+            .unwrap();
+        vm.query_statistics(&mut machine, 0x1800, TARGET).unwrap();
+        assert_eq!(machine.memory.load_u32(GuestAddr(0x180c)).unwrap(), 2);
+        assert_eq!(machine.memory.load_u32(GuestAddr(0x1818)).unwrap(), 0);
+    }
+
+    #[test]
+    fn small_graphics_buffer_skips_foreign_padding_and_coexists_with_large_buffers() {
+        let (mut machine, mut vm) = fixture();
+        // Outside the 4,800 requested bytes, but inside its second charged page.
+        let foreign = GuestAddr(PHYSICAL_CPU_BASE + 5000);
+        machine.memory.map(foreign, vec![0xab]).unwrap();
+        let small = vm
+            .allocate_physical(&mut machine, SMALL_GRAPHICS_BUFFER, TARGET)
+            .unwrap() as u32;
+        assert_eq!(small, PHYSICAL_CPU_BASE + PAGE_BYTES);
+        let large = physical(&mut machine, &mut vm, PAGE_BYTES, 0, u32::MAX).unwrap() as u32;
+        assert_eq!(large, PHYSICAL_CPU_BASE + PAGE_BYTES * 2);
+        assert_eq!(vm.mapped_page_counts(&machine), Some([0, 0, 0, 2, 18]));
+        machine
+            .memory
+            .store_u32(GuestAddr(large), 0x1234_5678)
+            .unwrap();
+        vm.free_physical(&mut machine, [0, small], TARGET).unwrap();
+        assert_eq!(vm.mapped_page_counts(&machine), Some([0, 0, 0, 2, 16]));
+        assert_eq!(
+            machine.memory.load_u32(GuestAddr(large)).unwrap(),
+            0x1234_5678
+        );
+        assert_eq!(machine.memory.read::<1>(foreign, 1).unwrap(), [0xab]);
+        let again = vm
+            .allocate_physical(&mut machine, SMALL_GRAPHICS_BUFFER, TARGET)
+            .unwrap() as u32;
+        assert_eq!(again, small);
+        assert_eq!(vm.physical_allocation_snapshot(again).unwrap().id, 3);
+    }
+
+    #[test]
+    fn small_graphics_buffer_rejects_other_forms_and_identity_exhaustion_unchanged() {
+        let (mut machine, mut vm) = fixture();
+        for (index, value) in [
+            (0, 1),
+            (1, 0),
+            (1, 4799),
+            (1, 4801),
+            (1, PAGE_BYTES),
+            (2, 4),
+            (2, PHYSICAL_PROTECTION),
+            (3, 32),
+            (4, u32::MAX - 1),
+            (5, 0),
+            (5, 16),
+            (5, 64),
+            (5, PAGE_BYTES),
+        ] {
+            let mut args = SMALL_GRAPHICS_BUFFER;
+            args[index] = value;
+            assert_eq!(
+                vm.allocate_physical(&mut machine, args, TARGET),
+                Err(Fault::ServiceUnavailable { target: TARGET })
+            );
+            assert!(vm.physical_allocations.is_empty());
+            assert_eq!(vm.next_physical_id, 1);
+            assert_eq!(machine.memory.regions().count(), 1);
+        }
+        vm.next_physical_id = u64::MAX;
+        assert_eq!(
+            vm.allocate_physical(&mut machine, SMALL_GRAPHICS_BUFFER, TARGET),
+            Ok(0)
+        );
+        assert!(vm.physical_allocations.is_empty());
+        assert_eq!(vm.next_physical_id, u64::MAX);
+        assert_eq!(machine.memory.regions().count(), 1);
+        assert_eq!(
+            machine.memory.read::<16>(GuestAddr(CELLS), 4).unwrap(),
+            [0; 16]
+        );
     }
 
     #[test]

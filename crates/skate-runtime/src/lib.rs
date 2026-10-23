@@ -4,6 +4,7 @@
 
 mod content_files;
 mod counted_strings;
+mod event_wait;
 pub mod host_thread;
 mod named_objects;
 mod synchronization;
@@ -16,6 +17,7 @@ pub mod video;
 mod virtual_memory;
 
 pub use content_files::{ContentFileSnapshot, ContentFilesSnapshot};
+pub use event_wait::EventWaitRequest;
 pub use named_objects::NamedObjectsSnapshot;
 use ppc_runtime::{Fault, GuestAddr, Machine, Services};
 use serde::Serialize;

@@ -1,8 +1,10 @@
-//! Rust-owned title synchronization objects for the exclusive startup thread.
+//! Rust-owned title synchronization objects under an exclusive process lease.
 //! Handles are opaque guest values, never host handles or guest object pointers.
-//! Blocking, alert delivery, timeout scheduling and other namespaces are absent.
+//! Retained event waits require a native process frontend. Alert delivery,
+//! timeout scheduling and other namespaces remain absent.
 use ppc_runtime::{Fault, GuestAddr, Machine};
 use serde::Serialize;
+use std::sync::Arc;
 
 const SUCCESS: u32 = 0;
 const NAME_EXISTS: u32 = 0x4000_0000;
@@ -21,7 +23,7 @@ pub enum ObjectState {
         count: u32,
         maximum: u32,
     },
-    /// Native-owned event state. No blocking wait or waiter queue is implied.
+    /// Native-owned event state; the process frontend parks retained waiters.
     Event {
         manual_reset: bool,
         signaled: bool,
@@ -60,6 +62,23 @@ pub struct NamedObjectsSnapshot {
     pub objects: Vec<NamedObject>,
     pub handles: Vec<ObjectHandle>,
     pub transitions: Vec<ObjectTransition>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub pending_event_waits: Vec<PendingEventWait>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct PendingEventWait {
+    pub id: u64,
+    pub object_id: u32,
+    pub handle: u32,
+    pub thread: u32,
+}
+
+/// Non-cloneable reference to a retained event, independent of its handle.
+/// A terminal process keeps pending tickets incomplete until kernel teardown.
+pub(super) struct RetainedEventWait {
+    identity: Arc<()>,
+    id: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -80,6 +99,9 @@ pub struct NativeNamedObjects {
     next_object: u32,
     next_handle: u32,
     transitions: Vec<ObjectTransition>,
+    identity: Arc<()>,
+    next_wait: u64,
+    pending_event_waits: Vec<PendingEventWait>,
 }
 
 fn unavailable(target: u32) -> Fault {
@@ -96,6 +118,9 @@ impl NativeNamedObjects {
             next_object: 1,
             next_handle: 0x4000_0000,
             transitions: Vec::new(),
+            identity: Arc::new(()),
+            next_wait: 1,
+            pending_event_waits: Vec::new(),
         }
     }
 
@@ -107,6 +132,7 @@ impl NativeNamedObjects {
             objects: self.objects.clone(),
             handles: self.handles.clone(),
             transitions: self.transitions.clone(),
+            pending_event_waits: self.pending_event_waits.clone(),
         }
     }
 
@@ -152,6 +178,126 @@ impl NativeNamedObjects {
 
     pub(super) fn contains_handle(&self, handle: u32) -> bool {
         self.index(handle).is_some()
+    }
+
+    pub(super) fn is_event_handle(&self, handle: u32) -> bool {
+        self.index(handle)
+            .is_some_and(|i| matches!(self.objects[i].state, ObjectState::Event { .. }))
+    }
+
+    #[cfg(test)]
+    pub(super) fn signal_event_for_test(&mut self, handle: u32) {
+        // Primitive fixture only: no title signal import or its ABI is implied.
+        let index = self.index(handle).expect("test event handle");
+        let ObjectState::Event { signaled, .. } = &mut self.objects[index].state else {
+            panic!("test event type");
+        };
+        *signaled = true;
+    }
+
+    pub(super) fn retain_event_wait(
+        &mut self,
+        machine: &Machine,
+        args: [u32; 4],
+        target: u32,
+    ) -> Result<RetainedEventWait, Fault> {
+        if !machine.exclusive_single_thread || args[1..] != [1, 0, 0] {
+            return Err(unavailable(target));
+        }
+        machine.require_known_gprs((0b1111 << 3) | (1 << 13))?;
+        let thread = self.thread(machine, target)?;
+        let index = self.index(args[0]).ok_or_else(|| unavailable(target))?;
+        if !matches!(self.objects[index].state, ObjectState::Event { .. })
+            || self.pending_event_waits.len() >= LIMIT
+            || self.transitions.len() >= 100_000
+        {
+            return Err(unavailable(target));
+        }
+        let next = self
+            .next_wait
+            .checked_add(1)
+            .ok_or_else(|| unavailable(target))?;
+        self.pending_event_waits
+            .try_reserve(1)
+            .map_err(|_| unavailable(target))?;
+        self.transitions
+            .try_reserve(1)
+            .map_err(|_| unavailable(target))?;
+        let id = self.next_wait;
+        self.pending_event_waits.push(PendingEventWait {
+            id,
+            object_id: self.objects[index].id,
+            handle: args[0],
+            thread,
+        });
+        self.next_wait = next;
+        self.record("wait_begin", args[0], index, false);
+        Ok(RetainedEventWait {
+            identity: Arc::clone(&self.identity),
+            id,
+        })
+    }
+
+    /// Called only with the process lease. A false result has no observable
+    /// effect. A true result consumes exactly one auto-reset signal and ticket.
+    pub(super) fn poll_event_wait(
+        &mut self,
+        machine: &Machine,
+        wait: &RetainedEventWait,
+        target: u32,
+    ) -> Result<bool, Fault> {
+        if !machine.exclusive_single_thread || !Arc::ptr_eq(&self.identity, &wait.identity) {
+            return Err(unavailable(target));
+        }
+        let thread = self.thread(machine, target)?;
+        let pending_index = self
+            .pending_event_waits
+            .iter()
+            .position(|x| x.id == wait.id)
+            .ok_or_else(|| unavailable(target))?;
+        let pending = &self.pending_event_waits[pending_index];
+        if pending.thread != thread {
+            return Err(unavailable(target));
+        }
+        let index = self
+            .objects
+            .iter()
+            .position(|x| x.id == pending.object_id)
+            .ok_or_else(|| unavailable(target))?;
+        let ObjectState::Event {
+            manual_reset,
+            signaled,
+        } = self.objects[index].state
+        else {
+            return Err(unavailable(target));
+        };
+        if !signaled {
+            return Ok(false);
+        }
+        if self.transitions.len() >= 100_000 {
+            return Err(unavailable(target));
+        }
+        self.transitions
+            .try_reserve(1)
+            .map_err(|_| unavailable(target))?;
+        let pending = self.pending_event_waits.remove(pending_index);
+        self.objects[index].state = ObjectState::Event {
+            manual_reset,
+            signaled: manual_reset,
+        };
+        let destroyed = !self
+            .handles
+            .iter()
+            .any(|x| x.object_id == pending.object_id)
+            && !self
+                .pending_event_waits
+                .iter()
+                .any(|x| x.object_id == pending.object_id);
+        self.record("wait_acquire", pending.handle, index, destroyed);
+        if destroyed {
+            self.objects.remove(index);
+        }
+        Ok(true)
     }
 
     fn thread(&self, machine: &Machine, target: u32) -> Result<u32, Fault> {
@@ -570,8 +716,12 @@ impl NativeNamedObjects {
         {
             return Err(unavailable(target));
         }
-        let destroyed =
-            last && !matches!(self.objects[object_index].state, ObjectState::Thread { .. });
+        let destroyed = last
+            && !matches!(self.objects[object_index].state, ObjectState::Thread { .. })
+            && !self
+                .pending_event_waits
+                .iter()
+                .any(|wait| wait.object_id == id);
         self.handles.remove(handle_index);
         self.record("close", handle, object_index, destroyed);
         if destroyed {
@@ -669,6 +819,110 @@ mod tests {
             Ok(SUCCESS)
         );
         machine.memory.load_u32(GuestAddr(OUT)).unwrap()
+    }
+
+    #[test]
+    fn retained_auto_event_survives_close_and_consumes_one_signal_once() {
+        let (mut m, mut objects) = fixture();
+        objects
+            .service(&mut m, 209, [OUT, 0, 1, 0, 0], TARGET)
+            .unwrap();
+        let handle = m.memory.load_u32(GuestAddr(OUT)).unwrap();
+        let a = objects
+            .retain_event_wait(&m, [handle, 1, 0, 0], TARGET)
+            .unwrap();
+        let b = objects
+            .retain_event_wait(&m, [handle, 1, 0, 0], TARGET)
+            .unwrap();
+        let pending = objects.snapshot();
+        assert!(!objects.poll_event_wait(&m, &a, TARGET).unwrap());
+        assert_eq!(objects.snapshot(), pending);
+        objects.signal_event_for_test(handle);
+        assert!(objects.poll_event_wait(&m, &a, TARGET).unwrap());
+        assert!(!objects.poll_event_wait(&m, &b, TARGET).unwrap());
+        let after_one = objects.snapshot();
+        assert!(objects.poll_event_wait(&m, &a, TARGET).is_err());
+        assert_eq!(objects.snapshot(), after_one);
+        objects.signal_event_for_test(handle);
+        objects
+            .service(&mut m, 207, [handle, 0, 0, 0, 0], TARGET)
+            .unwrap();
+        assert!(objects.snapshot().handles.is_empty());
+        assert_eq!(objects.snapshot().objects.len(), 1);
+        assert!(!objects.snapshot().transitions.last().unwrap().destroyed);
+        assert!(objects.poll_event_wait(&m, &b, TARGET).unwrap());
+        assert!(objects.snapshot().objects.is_empty());
+        assert!(objects.snapshot().pending_event_waits.is_empty());
+        assert!(objects.snapshot().transitions.last().unwrap().destroyed);
+    }
+
+    #[test]
+    fn event_wait_rejects_foreign_ticket_bad_policy_and_capacity_without_consumption() {
+        let (mut m, mut objects) = fixture();
+        objects
+            .service(&mut m, 209, [OUT, 0, 1, 1, 0], TARGET)
+            .unwrap();
+        let handle = m.memory.load_u32(GuestAddr(OUT)).unwrap();
+        for args in [
+            [handle, 0, 0, 0],
+            [handle, 1, 1, 0],
+            [handle, 1, 0, OUT],
+            [handle + 4, 1, 0, 0],
+        ] {
+            let before = objects.snapshot();
+            assert!(objects.retain_event_wait(&m, args, TARGET).is_err());
+            assert_eq!(objects.snapshot(), before);
+        }
+        let (mut other_m, mut other) = fixture();
+        other
+            .service(&mut other_m, 209, [OUT, 0, 1, 1, 0], TARGET)
+            .unwrap();
+        let foreign = other
+            .retain_event_wait(&other_m, [handle, 1, 0, 0], TARGET)
+            .unwrap();
+        let before = objects.snapshot();
+        assert!(objects.poll_event_wait(&m, &foreign, TARGET).is_err());
+        assert_eq!(objects.snapshot(), before);
+        objects.next_wait = u64::MAX;
+        assert!(
+            objects
+                .retain_event_wait(&m, [handle, 1, 0, 0], TARGET)
+                .is_err()
+        );
+        assert_eq!(objects.snapshot(), before);
+        objects.next_wait = 1;
+        let wait = objects
+            .retain_event_wait(&m, [handle, 1, 0, 0], TARGET)
+            .unwrap();
+        let transition = objects.transitions[0].clone();
+        objects.transitions.resize(100_000, transition);
+        let before = objects.snapshot();
+        assert!(objects.poll_event_wait(&m, &wait, TARGET).is_err());
+        assert_eq!(objects.snapshot(), before);
+    }
+
+    #[test]
+    fn manual_event_remains_signaled_for_each_retained_waiter() {
+        let (mut m, mut objects) = fixture();
+        objects
+            .service(&mut m, 209, [OUT, 0, 0, 1, 0], TARGET)
+            .unwrap();
+        let handle = m.memory.load_u32(GuestAddr(OUT)).unwrap();
+        let a = objects
+            .retain_event_wait(&m, [handle, 1, 0, 0], TARGET)
+            .unwrap();
+        let b = objects
+            .retain_event_wait(&m, [handle, 1, 0, 0], TARGET)
+            .unwrap();
+        assert!(objects.poll_event_wait(&m, &a, TARGET).unwrap());
+        assert!(objects.poll_event_wait(&m, &b, TARGET).unwrap());
+        assert_eq!(
+            objects.objects[0].state,
+            ObjectState::Event {
+                manual_reset: true,
+                signaled: true
+            }
+        );
     }
 
     #[test]
