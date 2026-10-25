@@ -9,6 +9,7 @@ mod event_signal;
 mod event_wait;
 pub mod host_thread;
 mod named_objects;
+mod semaphore_wait;
 mod synchronization;
 mod thread_objects;
 mod thread_runtime;
@@ -23,8 +24,9 @@ mod virtual_memory;
 pub use content_cache::{ContentCacheReadReceipt, ContentCacheReceipt, ContentCacheSnapshot};
 pub use content_files::{ContentFileSnapshot, ContentFilesSnapshot};
 pub use event_wait::EventWaitRequest;
-pub use named_objects::{EventSignalReceipt, NamedObjectsSnapshot};
+pub use named_objects::{EventSignalReceipt, NamedObjectsSnapshot, SemaphoreReleaseReceipt};
 use ppc_runtime::{Fault, GuestAddr, Machine, Services};
+pub use semaphore_wait::SemaphoreWaitRequest;
 use serde::Serialize;
 use skate_import::{
     loader::{LoaderInfo, inspect_loader},
@@ -106,6 +108,9 @@ pub enum ServiceOutput {
     },
     EventSignaled {
         receipt: EventSignalReceipt,
+    },
+    SemaphoreReleased {
+        receipt: SemaphoreReleaseReceipt,
     },
     ContentCacheConfigured {
         receipt: ContentCacheReceipt,
@@ -407,6 +412,7 @@ impl Services for NativeKernel {
             ("xam.xex", 977) => 1,
             ("xboxkrnl.exe", 310) => 1,
             ("xboxkrnl.exe", 33 | 246) => 2,
+            ("xboxkrnl.exe", 243) => 3,
             ("xboxkrnl.exe", 13) => 7,
             ("xboxkrnl.exe", 186 | 223) => 6,
             ("xboxkrnl.exe", 210 | 240 | 250) => 8,
@@ -461,7 +467,7 @@ impl Services for NativeKernel {
             ("xboxkrnl.exe", 209 | 213) => 0b1111 << 3,
             ("xboxkrnl.exe", 215) => 0b111 << 3,
             ("xboxkrnl.exe", 242) => (0b11 << 3) | (1 << 13),
-            ("xboxkrnl.exe", 243) => 0b111 << 3,
+            ("xboxkrnl.exe", 243) => (0b111 << 3) | (1 << 13),
             ("xboxkrnl.exe", 253) => (0b1111 << 3) | (1 << 13),
             ("xboxkrnl.exe", 246) => (0b11 << 3) | (1 << 13),
             ("xboxkrnl.exe", 250) => (0xff << 3) | (1 << 13),
@@ -558,6 +564,7 @@ impl Services for NativeKernel {
                     self.signal_event(machine, target)?;
                     Some(0)
                 }
+                ("xboxkrnl.exe", 243) => Some(self.release_semaphore(machine, target)?),
                 ("xboxkrnl.exe", 250) => {
                     self.thread_objects.validate_current(machine, target)?;
                     let next = self
@@ -630,7 +637,7 @@ impl Services for NativeKernel {
                     }
                     Some(result)
                 }
-                ("xboxkrnl.exe", 207 | 209 | 212 | 213 | 215 | 218 | 242 | 243 | 253) => Some(
+                ("xboxkrnl.exe", 207 | 209 | 212 | 213 | 215 | 218 | 242 | 253) => Some(
                     self.named_objects
                         .service(machine, ordinal, arguments, target)?,
                 ),

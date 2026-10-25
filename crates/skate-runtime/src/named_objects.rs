@@ -1,6 +1,6 @@
 //! Rust-owned title synchronization objects under an exclusive process lease.
 //! Handles are opaque guest values, never host handles or guest object pointers.
-//! Retained event/timer waits require a native process frontend. Alert delivery,
+//! Retained event/timer/semaphore waits require a native process frontend. Alert delivery,
 //! periodic timers and other namespaces remain absent.
 use crate::timer::{NativeTimer, TimerArmReceipt, TimerScheduleSnapshot, TimerWaitPoll};
 use ppc_runtime::{Fault, GuestAddr, Machine};
@@ -67,6 +67,17 @@ pub struct EventSignalReceipt {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct SemaphoreReleaseReceipt {
+    pub handle: u32,
+    pub object_id: u32,
+    pub released: u32,
+    pub previous_count: u32,
+    pub resulting_count: u32,
+    pub maximum: u32,
+    pub granted_wait_ids: Vec<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct NamedObjectsSnapshot {
     pub thread: u32,
     pub next_object_id: u32,
@@ -78,6 +89,8 @@ pub struct NamedObjectsSnapshot {
     pub pending_event_waits: Vec<PendingEventWait>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub pending_timer_waits: Vec<PendingTimerWait>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub pending_semaphore_waits: Vec<PendingSemaphoreWait>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub timer_schedules: Vec<TimerScheduleSnapshot>,
 }
@@ -99,6 +112,23 @@ fn event_wait_not_granted(granted: &bool) -> bool {
 /// Non-cloneable reference to a retained event, independent of its handle.
 /// A terminal process keeps pending tickets incomplete until kernel teardown.
 pub(super) struct RetainedEventWait {
+    identity: Arc<()>,
+    id: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct PendingSemaphoreWait {
+    pub id: u64,
+    pub object_id: u32,
+    pub handle: u32,
+    pub thread: u32,
+    #[serde(skip_serializing_if = "event_wait_not_granted")]
+    pub granted: bool,
+}
+
+/// A single permit reservation bound to one registry, caller and object.
+/// Closing its guest handle does not drop this retained object reference.
+pub(super) struct RetainedSemaphoreWait {
     identity: Arc<()>,
     id: u64,
 }
@@ -144,6 +174,7 @@ pub struct NativeNamedObjects {
     next_wait: u64,
     pending_event_waits: Vec<PendingEventWait>,
     pending_timer_waits: Vec<PendingTimerWait>,
+    pending_semaphore_waits: Vec<PendingSemaphoreWait>,
     timer_schedules: Vec<OwnedTimerSchedule>,
 }
 
@@ -165,6 +196,7 @@ impl NativeNamedObjects {
             next_wait: 1,
             pending_event_waits: Vec::new(),
             pending_timer_waits: Vec::new(),
+            pending_semaphore_waits: Vec::new(),
             timer_schedules: Vec::new(),
         }
     }
@@ -179,6 +211,7 @@ impl NativeNamedObjects {
             transitions: self.transitions.clone(),
             pending_event_waits: self.pending_event_waits.clone(),
             pending_timer_waits: self.pending_timer_waits.clone(),
+            pending_semaphore_waits: self.pending_semaphore_waits.clone(),
             timer_schedules: self
                 .timer_schedules
                 .iter()
@@ -234,6 +267,11 @@ impl NativeNamedObjects {
     pub(super) fn is_event_handle(&self, handle: u32) -> bool {
         self.index(handle)
             .is_some_and(|i| matches!(self.objects[i].state, ObjectState::Event { .. }))
+    }
+
+    pub(super) fn is_semaphore_handle(&self, handle: u32) -> bool {
+        self.index(handle)
+            .is_some_and(|i| matches!(self.objects[i].state, ObjectState::Semaphore { .. }))
     }
 
     pub(super) fn is_timer_handle(&self, handle: u32) -> bool {
@@ -651,6 +689,109 @@ impl NativeNamedObjects {
         Ok(true)
     }
 
+    pub(super) fn retain_semaphore_wait(
+        &mut self,
+        machine: &Machine,
+        args: [u32; 4],
+        target: u32,
+    ) -> Result<RetainedSemaphoreWait, Fault> {
+        if !machine.exclusive_single_thread || args[1..] != [1, 0, 0] {
+            return Err(unavailable(target));
+        }
+        machine.require_known_gprs((0b1111 << 3) | (1 << 13))?;
+        let thread = self.thread(machine, target)?;
+        let index = self.index(args[0]).ok_or_else(|| unavailable(target))?;
+        let ObjectState::Semaphore { count, maximum } = self.objects[index].state else {
+            return Err(unavailable(target));
+        };
+        if self.pending_semaphore_waits.len() >= LIMIT || self.transitions.len() >= 100_000 {
+            return Err(unavailable(target));
+        }
+        let next = self
+            .next_wait
+            .checked_add(1)
+            .ok_or_else(|| unavailable(target))?;
+        self.pending_semaphore_waits
+            .try_reserve(1)
+            .map_err(|_| unavailable(target))?;
+        self.transitions
+            .try_reserve(1)
+            .map_err(|_| unavailable(target))?;
+        let id = self.next_wait;
+        let granted = count != 0;
+        self.pending_semaphore_waits.push(PendingSemaphoreWait {
+            id,
+            object_id: self.objects[index].id,
+            handle: args[0],
+            thread,
+            granted,
+        });
+        self.objects[index].state = ObjectState::Semaphore {
+            count: count - u32::from(granted),
+            maximum,
+        };
+        self.next_wait = next;
+        self.record("semaphore_wait_begin", args[0], index, false);
+        Ok(RetainedSemaphoreWait {
+            identity: Arc::clone(&self.identity),
+            id,
+        })
+    }
+
+    pub(super) fn poll_semaphore_wait(
+        &mut self,
+        machine: &Machine,
+        wait: &RetainedSemaphoreWait,
+        target: u32,
+    ) -> Result<bool, Fault> {
+        if !machine.exclusive_single_thread || !Arc::ptr_eq(&self.identity, &wait.identity) {
+            return Err(unavailable(target));
+        }
+        let thread = self.thread(machine, target)?;
+        let pending_index = self
+            .pending_semaphore_waits
+            .iter()
+            .position(|x| x.id == wait.id)
+            .ok_or_else(|| unavailable(target))?;
+        let pending = &self.pending_semaphore_waits[pending_index];
+        if pending.thread != thread {
+            return Err(unavailable(target));
+        }
+        let index = self
+            .objects
+            .iter()
+            .position(|x| x.id == pending.object_id)
+            .ok_or_else(|| unavailable(target))?;
+        if !matches!(self.objects[index].state, ObjectState::Semaphore { .. }) {
+            return Err(unavailable(target));
+        }
+        if !pending.granted {
+            return Ok(false);
+        }
+        if self.transitions.len() >= 100_000 {
+            return Err(unavailable(target));
+        }
+        self.transitions
+            .try_reserve(1)
+            .map_err(|_| unavailable(target))?;
+        // This ticket already owns one permit. It must never consume another
+        // unit released after the grant, regardless of host polling order.
+        let pending = self.pending_semaphore_waits.remove(pending_index);
+        let destroyed = !self
+            .handles
+            .iter()
+            .any(|x| x.object_id == pending.object_id)
+            && !self
+                .pending_semaphore_waits
+                .iter()
+                .any(|x| x.object_id == pending.object_id);
+        self.record("semaphore_wait_acquire", pending.handle, index, destroyed);
+        if destroyed {
+            self.objects.remove(index);
+        }
+        Ok(true)
+    }
+
     fn thread(&self, machine: &Machine, target: u32) -> Result<u32, Fault> {
         machine.require_known_gprs(1 << 13)?;
         let thread = super::synchronization::current_thread(machine, target)?;
@@ -758,7 +899,9 @@ impl NativeNamedObjects {
             218 => self.duplicate_current_thread(machine, args, target),
             253 => self.wait(machine, args, target),
             242 => self.release_mutant(machine, args[0], args[1], target),
-            243 => self.release_semaphore(machine, args[0], args[1], args[2], target),
+            243 => self
+                .release_semaphore(machine, args[0], args[1], args[2], target)
+                .map(|(status, _)| status),
             207 => self.close(args[0], target),
             _ => unreachable!(),
         }
@@ -999,45 +1142,90 @@ impl NativeNamedObjects {
         Ok(SUCCESS)
     }
 
-    fn release_semaphore(
+    pub(super) fn release_semaphore(
         &mut self,
         machine: &mut Machine,
         handle: u32,
         release: u32,
         previous: u32,
         target: u32,
-    ) -> Result<u32, Fault> {
-        if release == 0 || release > i32::MAX as u32 {
+    ) -> Result<(u32, Option<SemaphoreReleaseReceipt>), Fault> {
+        if !machine.exclusive_single_thread || release == 0 || release > i32::MAX as u32 {
             return Err(unavailable(target));
         }
+        machine.require_known_gprs((0b111 << 3) | (1 << 13))?;
+        self.thread(machine, target)?;
         if previous != 0 {
             machine.memory.validate_range(GuestAddr(previous), 4, 4)?;
         }
         let Some(index) = self.index(handle) else {
             return if previous == 0 {
-                Ok(INVALID_HANDLE)
+                Ok((INVALID_HANDLE, None))
             } else {
                 Err(unavailable(target))
             };
         };
-        let ObjectState::Semaphore { count, maximum } = &mut self.objects[index].state else {
+        let ObjectState::Semaphore { count, maximum } = self.objects[index].state else {
             return if previous == 0 {
-                Ok(INVALID_HANDLE)
+                Ok((INVALID_HANDLE, None))
             } else {
                 Err(unavailable(target))
             };
         };
-        let Some(next) = count.checked_add(release).filter(|n| *n <= *maximum) else {
+        let Some(next) = count.checked_add(release).filter(|n| *n <= maximum) else {
             // Pinned format reference and primary NT status documentation
             // disagree on the console failure code. Do not invent a result.
             return Err(unavailable(target));
         };
-        if previous != 0 {
-            machine.memory.store_u32(GuestAddr(previous), *count)?;
+        if self.transitions.len() >= 100_000 {
+            return Err(unavailable(target));
         }
-        *count = next;
+        self.transitions
+            .try_reserve(1)
+            .map_err(|_| unavailable(target))?;
+        let object_id = self.objects[index].id;
+        let eligible = self
+            .pending_semaphore_waits
+            .iter()
+            .filter(|wait| wait.object_id == object_id && !wait.granted)
+            .count()
+            .min(release as usize);
+        let mut granted_wait_ids = Vec::new();
+        granted_wait_ids
+            .try_reserve_exact(eligible)
+            .map_err(|_| unavailable(target))?;
+        // Validation, count limit and all fallible audit reservations precede
+        // the previous-count output and owned permit/ticket mutations.
+        if previous != 0 {
+            machine.memory.store_u32(GuestAddr(previous), count)?;
+        }
+        for wait in self
+            .pending_semaphore_waits
+            .iter_mut()
+            .filter(|wait| wait.object_id == object_id && !wait.granted)
+            .take(eligible)
+        {
+            wait.granted = true;
+            granted_wait_ids.push(wait.id);
+        }
+        let resulting_count = next - eligible as u32;
+        self.objects[index].state = ObjectState::Semaphore {
+            count: resulting_count,
+            maximum,
+        };
         self.record("release", handle, index, false);
-        Ok(SUCCESS)
+        Ok((
+            SUCCESS,
+            Some(SemaphoreReleaseReceipt {
+                handle,
+                object_id,
+                released: release,
+                previous_count: count,
+                resulting_count,
+                maximum,
+                granted_wait_ids,
+            }),
+        ))
     }
 
     fn close(&mut self, handle: u32, target: u32) -> Result<u32, Fault> {
@@ -1075,6 +1263,10 @@ impl NativeNamedObjects {
                 .any(|wait| wait.object_id == id)
             && !self
                 .pending_timer_waits
+                .iter()
+                .any(|wait| wait.object_id == id)
+            && !self
+                .pending_semaphore_waits
                 .iter()
                 .any(|wait| wait.object_id == id);
         self.handles.remove(handle_index);
@@ -1175,6 +1367,191 @@ mod tests {
             Ok(SUCCESS)
         );
         machine.memory.load_u32(GuestAddr(OUT)).unwrap()
+    }
+
+    #[test]
+    fn semaphore_permits_are_unique_across_out_of_order_polls_and_close() {
+        let (mut m, mut objects) = fixture();
+        objects
+            .service(&mut m, 213, [OUT, 0, 0, 3, 0], TARGET)
+            .unwrap();
+        let handle = m.memory.load_u32(GuestAddr(OUT)).unwrap();
+        let first = objects
+            .retain_semaphore_wait(&m, [handle, 1, 0, 0], TARGET)
+            .unwrap();
+        let second = objects
+            .retain_semaphore_wait(&m, [handle, 1, 0, 0], TARGET)
+            .unwrap();
+        let third = objects
+            .retain_semaphore_wait(&m, [handle, 1, 0, 0], TARGET)
+            .unwrap();
+        let (_, receipt) = objects
+            .release_semaphore(&mut m, handle, 2, OUT + 4, TARGET)
+            .unwrap();
+        let receipt = receipt.unwrap();
+        assert_eq!(receipt.granted_wait_ids, [first.id, second.id]);
+        assert_eq!((receipt.previous_count, receipt.resulting_count), (0, 0));
+        assert_eq!(m.memory.load_u32(GuestAddr(OUT + 4)).unwrap(), 0);
+        assert!(!objects.poll_semaphore_wait(&m, &third, TARGET).unwrap());
+        let (_, receipt) = objects
+            .release_semaphore(&mut m, handle, 2, 0, TARGET)
+            .unwrap();
+        let receipt = receipt.unwrap();
+        assert_eq!(receipt.granted_wait_ids, [third.id]);
+        assert_eq!(receipt.resulting_count, 1);
+        assert!(objects.poll_semaphore_wait(&m, &second, TARGET).unwrap());
+        assert!(objects.poll_semaphore_wait(&m, &first, TARGET).unwrap());
+        assert_eq!(
+            objects.objects[0].state,
+            ObjectState::Semaphore {
+                count: 1,
+                maximum: 3
+            }
+        );
+        let fourth = objects
+            .retain_semaphore_wait(&m, [handle, 1, 0, 0], TARGET)
+            .unwrap();
+        assert_eq!(
+            objects.objects[0].state,
+            ObjectState::Semaphore {
+                count: 0,
+                maximum: 3
+            }
+        );
+        objects
+            .service(&mut m, 207, [handle, 0, 0, 0, 0], TARGET)
+            .unwrap();
+        assert!(objects.handles.is_empty());
+        assert_eq!(objects.objects.len(), 1);
+        assert!(objects.poll_semaphore_wait(&m, &fourth, TARGET).unwrap());
+        assert!(objects.poll_semaphore_wait(&m, &third, TARGET).unwrap());
+        assert!(objects.objects.is_empty());
+        let before = objects.snapshot();
+        assert!(objects.poll_semaphore_wait(&m, &fourth, TARGET).is_err());
+        assert_eq!(objects.snapshot(), before);
+        assert!(objects.transitions.last().unwrap().destroyed);
+    }
+
+    #[test]
+    fn semaphore_failures_preserve_counts_grants_and_previous_output() {
+        for failure in 0..7 {
+            let (mut m, mut objects) = fixture();
+            objects
+                .service(&mut m, 213, [OUT, 0, 0, 2, 0], TARGET)
+                .unwrap();
+            let handle = m.memory.load_u32(GuestAddr(OUT)).unwrap();
+            let request = objects
+                .retain_semaphore_wait(&m, [handle, 1, 0, 0], TARGET)
+                .unwrap();
+            let (release, output) = match failure {
+                0 => (0, OUT + 4),
+                1 => (3, OUT + 4), // Maximum checked before assigning permits.
+                2 => (1, OUT + 1),
+                3 => (1, 0xdead_0000),
+                4 => {
+                    m.invalidate_gpr(4, 0x1234);
+                    (1, OUT + 4)
+                }
+                5 => {
+                    m.exclusive_single_thread = false;
+                    (1, OUT + 4)
+                }
+                _ => {
+                    objects
+                        .transitions
+                        .resize(100_000, objects.transitions[0].clone());
+                    (1, OUT + 4)
+                }
+            };
+            let before = objects.snapshot();
+            assert!(
+                objects
+                    .release_semaphore(&mut m, handle, release, output, TARGET)
+                    .is_err()
+            );
+            assert_eq!(objects.snapshot(), before);
+            assert_eq!(m.memory.load_u32(GuestAddr(OUT + 4)).unwrap(), 0xa5a5_a5a5);
+            assert!(!objects.pending_semaphore_waits[0].granted);
+            assert_eq!(objects.pending_semaphore_waits[0].id, request.id);
+        }
+    }
+
+    #[test]
+    fn semaphore_ticket_identity_and_registration_fail_closed() {
+        let (mut m, mut objects) = fixture();
+        objects
+            .service(&mut m, 213, [OUT, 0, 1, 2, 0], TARGET)
+            .unwrap();
+        let handle = m.memory.load_u32(GuestAddr(OUT)).unwrap();
+        objects.next_wait = u64::MAX;
+        let before = objects.snapshot();
+        assert!(
+            objects
+                .retain_semaphore_wait(&m, [handle, 1, 0, 0], TARGET)
+                .is_err()
+        );
+        assert_eq!(objects.snapshot(), before);
+        objects.next_wait = 1;
+        let request = objects
+            .retain_semaphore_wait(&m, [handle, 1, 0, 0], TARGET)
+            .unwrap();
+        let (mut other_m, mut other) = fixture();
+        other
+            .service(&mut other_m, 213, [OUT, 0, 1, 2, 0], TARGET)
+            .unwrap();
+        let _same_id = other
+            .retain_semaphore_wait(&other_m, [handle, 1, 0, 0], TARGET)
+            .unwrap();
+        let other_before = other.snapshot();
+        assert!(
+            other
+                .poll_semaphore_wait(&other_m, &request, TARGET)
+                .is_err()
+        );
+        assert_eq!(other.snapshot(), other_before);
+        objects.child_threads.push(THREAD + 0x100);
+        m.memory
+            .store_u32(GuestAddr(0x1100), THREAD + 0x100)
+            .unwrap();
+        m.memory.map(GuestAddr(THREAD + 0x173), vec![1]).unwrap();
+        let before = objects.snapshot();
+        assert!(objects.poll_semaphore_wait(&m, &request, TARGET).is_err());
+        assert_eq!(objects.snapshot(), before);
+        m.memory.store_u32(GuestAddr(0x1100), THREAD).unwrap();
+        objects
+            .transitions
+            .resize(100_000, objects.transitions[0].clone());
+        let before = objects.snapshot();
+        assert!(objects.poll_semaphore_wait(&m, &request, TARGET).is_err());
+        assert_eq!(objects.snapshot(), before);
+    }
+
+    #[test]
+    fn semaphore_release_wrong_type_preserves_event_and_output() {
+        let (mut m, mut objects) = fixture();
+        objects
+            .service(&mut m, 209, [OUT, 0, 1, 0, 0], TARGET)
+            .unwrap();
+        let handle = m.memory.load_u32(GuestAddr(OUT)).unwrap();
+        let before = objects.snapshot();
+        assert!(
+            objects
+                .release_semaphore(&mut m, handle, 1, OUT + 4, TARGET)
+                .is_err()
+        );
+        assert_eq!(
+            objects
+                .release_semaphore(&mut m, handle, 1, 0, TARGET)
+                .unwrap(),
+            (INVALID_HANDLE, None)
+        );
+        assert!(
+            objects
+                .retain_semaphore_wait(&m, [handle, 1, 0, 0], TARGET)
+                .is_err()
+        );
+        assert_eq!(objects.snapshot(), before);
+        assert_eq!(m.memory.load_u32(GuestAddr(OUT + 4)).unwrap(), 0xa5a5_a5a5);
     }
 
     #[test]
