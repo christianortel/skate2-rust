@@ -50,6 +50,7 @@ fn rotate_insert(source: u32, target: u32, shift: u32, begin: u32) -> u32 {
         | ((shift & 32) >> 4)
 }
 fn main() {
+    write_indexed_halfword_load_fixtures();
     write_vector_byte_splat_fixtures();
     write_add_record_fixtures();
     write_floating_fused_fixtures();
@@ -1775,6 +1776,40 @@ fn main() {
     let source =
         emitter::emit(&image, 0x1d0000, &functions).expect("native process fixtures translate");
     std::fs::write(out.join("process_threads.rs"), source).expect("write process fixtures");
+}
+
+fn write_indexed_halfword_load_fixtures() {
+    let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR"));
+    let mut image = Vec::new();
+    let mut functions = Vec::new();
+    let mut metadata = String::from("pub const CASES: &[(u32,usize,usize,usize)] = &[\n");
+    let roles = (0..32).flat_map(|d| {
+        [
+            (d, 0, 0),
+            (d, d, d),
+            (d, 0, (d + 1) % 32),
+            (d, (d + 1) % 32, 0),
+            (d, (d + 1) % 32, (d + 2) % 32),
+            (d, d, (d + 1) % 32),
+            (d, (d + 1) % 32, d),
+        ]
+    });
+    for (d, a, b) in roles.chain([(0, 12, 0)]) {
+        let address = 0x240000 + image.len() as u32;
+        image.extend_from_slice(&x_form(d, a, b, 279, false).to_be_bytes());
+        image.extend_from_slice(&0x4e800020_u32.to_be_bytes());
+        functions.push(emitter::Function {
+            address,
+            instructions: 2,
+        });
+        metadata.push_str(&format!("({address},{d},{a},{b}),\n"));
+    }
+    metadata.push_str("];\n");
+    let mut source = emitter::emit(&image, 0x240000, &functions)
+        .expect("strict indexed halfword load fixtures translate");
+    source.push_str(&metadata);
+    std::fs::write(out.join("indexed_halfword_load.rs"), source)
+        .expect("write indexed halfword load fixtures");
 }
 
 fn write_add_record_fixtures() {

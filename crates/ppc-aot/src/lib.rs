@@ -481,6 +481,9 @@ pub fn emit_with_options(
                 31 if xo == 87 && w & 1 == 0 => format!(
                     "m.ctx.gpr[{d}] = u64::from(m.memory.read::<1>(m.indexed_ea({a},{b}),1)?[0]);"
                 ),
+                31 if xo == 279 && w & 1 == 0 => format!(
+                    "m.ctx.gpr[{d}] = u64::from(u16::from_be_bytes(m.memory.read(m.indexed_ea({a},{b}),2)?));"
+                ),
                 31 if xo == 24 && w & 1 == 0 => format!(
                     "m.ctx.gpr[{a}] = u64::from((m.ctx.gpr[{d}] as u32).checked_shl((m.ctx.gpr[{b}] & 63) as u32).unwrap_or(0));"
                 ),
