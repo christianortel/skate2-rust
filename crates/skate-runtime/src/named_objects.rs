@@ -116,6 +116,12 @@ pub(super) struct RetainedEventWait {
     id: u64,
 }
 
+impl RetainedEventWait {
+    pub(super) fn id(&self) -> u64 {
+        self.id
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct PendingSemaphoreWait {
     pub id: u64,
@@ -267,6 +273,24 @@ impl NativeNamedObjects {
     pub(super) fn is_event_handle(&self, handle: u32) -> bool {
         self.index(handle)
             .is_some_and(|i| matches!(self.objects[i].state, ObjectState::Event { .. }))
+    }
+
+    pub(super) fn auto_reset_event_id(&self, handle: u32) -> Option<u32> {
+        let index = self.index(handle)?;
+        matches!(
+            self.objects[index].state,
+            ObjectState::Event {
+                manual_reset: false,
+                ..
+            }
+        )
+        .then_some(self.objects[index].id)
+    }
+
+    pub(super) fn has_event_wait_for_thread(&self, thread: u32) -> bool {
+        self.pending_event_waits
+            .iter()
+            .any(|wait| wait.thread == thread)
     }
 
     pub(super) fn is_semaphore_handle(&self, handle: u32) -> bool {

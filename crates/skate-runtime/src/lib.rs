@@ -11,6 +11,7 @@ mod event_wait;
 pub mod host_thread;
 mod named_objects;
 mod network;
+mod network_event_wait;
 mod performance_frequency;
 mod semaphore_wait;
 mod synchronization;
@@ -31,8 +32,10 @@ pub use event_wait::EventWaitRequest;
 pub use named_objects::{EventSignalReceipt, NamedObjectsSnapshot, SemaphoreReleaseReceipt};
 pub use network::{
     LAUNCH_ABI_TARGET, LAUNCH_SDK_REQUEST, LaunchNetworkReceipt, LaunchNetworkSnapshot,
-    NetworkAbiProfile, NetworkSecurityPolicy, WSA_STARTUP_EX_TARGET, XNET_STARTUP_EX_TARGET,
+    NativeStartupReference, NetworkAbiProfile, NetworkOutputCoverage, NetworkSecurityPolicy,
+    NetworkStartupRoute, WSA_STARTUP_EX_TARGET, XNET_STARTUP_EX_TARGET,
 };
+pub use network_event_wait::{NetworkEventWaitReceipt, NetworkEventWaitRequest};
 pub use performance_frequency::PerformanceFrequencyReceipt;
 use ppc_runtime::{Fault, GuestAddr, Machine, Services};
 pub use semaphore_wait::SemaphoreWaitRequest;
@@ -135,6 +138,9 @@ pub enum ServiceOutput {
     },
     PerformanceFrequency {
         receipt: PerformanceFrequencyReceipt,
+    },
+    NetworkEventWait {
+        receipt: NetworkEventWaitReceipt,
     },
 }
 
@@ -879,6 +885,7 @@ mod tests {
             WSA_STARTUP_EX_TARGET
         );
         m.ctx.gpr[1] = 0x3020;
+        m.memory.store_u32(GuestAddr(0x3098), 0x82c6_50c8).unwrap();
         m.ctx.gpr[3..7].copy_from_slice(&[1, 0x0202, 0x3100, u64::from(LAUNCH_SDK_REQUEST)]);
         m.mark_gprs_known(0b1111 << 3);
         m.last_pc = Some(0x82c8_0404);
