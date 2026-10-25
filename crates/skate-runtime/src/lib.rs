@@ -22,6 +22,7 @@ mod time;
 mod timebase;
 mod timer;
 mod timer_wait;
+mod title_users;
 mod tls;
 pub mod video;
 mod virtual_memory;
@@ -59,6 +60,7 @@ pub use thread_runtime::{
 pub use timebase::{SKATE2_TIMEBASE_HZ, TimebaseRead, TimebaseSnapshot};
 pub use timer::{TimerArmReceipt, TimerWaitPoll};
 pub use timer_wait::TimerWaitRequest;
+pub use title_users::{NativePcProfileKey, NativeTitleUserReceipt, NativeTitleUsersSnapshot};
 pub use virtual_memory::PhysicalAllocationSnapshot;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -150,6 +152,9 @@ pub enum ServiceOutput {
     NativeNotification {
         receipt: NativeNotificationReceipt,
     },
+    NativeTitleUser {
+        receipt: NativeTitleUserReceipt,
+    },
 }
 
 pub struct NativeKernel {
@@ -168,6 +173,7 @@ pub struct NativeKernel {
     // are released only when this owned provider is finally dropped.
     launch_network: Option<network::NativeLaunchNetwork>,
     notifications: Option<notifications::NativeNotifications>,
+    title_users: Option<title_users::NativeTitleUsers>,
     wait_notification_generation: u64,
     pub calls: Vec<ServiceCall>,
 }
@@ -342,6 +348,7 @@ impl BootState {
             calls: Vec::new(),
             launch_network: None,
             notifications: None,
+            title_users: None,
             wait_notification_generation: 0,
         };
         Ok(Self {
@@ -456,6 +463,8 @@ impl Services for NativeKernel {
             ("xam.xex", 36) => 4,
             ("xam.xex", 650) => 2,
             ("xam.xex", 651) => 4,
+            ("xam.xex", 528) => 1,
+            ("xam.xex", 522) => 3,
             ("xboxkrnl.exe", 207) => 1,
             ("xboxkrnl.exe", 405) => 2,
             ("xboxkrnl.exe", 407) => 3,
@@ -504,6 +513,8 @@ impl Services for NativeKernel {
             ("xam.xex", 36) => (0b1111 << 3) | (1 << 13) | (1 << 1),
             ("xam.xex", 650) => (0b11 << 3) | (1 << 13) | (1 << 1),
             ("xam.xex", 651) => (0b1111 << 3) | (1 << 13) | (1 << 1),
+            ("xam.xex", 528) => (1 << 3) | (1 << 13) | (1 << 1),
+            ("xam.xex", 522) => (0b111 << 3) | (1 << 13) | (1 << 1),
             ("xboxkrnl.exe", 405) => (0b11 << 3) | (1 << 13) | (1 << 1),
             ("xboxkrnl.exe", 407) => (0b111 << 3) | (1 << 13) | (1 << 1),
             ("xam.xex", 977) => 1 << 3,
@@ -559,6 +570,10 @@ impl Services for NativeKernel {
                 .outputs
                 .push(ServiceOutput::LaunchNetwork { receipt });
             Some(u64::from(result))
+        } else if library == "xam.xex" && matches!(ordinal, 528 | 522) {
+            Some(u64::from(
+                self.title_user_service(machine, ordinal, target)?,
+            ))
         } else if (library == "xam.xex" && matches!(ordinal, 650 | 651))
             || (library == "xboxkrnl.exe"
                 && ordinal == 207
@@ -1140,6 +1155,7 @@ mod tests {
             calls: Vec::new(),
             launch_network: None,
             notifications: None,
+            title_users: None,
             wait_notification_generation: 0,
         };
         (machine, kernel)

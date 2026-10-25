@@ -134,6 +134,10 @@ impl NativeThreadObjects {
         Ok(address)
     }
 
+    pub(super) fn is_initial_thread(&self, address: u32) -> bool {
+        address != 0 && address == self.address
+    }
+
     pub(super) fn register(
         &mut self,
         address: u32,

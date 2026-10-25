@@ -105,6 +105,16 @@ impl NativeVirtualMemory {
         }
     }
 
+    pub(super) fn initial_stack_contains(&self, address: u32, bytes: usize) -> bool {
+        self.stack_range.is_some_and(|(base, end)| {
+            bytes != 0
+                && address >= base
+                && u64::from(address)
+                    .checked_add(bytes as u64)
+                    .is_some_and(|span_end| span_end <= end && span_end <= 1_u64 << 32)
+        })
+    }
+
     // The sparse module/thread fields can share pages. Charge their union,
     // rather than rounding each individual mapping and counting it twice.
     // Counts are image, stack, flagged heap, other virtual and physical pages.
