@@ -1,5 +1,9 @@
 # Native startup path
 
+Latest execution (2026-10-25): the original XEX entry reaches application network startup with real loading, timer and Presence workers. The loading event and zero-count Presence semaphore remain pending. Core masks and callback ownership pass; all workers join on the shared fault. Evidence: `private/analysis/natural-entry-unified-v1/`. No game-driven frame or gameplay is established.
+
+`NativeKernel::enable_skate2_launch_network_profile()` activates the newer Windows-only adapter. Its declared `201A3D00` ABI target comes from the original title minimum, not a measured system version or connectivity claim. Exact original module/export/startup callers obtain owned dispatch identities and real Winsock initialization leases. The adapter retains the 13-byte configuration with four empty key slots, rejects all transport, and publishes only the observed two-byte negotiated WSA version. Startup errors propagate and cleanup ownership is balanced. Original-game execution is pending; socket waits and notification listeners remain unavailable. ABI and tests: `private/evidence/native-launch-network-v1-abi.json` and `windows-network-20261025-v1-tested-sources.json`.
+
 Status: 2026-10-17. The original executable's entry and immediate startup chain have been analyzed from the direct Rust image. This document records static findings and bounded implementation contracts; it does not claim a full boot, menu or gameplay result. Public slice specifications contain address/count metadata for reproducible selection. Executable words, generated bodies, disassembly, decompiler output and detailed analysis reports remain under ignored `private/`.
 
 ## Evidence and method

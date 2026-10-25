@@ -1,5 +1,7 @@
 # Renderer experiment: native world geometry and UI asset passes
 
+Packed-resource update, 2026-10-25: the dominant environment material now has an independent private decode for 34 meshes, 16,541 vertices and 45,519 indices into a 48-byte vertex layout. Original signed 10/11/16-bit normalization is exhaustively checked against an integer rational oracle; hardware floating-point parity remains unproved. Shadow-resource binding and three matrix-row locations are recovered from 3,262 original words. Cube face/mip decoding, genuine shadow allocation/render/resolve and runtime state still prevent an accepted dominant-material draw. Evidence: `private/renderer/world-resource-recovery-v1/freeze.json` and `shadow-producer-v1/freeze.json`.
+
 Updated 2026-10-23. Renderer milestone D is **not achieved**. The Rust tool renders actual Training Facility sector geometry and original authored UI assets through native Windows Vulkan and Direct3D 12. Captured mesh selections can now drive the diagnostic draw order, and expanded world texture recovery is validated. The world view still uses a diagnostic camera and material. It has not reproduced an original full frame, booted the game, or measured sustained renderer performance. There is no temporary Xenos/C++ renderer in the Rust application.
 
 ## Training Facility world resources

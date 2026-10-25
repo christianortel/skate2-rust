@@ -952,6 +952,12 @@ pub fn emit_with_options(
                     "let target = (m.ctx.ctr as u32) & !3; m.ctx.lr = 0x{:08x}; dispatch_with_services(m,target,services)?;",
                     pc.wrapping_add(4)
                 ),
+                // Power ISA 2.07B Book I 6.8.3: VSPLTB has a four-bit UIM;
+                // instruction bit 11 is reserved. Capture the byte before an
+                // aliased destination overwrites the source vector.
+                4 if w & 0xfc10_07ff == 0x1000_020c => format!(
+                    "let byte = m.ctx.vr[{b}][{a}]; m.ctx.vr[{d}] = [byte;16];"
+                ),
                 4 if w & 0x7ff == 780 && b == 0 => {
                     let simm = ((a as i8) << 3) >> 3;
                     format!("m.ctx.vr[{d}] = [{simm}_i8 as u8;16];")

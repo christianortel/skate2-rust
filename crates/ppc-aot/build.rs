@@ -50,6 +50,7 @@ fn rotate_insert(source: u32, target: u32, shift: u32, begin: u32) -> u32 {
         | ((shift & 32) >> 4)
 }
 fn main() {
+    write_vector_byte_splat_fixtures();
     write_add_record_fixtures();
     write_floating_fused_fixtures();
     write_floating_move_fixtures();
@@ -1895,4 +1896,58 @@ fn write_floating_fused_fixtures() {
         .expect("strict single fused multiply-add fixtures translate");
     source.push_str(&metadata);
     std::fs::write(out.join("floating_fused.rs"), source).expect("write fused arithmetic fixtures");
+}
+
+fn write_vector_byte_splat_fixtures() {
+    let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    let mut image = Vec::new();
+    let mut functions = Vec::new();
+    let mut metadata = String::from("pub const CASES: &[(u32,usize,usize,usize)] = &[\n");
+    for destination in 0..32 {
+        for index in 0..16 {
+            for source in [destination, (destination + 13) % 32] {
+                let address = 0x210000 + image.len() as u32;
+                let word: u32 = 0x1000_020c | (destination << 21) | (index << 16) | (source << 11);
+                image.extend_from_slice(&word.to_be_bytes());
+                image.extend_from_slice(&0x4e800020_u32.to_be_bytes());
+                functions.push(emitter::Function {
+                    address,
+                    instructions: 2,
+                });
+                metadata.push_str(&format!("({address},{destination},{source},{index}),\n"));
+            }
+        }
+    }
+    metadata.push_str("];\npub const REJECTED: &[(u32,u32)] = &[\n");
+    for word in (0..16_u32)
+        .map(|index| 0x1010_020c | (index << 16) | (7 << 21) | (19 << 11))
+        .chain([
+            0x1000_020d, // Different extended opcode.
+            0x1000_024c, // VSPLTH remains a separate unsupported instruction.
+            0x1000_028c, // Standard VSPLTW is not Xenon VSPLTW128.
+        ])
+    {
+        let address = 0x210000 + image.len() as u32;
+        image.extend_from_slice(&word.to_be_bytes());
+        image.extend_from_slice(&0x4e800020_u32.to_be_bytes());
+        functions.push(emitter::Function {
+            address,
+            instructions: 2,
+        });
+        metadata.push_str(&format!("({address},{word}),\n"));
+    }
+    metadata.push_str("];\n");
+    let mut source = emitter::emit_with_options(
+        &image,
+        0x210000,
+        &functions,
+        &emitter::EmitOptions {
+            allow_untranslated_edges: true,
+            fault_unsupported_instructions: true,
+            ..Default::default()
+        },
+    )
+    .expect("byte splat fixtures and explicit reserved-form boundaries translate");
+    source.push_str(&metadata);
+    std::fs::write(out.join("vector_byte_splat.rs"), source).expect("write byte splat fixtures");
 }

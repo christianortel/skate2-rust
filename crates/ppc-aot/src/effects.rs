@@ -29,6 +29,7 @@ pub fn gprs(word: u32) -> Option<(u32, u32)> {
         4 if word & 3 == 3 && [12, 28, 64, 68, 80, 84].contains(&((word >> 4) & 127)) => {
             (ea | rb, 0)
         }
+        4 if word & 0xfc10_07ff == 0x1000_020c => (0, 0),
         4 if matches!(word & 0x7ff, 0x4c | 0x380) => (0, 0),
         4 if (word & 0x7ff == 780 && b == 0) || word & 0x7ff == 1024 => (0, 0),
         4 if matches!(word & 63, 46 | 47) => (0, 0),

@@ -4,6 +4,7 @@
 
 use std::{fs::File, io};
 pub mod display;
+pub mod network;
 pub mod thread;
 
 /// Actual information queried from an already-open native file handle.

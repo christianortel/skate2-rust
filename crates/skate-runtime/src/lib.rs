@@ -9,6 +9,7 @@ mod event_signal;
 mod event_wait;
 pub mod host_thread;
 mod named_objects;
+mod network;
 mod semaphore_wait;
 mod synchronization;
 mod thread_objects;
@@ -25,6 +26,10 @@ pub use content_cache::{ContentCacheReadReceipt, ContentCacheReceipt, ContentCac
 pub use content_files::{ContentFileSnapshot, ContentFilesSnapshot};
 pub use event_wait::EventWaitRequest;
 pub use named_objects::{EventSignalReceipt, NamedObjectsSnapshot, SemaphoreReleaseReceipt};
+pub use network::{
+    LAUNCH_ABI_TARGET, LAUNCH_SDK_REQUEST, LaunchNetworkReceipt, LaunchNetworkSnapshot,
+    NetworkAbiProfile, NetworkSecurityPolicy, WSA_STARTUP_EX_TARGET, XNET_STARTUP_EX_TARGET,
+};
 use ppc_runtime::{Fault, GuestAddr, Machine, Services};
 pub use semaphore_wait::SemaphoreWaitRequest;
 use serde::Serialize;
@@ -118,6 +123,9 @@ pub enum ServiceOutput {
     ContentCacheRead {
         receipt: ContentCacheReadReceipt,
     },
+    LaunchNetwork {
+        receipt: LaunchNetworkReceipt,
+    },
 }
 
 pub struct NativeKernel {
@@ -131,6 +139,9 @@ pub struct NativeKernel {
     timebase: timebase::NativeTimebase,
     thread_objects: thread_objects::NativeThreadObjects,
     thread_runtime: thread_runtime::NativeThreadRuntime,
+    // The shared process kernel outlives all child operations. Startup leases
+    // are released only when this owned provider is finally dropped.
+    launch_network: Option<network::NativeLaunchNetwork>,
     wait_notification_generation: u64,
     pub calls: Vec<ServiceCall>,
 }
@@ -302,6 +313,7 @@ impl BootState {
                 loader.default_stack_size,
             ),
             calls: Vec::new(),
+            launch_network: None,
             wait_notification_generation: 0,
         };
         Ok(Self {
@@ -409,6 +421,11 @@ impl Services for NativeKernel {
             .cloned()
             .ok_or(Fault::ServiceUnavailable { target })?;
         let argument_count = match (library.as_str(), ordinal) {
+            ("xam.xex", 642) => 0,
+            ("xam.xex", 80) => 3,
+            ("xam.xex", 36) => 4,
+            ("xboxkrnl.exe", 405) => 2,
+            ("xboxkrnl.exe", 407) => 3,
             ("xam.xex", 977) => 1,
             ("xboxkrnl.exe", 310) => 1,
             ("xboxkrnl.exe", 33 | 246) => 2,
@@ -448,6 +465,11 @@ impl Services for NativeKernel {
         // Validate only actual inputs. Volatile registers outside a service's
         // contract may remain unknown without fabricating values in evidence.
         let required = match (library.as_str(), ordinal) {
+            ("xam.xex", 642) => 1 << 13,
+            ("xam.xex", 80) => (0b111 << 3) | (1 << 13) | (1 << 1),
+            ("xam.xex", 36) => (0b1111 << 3) | (1 << 13) | (1 << 1),
+            ("xboxkrnl.exe", 405) => (0b11 << 3) | (1 << 13) | (1 << 1),
+            ("xboxkrnl.exe", 407) => (0b111 << 3) | (1 << 13) | (1 << 1),
             ("xam.xex", 977) => 1 << 3,
             ("xboxkrnl.exe", 33) => 0b11 << 3,
             ("xboxkrnl.exe", 132 | 198 | 302 | 404) => 1 << 3,
@@ -482,7 +504,26 @@ impl Services for NativeKernel {
             self.thread_objects.validate_current(machine, target)?;
         }
         let arguments = std::array::from_fn(|i| machine.ctx.gpr[3 + i] as u32);
-        let result = if ordinal == 186 {
+        let result = if matches!(
+            (library.as_str(), ordinal),
+            ("xam.xex", 642 | 80 | 36) | ("xboxkrnl.exe", 405 | 407)
+        ) {
+            let call = self.calls.last_mut().expect("call recorded");
+            call.outputs
+                .try_reserve(1)
+                .map_err(|_| Fault::ServiceUnavailable { target })?;
+            let provider = self
+                .launch_network
+                .as_mut()
+                .ok_or(Fault::ServiceUnavailable { target })?;
+            let (result, receipt) = provider.service(machine, ordinal, target)?;
+            self.calls
+                .last_mut()
+                .expect("call recorded")
+                .outputs
+                .push(ServiceOutput::LaunchNetwork { receipt });
+            Some(u64::from(result))
+        } else if ordinal == 186 {
             let inputs = std::array::from_fn(|i| machine.ctx.gpr[3 + i] as u32);
             let pointer = self
                 .virtual_memory
@@ -724,6 +765,110 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn native_launch_network_routes_owned_exports_and_preserves_the_next_gates() {
+        let (mut m, mut k) = fixture();
+        m.exclusive_single_thread = true;
+        m.ctx.gpr[13] = 0x8000;
+        m.memory.map(GuestAddr(0x3000), vec![0; 1024]).unwrap();
+        m.memory
+            .write(
+                GuestAddr(0x3000),
+                [13, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0],
+                1,
+            )
+            .unwrap();
+        m.memory
+            .map(GuestAddr(0x8202_54fc), b"xam.xex\0".to_vec())
+            .unwrap();
+        for (pc, word) in [
+            (0x82c8_0134, 0x4808_7ff9_u32),
+            (0x82c8_0390, 0x4808_7d9d),
+            (0x82c8_0154, 0x4808_8f49),
+            (0x82c8_03b0, 0x4808_8ced),
+            (0x82c8_016c, 0x4808_8951),
+            (0x82c8_03c8, 0x4808_86f5),
+            (0x82c8_01a4, 0x4e80_0421),
+            (0x82c8_0404, 0x4e80_0421),
+        ] {
+            m.memory
+                .map(GuestAddr(pc), word.to_be_bytes().to_vec())
+                .unwrap();
+        }
+        for (target, library, ordinal) in [
+            (0x82d0_812c, "xam.xex", 642),
+            (0x82d0_909c, "xboxkrnl.exe", 405),
+            (0x82d0_8abc, "xboxkrnl.exe", 407),
+            (0x82d0_8eec, "xam.xex", 33),
+            (0x82d0_81fc, "xam.xex", 650),
+        ] {
+            k.imports.insert(target, (library.into(), ordinal));
+        }
+        m.last_pc = Some(0x82c8_0134);
+        assert!(k.call(&mut m, 0x82d0_812c).is_err());
+        assert!(!k.calls.last().unwrap().completed);
+        k.enable_skate2_launch_network_profile().unwrap();
+        assert!(k.enable_skate2_launch_network_profile().is_err());
+        for register in 3..=12 {
+            m.invalidate_gpr(register, 0x1234);
+        }
+        k.call(&mut m, 0x82d0_812c).unwrap();
+        assert_eq!(m.ctx.gpr[3], u64::from(LAUNCH_ABI_TARGET));
+        assert!(k.calls.last().unwrap().arguments.is_empty());
+        assert_eq!(k.launch_network_snapshot().unwrap().active_native_leases, 0);
+        m.ctx.gpr[1] = 0x2ff0;
+        m.ctx.gpr[3..5].copy_from_slice(&[0x8202_54fc, 0x3044]);
+        m.mark_gprs_known((1 << 1) | (0b11 << 3));
+        m.last_pc = Some(0x82c8_0154);
+        k.call(&mut m, 0x82d0_909c).unwrap();
+        let module = m.memory.load_u32(GuestAddr(0x3044)).unwrap();
+        m.ctx.gpr[3..6].copy_from_slice(&[u64::from(module), 80, 0x3040]);
+        m.mark_gprs_known(0b111 << 3);
+        m.last_pc = Some(0x82c8_016c);
+        k.call(&mut m, 0x82d0_8abc).unwrap();
+        assert_eq!(
+            m.memory.load_u32(GuestAddr(0x3040)).unwrap(),
+            XNET_STARTUP_EX_TARGET
+        );
+        for _ in 0..2 {
+            m.ctx.gpr[1] = 0x2f40;
+            m.ctx.gpr[3..6].copy_from_slice(&[1, 0x3000, u64::from(LAUNCH_SDK_REQUEST)]);
+            m.last_pc = Some(0x82c8_01a4);
+            k.call(&mut m, XNET_STARTUP_EX_TARGET).unwrap();
+            assert_eq!(m.ctx.gpr[3], 0);
+        }
+        m.ctx.gpr[1] = 0x2ff0;
+        m.ctx.gpr[3..5].copy_from_slice(&[0x8202_54fc, 0x3044]);
+        m.last_pc = Some(0x82c8_03b0);
+        k.call(&mut m, 0x82d0_909c).unwrap();
+        m.memory.store_u32(GuestAddr(0x3040), 0).unwrap();
+        m.ctx.gpr[3..6].copy_from_slice(&[u64::from(module), 36, 0x3040]);
+        m.last_pc = Some(0x82c8_03c8);
+        k.call(&mut m, 0x82d0_8abc).unwrap();
+        assert_eq!(
+            m.memory.load_u32(GuestAddr(0x3040)).unwrap(),
+            WSA_STARTUP_EX_TARGET
+        );
+        m.ctx.gpr[1] = 0x3020;
+        m.ctx.gpr[3..7].copy_from_slice(&[1, 0x0202, 0x3100, u64::from(LAUNCH_SDK_REQUEST)]);
+        m.mark_gprs_known(0b1111 << 3);
+        m.last_pc = Some(0x82c8_0404);
+        k.call(&mut m, WSA_STARTUP_EX_TARGET).unwrap();
+        assert_eq!(m.memory.read::<2>(GuestAddr(0x3100), 2).unwrap(), [2, 2]);
+        assert_eq!(
+            m.memory.read::<398>(GuestAddr(0x3102), 1).unwrap(),
+            [0; 398]
+        );
+        let before = k.launch_network_snapshot().unwrap();
+        assert_eq!(before.active_native_leases, 3);
+        for target in [0x82d0_8eec, 0x82d0_81fc] {
+            assert!(k.call(&mut m, target).is_err());
+            assert!(!k.calls.last().unwrap().completed);
+            assert_eq!(k.launch_network_snapshot().unwrap(), before);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn cache_configuration_checks_two_actual_inputs_before_real_allocation() {
         let (mut m, mut k) = fixture();
         let target = 0x2240;
@@ -932,6 +1077,7 @@ mod tests {
             thread_objects: thread_objects::NativeThreadObjects::new(0x4000, 0x9000),
             thread_runtime: thread_runtime::NativeThreadRuntime::new(vec![0; 8], 64, 262144),
             calls: Vec::new(),
+            launch_network: None,
             wait_notification_generation: 0,
         };
         (machine, kernel)
