@@ -131,6 +131,47 @@ fn caller(machine: &Machine, target: u32, pc: u32, instruction: u32, lr: u32) ->
     Ok(())
 }
 
+fn create_mask(machine: &Machine, target: u32) -> Result<u64, Fault> {
+    let (return_pc, mask) = match machine.ctx.lr as u32 {
+        0x82c6_2014 => (0x82c6_2014, 0xef),
+        0x828d_cdec => {
+            // The whole 448B object's constructor keeps its allocation in both
+            // r28 and r31 until this call. Its final vtable is installed before
+            // requesting a system-only listener. The handle at +424 and global
+            // publication are written by the original caller after return;
+            // their previous, uninitialized bytes are not an input contract.
+            let object = word(machine, 31, target)?;
+            if object != word(machine, 28, target)?
+                || machine.memory.load_u32(GuestAddr(0x828d_cde8))? != 0x4839_3319
+            {
+                return Err(unavailable(target));
+            }
+            machine.memory.validate_range(GuestAddr(object), 448, 4)?;
+            if machine.memory.load_u32(GuestAddr(object))? != 0x8200_5c00 {
+                return Err(unavailable(target));
+            }
+            let companion = machine.memory.load_u32(GuestAddr(object + 4))?;
+            if companion == 0 {
+                return Err(unavailable(target));
+            }
+            machine
+                .memory
+                .validate_range(GuestAddr(companion), 440, 4)?;
+            if machine.memory.load_u32(GuestAddr(companion + 112))? != object + 8 {
+                return Err(unavailable(target));
+            }
+            (0x828d_cdec, 1)
+        }
+        _ => return Err(unavailable(target)),
+    };
+    caller(machine, target, 0x82c7_0104, 0x4809_80f8, return_pc)?;
+    machine.require_known_gprs(0b11 << 3)?;
+    if machine.ctx.gpr[3] != mask || machine.ctx.gpr[4] != 3 {
+        return Err(unavailable(target));
+    }
+    Ok(mask)
+}
+
 struct Poll {
     handle: u32,
     filter: u32,
@@ -322,12 +363,8 @@ impl NativeNotifications {
                 if target != CREATE {
                     return Err(unavailable(target));
                 }
-                caller(machine, target, 0x82c7_0104, 0x4809_80f8, 0x82c6_2014)?;
-                machine.require_known_gprs(0b11 << 3)?;
-                if machine.ctx.gpr[3] != 0xef
-                    || machine.ctx.gpr[4] != 3
-                    || self.listeners.len() >= LISTENER_LIMIT
-                {
+                let mask = create_mask(machine, target)?;
+                if self.listeners.len() >= LISTENER_LIMIT {
                     return Err(unavailable(target));
                 }
                 let mut queue = VecDeque::new();
@@ -346,7 +383,7 @@ impl NativeNotifications {
                 self.commit_observation(current, change);
                 self.listeners.push(Listener {
                     handle,
-                    mask: 0xef,
+                    mask,
                     maximum_version: 3,
                     queue,
                 });
@@ -354,7 +391,7 @@ impl NativeNotifications {
                     handle,
                     NativeNotificationReceipt::Created {
                         handle,
-                        mask: 0xef,
+                        mask,
                         maximum_version: 3,
                         baseline_assigned_letters: current,
                         observation_sequence: self.observations,
@@ -503,6 +540,40 @@ mod tests {
         m.mark_gprs_known((1 << 1) | (0b11 << 3));
     }
 
+    const SYSTEM_OBJECT: u32 = 0x10000;
+    const SYSTEM_COMPANION: u32 = 0x11000;
+
+    fn system_fixture() -> (Machine, NativeKernel) {
+        let (mut m, k) = fixture();
+        m.memory
+            .map_regions_atomic(vec![
+                (GuestAddr(SYSTEM_OBJECT), vec![0xa5; 448]),
+                (GuestAddr(SYSTEM_COMPANION), vec![0x5a; 440]),
+                (
+                    GuestAddr(0x828d_cde8),
+                    0x4839_3319_u32.to_be_bytes().to_vec(),
+                ),
+            ])
+            .unwrap();
+        for (address, value) in [
+            (SYSTEM_OBJECT, 0x8200_5c00),
+            (SYSTEM_OBJECT + 4, SYSTEM_COMPANION),
+            (SYSTEM_COMPANION + 112, SYSTEM_OBJECT + 8),
+        ] {
+            m.memory.store_u32(GuestAddr(address), value).unwrap();
+        }
+        (m, k)
+    }
+
+    fn system_create_context(m: &mut Machine) {
+        create_context(m);
+        m.ctx.lr = 0x828d_cdec;
+        m.ctx.gpr[3] = 1;
+        m.ctx.gpr[28] = u64::from(SYSTEM_OBJECT);
+        m.ctx.gpr[31] = u64::from(SYSTEM_OBJECT);
+        m.mark_gprs_known((1 << 28) | (1 << 31));
+    }
+
     fn poll(m: &mut Machine, handle: u32, index: usize) {
         let (pc, _, filter) = POLLS[index];
         m.last_pc = Some(pc);
@@ -610,6 +681,194 @@ mod tests {
         close(&mut m, h);
         k.call(&mut m, CLOSE).unwrap();
         assert_eq!(m.ctx.gpr[3], 0xc000_0008);
+    }
+
+    #[test]
+    fn actual_windows_system_constructor_adds_distinct_owned_subscription_without_guest_writes() {
+        let (mut m, mut k) = system_fixture();
+        k.enable_native_storage_notifications().unwrap();
+        k.call(&mut m, CREATE).unwrap();
+        let first = m.ctx.gpr[3] as u32;
+        system_create_context(&mut m);
+        let object = m.memory.read::<448>(GuestAddr(SYSTEM_OBJECT), 4).unwrap();
+        let companion = m
+            .memory
+            .read::<440>(GuestAddr(SYSTEM_COMPANION), 4)
+            .unwrap();
+        let stack = m.memory.read::<256>(GuestAddr(STACK), 1).unwrap();
+        k.call(&mut m, CREATE).unwrap();
+        let second = m.ctx.gpr[3] as u32;
+        assert_ne!(first, second);
+        let state = k.native_notifications_snapshot().unwrap();
+        assert_eq!(state.successful_os_observations, 2);
+        assert_eq!(state.listeners.len(), 2);
+        assert_eq!(state.listeners[0].mask, 0xef);
+        assert_eq!(state.listeners[1].handle, second);
+        assert_eq!(state.listeners[1].mask, 1);
+        assert_eq!(state.listeners[1].maximum_version, 3);
+        assert_eq!(state.listeners[1].pending_storage_changes, 0);
+        assert_eq!(
+            m.memory.read::<448>(GuestAddr(SYSTEM_OBJECT), 4).unwrap(),
+            object
+        );
+        assert_eq!(
+            m.memory
+                .read::<440>(GuestAddr(SYSTEM_COMPANION), 4)
+                .unwrap(),
+            companion
+        );
+        assert_eq!(m.memory.read::<256>(GuestAddr(STACK), 1).unwrap(), stack);
+        assert_eq!(k.calls.last().unwrap().arguments, [Some(1), Some(3)]);
+        assert!(matches!(
+            &k.calls.last().unwrap().outputs[0],
+            ServiceOutput::NativeNotification {
+                receipt: NativeNotificationReceipt::Created {
+                    handle,
+                    mask: 1,
+                    maximum_version: 3,
+                    initial_notifications: 0,
+                    ..
+                }
+            } if *handle == second
+        ));
+    }
+
+    #[test]
+    fn system_subscription_has_independent_source_history_and_retains_other_owner_on_close() {
+        let (mut m, _) = system_fixture();
+        let mut hub = NativeNotifications::bind().unwrap();
+        let (first, _) = hub
+            .service_with_query(&mut m, 650, CREATE, || observation(4))
+            .unwrap();
+        system_create_context(&mut m);
+        let (second, _) = hub
+            .service_with_query(&mut m, 650, CREATE, || observation(12))
+            .unwrap();
+        assert_eq!(hub.listeners[0].queue.len(), 1);
+        assert!(hub.listeners[1].queue.is_empty());
+        poll(&mut m, first, 0);
+        hub.service_with_query(&mut m, 651, POLL, || observation(20))
+            .unwrap();
+        assert_eq!(hub.listeners[0].queue.len(), 2);
+        assert_eq!(hub.listeners[1].queue.len(), 1);
+        poll(&mut m, second, 9);
+        let (returned, receipt) = hub
+            .service_with_query(&mut m, 651, POLL, || observation(20))
+            .unwrap();
+        assert_eq!(returned, 1);
+        assert!(matches!(
+            receipt,
+            NativeNotificationReceipt::Polled {
+                delivered_storage_change: Some(StorageMembershipChange {
+                    previous_letters: 12,
+                    current_letters: 20,
+                    sequence: 2
+                }),
+                remaining_storage_changes: 0,
+                parameter_output_bytes: 0,
+                ..
+            }
+        ));
+        assert_eq!(hub.listeners[0].queue.len(), 2);
+        close(&mut m, second);
+        hub.service_with_query(&mut m, 207, CLOSE, || panic!("close queried OS"))
+            .unwrap();
+        assert_eq!(hub.listeners.len(), 1);
+        assert_eq!(hub.listeners[0].handle, first);
+        assert_eq!(hub.listeners[0].queue.len(), 2);
+    }
+
+    #[test]
+    fn system_constructor_rejects_unproved_context_before_query_or_publication() {
+        for case in 0..17 {
+            let (mut m, _) = system_fixture();
+            let mut hub = NativeNotifications::bind().unwrap();
+            hub.service_with_query(&mut m, 650, CREATE, || observation(4))
+                .unwrap();
+            system_create_context(&mut m);
+            match case {
+                0 => m.ctx.lr = 0x82c6_2014,
+                1 => m.ctx.gpr[3] = 0xef,
+                2 => m.ctx.gpr[3] |= 1 << 40,
+                3 => m.ctx.gpr[4] = 4,
+                4 => m.invalidate_gpr(28, 0x1234),
+                5 => m.invalidate_gpr(31, 0x1234),
+                6 => m.ctx.gpr[28] += 4,
+                7 => m.ctx.gpr[31] |= 1 << 40,
+                8 => m.memory.store_u32(GuestAddr(SYSTEM_OBJECT), 0).unwrap(),
+                9 => m.memory.store_u32(GuestAddr(SYSTEM_OBJECT + 4), 0).unwrap(),
+                10 => m
+                    .memory
+                    .store_u32(GuestAddr(SYSTEM_COMPANION + 112), SYSTEM_OBJECT + 4)
+                    .unwrap(),
+                11 => m.memory.store_u32(GuestAddr(0x828d_cde8), 0).unwrap(),
+                12 => {
+                    m.ctx.gpr[28] = 0xffff_fff0;
+                    m.ctx.gpr[31] = 0xffff_fff0;
+                }
+                13 => m
+                    .memory
+                    .store_u32(GuestAddr(SYSTEM_OBJECT + 4), 0xffff_fff0)
+                    .unwrap(),
+                14 => m.ctx.lr |= 1 << 40,
+                15 => m.last_pc = Some(0x82c7_0100),
+                _ => m.ctx.gpr[1] += 4,
+            }
+            let registers = m.ctx.gpr;
+            let before = hub.snapshot();
+            let object = m.memory.read::<448>(GuestAddr(SYSTEM_OBJECT), 4).unwrap();
+            assert!(
+                hub.service_with_query(&mut m, 650, CREATE, || panic!(
+                    "invalid system constructor queried OS"
+                ))
+                .is_err(),
+                "case{case}"
+            );
+            assert_eq!(hub.snapshot(), before, "case{case}");
+            assert_eq!(m.ctx.gpr, registers, "case{case}");
+            assert_eq!(
+                m.memory.read::<448>(GuestAddr(SYSTEM_OBJECT), 4).unwrap(),
+                object
+            );
+        }
+    }
+
+    #[test]
+    fn system_constructor_query_and_queue_failure_preserve_existing_subscription() {
+        let (mut m, _) = system_fixture();
+        let mut hub = NativeNotifications::bind().unwrap();
+        let (first, _) = hub
+            .service_with_query(&mut m, 650, CREATE, || observation(4))
+            .unwrap();
+        system_create_context(&mut m);
+        assert!(
+            hub.service_with_query(&mut m, 650, CREATE, || Err(io::Error::from_raw_os_error(5)))
+                .is_err()
+        );
+        assert_eq!(hub.listeners.len(), 1);
+        assert_eq!(hub.listeners[0].handle, first);
+        assert_eq!(hub.baseline, Some(4));
+        assert_eq!(hub.observations, 1);
+        for i in 0..QUEUE_LIMIT {
+            poll(&mut m, first, 0);
+            hub.service_with_query(&mut m, 651, POLL, || {
+                observation(if i % 2 == 0 { 12 } else { 4 })
+            })
+            .unwrap();
+        }
+        system_create_context(&mut m);
+        let before = hub.snapshot();
+        assert!(
+            hub.service_with_query(&mut m, 650, CREATE, || observation(12))
+                .is_err()
+        );
+        assert_eq!(hub.snapshot(), before);
+        assert_eq!(hub.listeners.len(), 1);
+        assert_eq!(hub.listeners[0].queue.len(), QUEUE_LIMIT);
+        assert_eq!(
+            m.memory.load_u32(GuestAddr(SYSTEM_OBJECT + 424)).unwrap(),
+            0xa5a5_a5a5
+        );
     }
 
     #[test]
