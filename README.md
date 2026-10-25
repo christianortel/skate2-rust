@@ -2,7 +2,7 @@
 
 An isolated effort to rebuild the supported Xbox 360 Skate 2 revision as a native Rust application. **Windows x64 comes first**, following the user's latest priority; Linux x64, Android ARM64 and multiplayer follow the working Windows game. This is a standalone Skate 2 project.
 
-**The game is not playable in this repository yet.** The original XEX entry now executes its static initialization and reaches application network startup in native Rust, with three real worker threads. Independent native GPU probes render recovered world meshes and materials. Startup and rendering are still separate: no game-driven frame, controllable skater or usable game window is established. Campaign, audio, saves and multiplayer remain ahead.
+**The game is not playable in this repository yet.** The original XEX entry now executes static initialization and completes network startup in native Rust, with five real worker threads and actual Windows Winsock initialization. Independent native GPU probes render recovered world meshes and materials. Startup and rendering are still separate: no game-driven frame, controllable skater or usable game window is established. Campaign, audio, saves and multiplayer remain ahead.
 
 The first implemented result is a small machine-word-to-Rust AOT translator, checked big-endian guest memory, a direct Rust XEX extractor/importer, and recovery tools for actual game shader assets. **The normal import-to-AOT path requires no emulator or ReXGlue/Xenia binary or library.** See [current evidence and milestones](docs/project-status.md), [CPU experiment](docs/cpu-slice.md), [direct loader](docs/direct-loader.md), [renderer experiment](docs/renderer-experiment.md), and [platform checks](docs/platform-validation.md).
 
