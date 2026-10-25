@@ -95,7 +95,7 @@ impl NativeThreadObjects {
             scheduling_policy: if self.children.is_empty() {
                 "Windows current bound Rust thread only; normal process class; priority increments zero or two; affinity bit n = CPU n in sole group0; masks must fit u32; no new threads or scheduling simulation"
             } else {
-                "Registered actual Rust threads; current-thread or parked-child commands only; normal process class; priority increments zero or two; affinity bit n = CPU n in sole group0; masks fit u32"
+                "Registered actual Rust threads; current-thread operations, parked-child commands and owned Windows priority handles for running children; affinity/description commands require parked children; normal process class; priority increments zero or two; affinity bit n = CPU n in sole group0; masks fit u32"
             },
             transitions: self.transitions.clone(),
             children: self

@@ -5,11 +5,13 @@
 mod content_cache;
 mod content_files;
 mod counted_strings;
+mod delay_wait;
 mod event_signal;
 mod event_wait;
 pub mod host_thread;
 mod named_objects;
 mod network;
+mod performance_frequency;
 mod semaphore_wait;
 mod synchronization;
 mod thread_objects;
@@ -24,12 +26,14 @@ mod virtual_memory;
 
 pub use content_cache::{ContentCacheReadReceipt, ContentCacheReceipt, ContentCacheSnapshot};
 pub use content_files::{ContentFileSnapshot, ContentFilesSnapshot};
+pub use delay_wait::{DelayWaitRequest, NativeDelayReceipt};
 pub use event_wait::EventWaitRequest;
 pub use named_objects::{EventSignalReceipt, NamedObjectsSnapshot, SemaphoreReleaseReceipt};
 pub use network::{
     LAUNCH_ABI_TARGET, LAUNCH_SDK_REQUEST, LaunchNetworkReceipt, LaunchNetworkSnapshot,
     NetworkAbiProfile, NetworkSecurityPolicy, WSA_STARTUP_EX_TARGET, XNET_STARTUP_EX_TARGET,
 };
+pub use performance_frequency::PerformanceFrequencyReceipt;
 use ppc_runtime::{Fault, GuestAddr, Machine, Services};
 pub use semaphore_wait::SemaphoreWaitRequest;
 use serde::Serialize;
@@ -126,6 +130,12 @@ pub enum ServiceOutput {
     LaunchNetwork {
         receipt: LaunchNetworkReceipt,
     },
+    NativeDelay {
+        receipt: NativeDelayReceipt,
+    },
+    PerformanceFrequency {
+        receipt: PerformanceFrequencyReceipt,
+    },
 }
 
 pub struct NativeKernel {
@@ -137,6 +147,7 @@ pub struct NativeKernel {
     named_objects: named_objects::NativeNamedObjects,
     content_files: content_files::NativeContentFiles,
     timebase: timebase::NativeTimebase,
+    delays: delay_wait::NativeDelays,
     thread_objects: thread_objects::NativeThreadObjects,
     thread_runtime: thread_runtime::NativeThreadRuntime,
     // The shared process kernel outlives all child operations. Startup leases
@@ -303,6 +314,7 @@ impl BootState {
             named_objects: named_objects::NativeNamedObjects::new(layout.initial_thread),
             content_files: content_files::NativeContentFiles::default(),
             timebase: timebase::NativeTimebase::default(),
+            delays: delay_wait::NativeDelays::default(),
             thread_objects: thread_objects::NativeThreadObjects::new(
                 layout.initial_thread,
                 layout.thread_type_identity,
@@ -422,6 +434,8 @@ impl Services for NativeKernel {
             .ok_or(Fault::ServiceUnavailable { target })?;
         let argument_count = match (library.as_str(), ordinal) {
             ("xam.xex", 642) => 0,
+            ("xboxkrnl.exe", 131) => 0,
+            ("xboxkrnl.exe", 90) => 3,
             ("xam.xex", 80) => 3,
             ("xam.xex", 36) => 4,
             ("xboxkrnl.exe", 405) => 2,
@@ -466,6 +480,7 @@ impl Services for NativeKernel {
         // contract may remain unknown without fabricating values in evidence.
         let required = match (library.as_str(), ordinal) {
             ("xam.xex", 642) => 1 << 13,
+            ("xboxkrnl.exe", 131) => 1 << 13,
             ("xam.xex", 80) => (0b111 << 3) | (1 << 13) | (1 << 1),
             ("xam.xex", 36) => (0b1111 << 3) | (1 << 13) | (1 << 1),
             ("xboxkrnl.exe", 405) => (0b11 << 3) | (1 << 13) | (1 << 1),
@@ -523,6 +538,21 @@ impl Services for NativeKernel {
                 .outputs
                 .push(ServiceOutput::LaunchNetwork { receipt });
             Some(u64::from(result))
+        } else if library == "xboxkrnl.exe" && ordinal == 131 {
+            let receipt = self.performance_frequency(machine, target)?;
+            self.calls
+                .last_mut()
+                .expect("call recorded")
+                .outputs
+                .try_reserve(1)
+                .map_err(|_| Fault::ServiceUnavailable { target })?;
+            let frequency = receipt.frequency_hz;
+            self.calls
+                .last_mut()
+                .expect("call recorded")
+                .outputs
+                .push(ServiceOutput::PerformanceFrequency { receipt });
+            Some(frequency)
         } else if ordinal == 186 {
             let inputs = std::array::from_fn(|i| machine.ctx.gpr[3 + i] as u32);
             let pointer = self
@@ -1074,6 +1104,7 @@ mod tests {
             named_objects: named_objects::NativeNamedObjects::new(0x4000),
             content_files: content_files::NativeContentFiles::default(),
             timebase: timebase::NativeTimebase::default(),
+            delays: delay_wait::NativeDelays::default(),
             thread_objects: thread_objects::NativeThreadObjects::new(0x4000, 0x9000),
             thread_runtime: thread_runtime::NativeThreadRuntime::new(vec![0; 8], 64, 262144),
             calls: Vec::new(),

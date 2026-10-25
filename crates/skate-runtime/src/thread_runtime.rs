@@ -1,4 +1,4 @@
-//! Explicit frontend for real suspended title threads. Ordinary Services still
+//! Explicit frontend for real title threads. Ordinary Services still
 //! rejects creation: a coordinator must supply the actual compiled runner.
 use super::host_thread::{HostThread, HostThreadPhase};
 use super::{NativeKernel, ServiceCall};
@@ -87,6 +87,7 @@ impl PreparedThreadSpawn {
 pub struct CommittedThreadSpawn {
     pub handle: u32,
     pub layout: ChildThreadLayout,
+    pub creation_flags: u32,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -95,6 +96,7 @@ pub struct ChildThreadSnapshot {
     pub layout: ChildThreadLayout,
     pub exit_code: Option<u32>,
     pub phase: String,
+    pub creation_flags: u32,
 }
 
 pub(super) struct NativeThreadRuntime {
@@ -202,18 +204,39 @@ impl NativeKernel {
         if self.thread_objects.validate_current(machine, target)? != request.caller {
             return Err(unavailable(target));
         }
+        let suspended_crt = args[6] == 1 && args[4] == 0x82c8_bae0 && args[5] != 0;
+        let direct_worker = matches!(args[4], 0x82c6_7620 | 0x82c6_4e50);
+        let running_idle = args[6] == 0
+            && direct_worker
+            && args[5] == 0
+            && target == 0x82d0_8b6c
+            && machine.last_pc == Some(0x82c7_fb14)
+            && machine.memory.load_u32(GuestAddr(0x82c7_fb14))? == 0x4808_9059;
+        if running_idle {
+            machine.require_known_gprs(1 << 1)?;
+            let stack = machine.ctx.gpr[1];
+            let low = stack as u32;
+            if (stack != u64::from(low) && stack != low as i32 as i64 as u64)
+                || !low.is_multiple_of(16)
+                || low.checked_add(0x50) != Some(args[0])
+                || low.checked_add(0xb0) != Some(args[2])
+            {
+                return Err(unavailable(target));
+            }
+        }
         if args[0] == 0
             || args[2] == 0
             || args[0] == args[2]
             || args[1] != 0
-            || args[6] != 1
             || args[3] != 0x82c8_0090
-            || args[4] != 0x82c8_bae0
-            || args[5] == 0
+            || !(suspended_crt || running_idle)
         {
             return Err(unavailable(target));
         }
-        for address in [args[0], args[2], args[3], args[4], args[5]] {
+        for address in [args[0], args[2], args[3], args[4]]
+            .into_iter()
+            .chain(suspended_crt.then_some(args[5]))
+        {
             machine.memory.validate_range(GuestAddr(address), 4, 4)?;
         }
         let state = &self.thread_runtime;
@@ -324,7 +347,8 @@ impl NativeKernel {
             .children
             .try_reserve(1)
             .map_err(|_| unavailable(target))?;
-        host.control().commit_with(target, || {
+        let running = request.args[6] == 0;
+        let publish = || {
             let rollback: Vec<_> = mappings
                 .iter()
                 .map(|(address, bytes)| (*address, bytes.len()))
@@ -362,11 +386,21 @@ impl NativeKernel {
                 handle,
                 layout,
                 exit_code: None,
-                phase: "Suspended".into(),
+                phase: if running { "Running" } else { "Suspended" }.into(),
+                creation_flags: request.args[6],
             });
             self.finish_thread_service(machine, request.call_index, Some(0));
-            Ok(CommittedThreadSpawn { handle, layout })
-        })
+            Ok(CommittedThreadSpawn {
+                handle,
+                layout,
+                creation_flags: request.args[6],
+            })
+        };
+        if running {
+            host.control().commit_running_with(target, publish)
+        } else {
+            host.control().commit_with(target, publish)
+        }
     }
 
     pub fn resume_thread(
@@ -621,6 +655,159 @@ mod tests {
             panic!("create request")
         };
         kernel.prepare_spawn(machine, request).unwrap()
+    }
+
+    fn direct_inputs(machine: &mut Machine, kernel: &mut NativeKernel, start: u32) {
+        machine
+            .memory
+            .map(
+                GuestAddr(0x82c7_fb14),
+                0x4808_9059_u32.to_be_bytes().to_vec(),
+            )
+            .unwrap();
+        machine.memory.map(GuestAddr(start), vec![0; 4]).unwrap();
+        kernel
+            .imports
+            .insert(0x82d0_8b6c, ("xboxkrnl.exe".into(), 13));
+        machine.last_pc = Some(0x82c7_fb14);
+        machine.ctx.gpr[1] = 0x3000;
+        machine.ctx.gpr[3..10].copy_from_slice(&[
+            0x3050,
+            0,
+            0x30b0,
+            0xffff_ffff_82c8_0090,
+            start as i32 as i64 as u64,
+            0,
+            0,
+        ]);
+        // Both outputs belong to the original wrapper's established stack.
+        machine
+            .memory
+            .map(GuestAddr(0x3020), vec![0xa5; 0xa0])
+            .unwrap();
+        machine.mark_gprs_known((1 << 1) | (0x7f << 3));
+    }
+
+    #[test]
+    fn direct_workers_start_after_publication_without_a_resume_import() {
+        use ppc_runtime::process::ProcessCoordinator;
+        for start in [0x82c6_7620, 0x82c6_4e50] {
+            let (mut parent, mut kernel) = fixture();
+            direct_inputs(&mut parent, &mut kernel, start);
+            let process = ProcessCoordinator::new(std::mem::take(&mut parent.memory), kernel);
+            let (finished, observe) = mpsc::sync_channel(1);
+            let mut host = None;
+            {
+                let mut lease = process.lease(&mut parent).unwrap();
+                lease
+                    .run(|machine, services| {
+                        let Some(ThreadServiceRequest::Create(request)) = services
+                            .kernel_mut()?
+                            .thread_service_request(machine, 0x82d0_8b6c)?
+                        else {
+                            panic!("create");
+                        };
+                        let prepared = services.kernel_mut()?.prepare_spawn(machine, request)?;
+                        let layout = prepared.layout();
+                        assert_eq!(layout.start as u32, start);
+                        assert_eq!(layout.parameter, 0);
+                        let child_process = services.coordinator();
+                        let worker =
+                            HostThread::spawn_suspended("direct-leased-worker".into(), move || {
+                                let mut child = layout.make_machine();
+                                child_process.lease(&mut child)?.run(|machine, services| {
+                                    assert_eq!(machine.ctx.gpr[4], 0);
+                                    assert_eq!(
+                                        machine.memory.load_u32(GuestAddr(0x30b0))?,
+                                        layout.id
+                                    );
+                                    assert_ne!(
+                                        machine.memory.load_u32(GuestAddr(0x3050))?,
+                                        0xa5a5_a5a5
+                                    );
+                                    assert_eq!(
+                                        services.kernel_mut()?.child_threads_snapshot()[0]
+                                            .creation_flags,
+                                        0
+                                    );
+                                    machine.memory.store_u32(GuestAddr(0x3010), 0x1234_5678)?;
+                                    Ok(())
+                                })?;
+                                assert_eq!(child.memory.regions().count(), 0);
+                                finished.send(()).unwrap();
+                                Ok(19)
+                            })
+                            .map_err(|_| unavailable(0x82d0_8b6c))?;
+                        host = Some(worker);
+                        let committed = services.kernel_mut()?.commit_spawn(
+                            machine,
+                            prepared,
+                            host.as_ref().unwrap(),
+                        )?;
+                        assert_eq!(committed.creation_flags, 0);
+                        services.with_released(machine, || {
+                            observe
+                                .recv_timeout(std::time::Duration::from_secs(5))
+                                .map_err(|_| Fault::NativeProcessUnavailable)?;
+                            Ok(())
+                        })?;
+                        assert_eq!(machine.memory.load_u32(GuestAddr(0x3010))?, 0x1234_5678);
+                        assert_eq!(services.kernel_mut()?.calls.len(), 1);
+                        Ok(())
+                    })
+                    .unwrap();
+            }
+            assert_eq!(
+                host.unwrap().join().unwrap(),
+                HostThreadExit::Returned(Ok(19))
+            );
+            process.stop(Fault::ExecutionBudgetExhausted);
+            let (_, kernel) = process.take_stopped_state().unwrap();
+            assert!(kernel.calls[0].completed);
+            assert_eq!(kernel.child_threads_snapshot()[0].phase, "Exited");
+        }
+    }
+
+    #[test]
+    fn direct_creation_rejects_unverified_forms_before_publishing() {
+        for case in 0..8 {
+            let (mut machine, mut kernel) = fixture();
+            direct_inputs(&mut machine, &mut kernel, 0x82c6_7620);
+            match case {
+                0 => machine.last_pc = Some(0x82c7_fb18),
+                1 => machine.memory.store_u32(GuestAddr(0x82c7_fb14), 0).unwrap(),
+                2 => machine.ctx.gpr[7] = 0x82c6_7624,
+                3 => machine.ctx.gpr[8] = 0x3000,
+                4 => machine.ctx.gpr[9] = 2,
+                5 => machine.ctx.gpr[3] = 0x3054,
+                6 => machine.ctx.gpr[5] = 0x30b4,
+                _ => machine.invalidate_gpr(1, 0x1234),
+            }
+            let before: Vec<_> = machine
+                .memory
+                .regions()
+                .map(|(a, b)| (a, b.to_vec()))
+                .collect();
+            let Some(ThreadServiceRequest::Create(request)) = kernel
+                .thread_service_request(&machine, 0x82d0_8b6c)
+                .unwrap()
+            else {
+                panic!("create");
+            };
+            assert!(kernel.prepare_spawn(&machine, request).is_err());
+            assert!(kernel.child_threads_snapshot().is_empty());
+            assert!(kernel.named_objects_snapshot().handles.is_empty());
+            assert_eq!(kernel.thread_runtime.next_id, 2);
+            assert_eq!(
+                machine
+                    .memory
+                    .regions()
+                    .map(|(a, b)| (a, b.to_vec()))
+                    .collect::<Vec<_>>(),
+                before
+            );
+            assert!(!kernel.calls[0].completed);
+        }
     }
 
     #[cfg(windows)]
@@ -1090,38 +1277,74 @@ mod tests {
 
     #[test]
     fn handle_capacity_failure_rolls_back_new_mappings_tls_and_thread_binding() {
-        let (mut machine, mut kernel) = fixture();
-        for _ in 0..4096 {
-            kernel
-                .named_objects
-                .service(&mut machine, 209, [0x3008, 0, 0, 0, 0], 0x2220)
-                .unwrap();
+        for running in [false, true] {
+            let (mut machine, mut kernel) = fixture();
+            if running {
+                direct_inputs(&mut machine, &mut kernel, 0x82c6_7620);
+            }
+            for _ in 0..4096 {
+                kernel
+                    .named_objects
+                    .service(&mut machine, 209, [0x3008, 0, 0, 0, 0], 0x2220)
+                    .unwrap();
+            }
+            let prepared = if running {
+                let Some(ThreadServiceRequest::Create(request)) = kernel
+                    .thread_service_request(&machine, 0x82d0_8b6c)
+                    .unwrap()
+                else {
+                    panic!("create")
+                };
+                kernel.prepare_spawn(&machine, request).unwrap()
+            } else {
+                prepare(&machine, &mut kernel)
+            };
+            let outputs = if running {
+                [0x3050, 0x30b0]
+            } else {
+                [0x3000, 0x3004]
+            };
+            let prior_outputs = outputs.map(|p| machine.memory.load_u32(GuestAddr(p)).unwrap());
+            let layout = prepared.layout();
+            let before = machine.memory.regions().count();
+            let host = HostThread::spawn_suspended("capacity-failure-child".into(), || {
+                panic!("must not execute")
+            })
+            .unwrap();
+            assert!(kernel.commit_spawn(&mut machine, prepared, &host).is_err());
+            assert_eq!(machine.memory.regions().count(), before);
+            assert!(
+                machine
+                    .memory
+                    .range_is_unmapped(GuestAddr(layout.stack_base), layout.stack_size as usize)
+            );
+            assert_eq!(
+                machine.memory.read::<8>(GuestAddr(0x3000), 4).unwrap(),
+                [0xa5; 8]
+            );
+            assert!(kernel.thread_objects_snapshot().children.is_empty());
+            assert_eq!(kernel.named_objects_snapshot().handles.len(), 4096);
+            assert_eq!(kernel.thread_runtime.next_id, 2);
+            assert_eq!(
+                outputs.map(|p| machine.memory.load_u32(GuestAddr(p)).unwrap()),
+                prior_outputs
+            );
+            assert_eq!(
+                host.control().phase().unwrap(),
+                if running {
+                    HostThreadPhase::Cancelled
+                } else {
+                    HostThreadPhase::Prepared
+                }
+            );
+            if running {
+                assert_eq!(host.join().unwrap(), HostThreadExit::CancelledBeforeEntry);
+            } else {
+                drop(host);
+            }
+            kernel.call(&mut machine, ALLOC_TLS).unwrap();
+            assert_eq!(machine.ctx.gpr[3], 0);
         }
-        let prepared = prepare(&machine, &mut kernel);
-        let layout = prepared.layout();
-        let before = machine.memory.regions().count();
-        let host = HostThread::spawn_suspended("capacity-failure-child".into(), || {
-            panic!("must not execute")
-        })
-        .unwrap();
-        assert!(kernel.commit_spawn(&mut machine, prepared, &host).is_err());
-        assert_eq!(machine.memory.regions().count(), before);
-        assert!(
-            machine
-                .memory
-                .range_is_unmapped(GuestAddr(layout.stack_base), layout.stack_size as usize)
-        );
-        assert_eq!(
-            machine.memory.read::<8>(GuestAddr(0x3000), 4).unwrap(),
-            [0xa5; 8]
-        );
-        assert!(kernel.thread_objects_snapshot().children.is_empty());
-        assert_eq!(kernel.named_objects_snapshot().handles.len(), 4096);
-        assert_eq!(kernel.thread_runtime.next_id, 2);
-        assert_eq!(host.control().phase().unwrap(), HostThreadPhase::Prepared);
-        drop(host);
-        kernel.call(&mut machine, ALLOC_TLS).unwrap();
-        assert_eq!(machine.ctx.gpr[3], 0);
     }
 
     #[test]

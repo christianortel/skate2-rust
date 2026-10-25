@@ -1,6 +1,8 @@
 //! Real Rust threads with a gate before any compiled title entry is invoked.
 //! The process coordinator owns and joins these threads outside its RAM lease.
-use native_platform::thread::{AffinityChange, CurrentThread, DescriptionChange, PriorityChange};
+use native_platform::thread::{
+    AffinityChange, CurrentThread, DescriptionChange, PriorityChange, ThreadPriorityHandle,
+};
 use ppc_runtime::Fault;
 use std::sync::{Arc, Mutex, mpsc};
 use std::{io, thread};
@@ -34,6 +36,7 @@ struct Shared {
     commands: mpsc::Sender<Command>,
     binding: CurrentThread,
     id: thread::ThreadId,
+    priority: Option<ThreadPriorityHandle>,
 }
 
 #[derive(Clone)]
@@ -85,6 +88,35 @@ impl HostThreadControl {
         Ok(result)
     }
 
+    /// Queue entry before publication, holding the phase gate until the entire
+    /// publication succeeds. The worker checks this gate before invoking its
+    /// runner, so a failed/panicking transaction never executes title code.
+    pub(crate) fn commit_running_with<T>(
+        &self,
+        target: u32,
+        action: impl FnOnce() -> Result<T, Fault>,
+    ) -> Result<T, Fault> {
+        let unavailable = || Fault::ServiceUnavailable { target };
+        let mut phase = self.0.phase.lock().map_err(|_| unavailable())?;
+        if *phase != HostThreadPhase::Prepared {
+            return Err(unavailable());
+        }
+        self.0
+            .commands
+            .send(Command::Resume)
+            .map_err(|_| unavailable())?;
+        match action() {
+            Ok(result) => {
+                *phase = HostThreadPhase::Running;
+                Ok(result)
+            }
+            Err(fault) => {
+                *phase = HostThreadPhase::Cancelled;
+                Err(fault)
+            }
+        }
+    }
+
     /// Return the actual previous count for the admitted one-suspension policy.
     pub fn resume(&self) -> io::Result<u32> {
         let mut phase = self.0.phase.lock().map_err(|_| unavailable())?;
@@ -120,6 +152,14 @@ impl HostThreadControl {
 
     pub(crate) fn set_priority_increment(&self, requested: i32) -> io::Result<PriorityChange> {
         let phase = self.0.phase.lock().map_err(|_| unavailable())?;
+        if *phase == HostThreadPhase::Running {
+            return self
+                .0
+                .priority
+                .as_ref()
+                .ok_or_else(unavailable)?
+                .set_priority_increment(requested);
+        }
         if *phase != HostThreadPhase::Suspended {
             return Err(unavailable());
         }
@@ -182,11 +222,20 @@ impl HostThread {
         let (ready, acknowledged) = mpsc::sync_channel(1);
         let join = thread::Builder::new().name(name).spawn(move || {
             let binding = CurrentThread::bind();
+            let priority = if cfg!(windows) {
+                match ThreadPriorityHandle::bind_current() {
+                    Ok(handle) => Some(handle),
+                    Err(_) => return HostThreadExit::CancelledBeforeEntry,
+                }
+            } else {
+                None
+            };
             let shared = Arc::new(Shared {
                 phase: Mutex::new(HostThreadPhase::Prepared),
                 commands,
                 binding: binding.clone(),
                 id: thread::current().id(),
+                priority,
             });
             if ready.send(HostThreadControl(Arc::clone(&shared))).is_err() {
                 return HostThreadExit::CancelledBeforeEntry;
@@ -205,6 +254,13 @@ impl HostThread {
                     Ok(Command::Cancel) | Err(_) => return HostThreadExit::CancelledBeforeEntry,
                     Ok(Command::Resume) => break,
                 }
+            }
+            if !shared
+                .phase
+                .lock()
+                .is_ok_and(|phase| *phase == HostThreadPhase::Running)
+            {
+                return HostThreadExit::CancelledBeforeEntry;
             }
             let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(runner)) {
                 Ok(result) => HostThreadExit::Returned(result),
@@ -274,6 +330,99 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    #[test]
+    fn running_commit_publishes_before_entry_and_failed_commit_cancels() {
+        for fail in [false, true] {
+            let published = Arc::new(AtomicUsize::new(0));
+            let observed = published.clone();
+            let host = HostThread::spawn_suspended("direct-worker-gate".into(), move || {
+                assert_eq!(observed.load(Ordering::Acquire), 42);
+                Ok(17)
+            })
+            .unwrap();
+            let result = host.control().commit_running_with(0x1234, || {
+                assert_eq!(published.load(Ordering::Acquire), 0);
+                if fail {
+                    return Err(Fault::ServiceUnavailable { target: 0x1234 });
+                }
+                published.store(42, Ordering::Release);
+                Ok(())
+            });
+            if fail {
+                assert!(result.is_err());
+                assert_eq!(host.join().unwrap(), HostThreadExit::CancelledBeforeEntry);
+                assert_eq!(published.load(Ordering::Acquire), 0);
+            } else {
+                result.unwrap();
+                assert_eq!(host.join().unwrap(), HostThreadExit::Returned(Ok(17)));
+            }
+        }
+    }
+
+    #[test]
+    fn panicking_running_publication_never_enters_the_worker() {
+        let entered = Arc::new(AtomicUsize::new(0));
+        let count = entered.clone();
+        let host = HostThread::spawn_suspended("panicking-running-publication".into(), move || {
+            count.fetch_add(1, Ordering::SeqCst);
+            Ok(0)
+        })
+        .unwrap();
+        let control = host.control();
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _: Result<(), Fault> =
+                    control.commit_running_with(0x1234, || panic!("publication failed"));
+            }))
+            .is_err()
+        );
+        assert_eq!(host.join().unwrap(), HostThreadExit::CancelledBeforeEntry);
+        assert_eq!(entered.load(Ordering::SeqCst), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn parent_changes_live_running_child_priority_without_child_commands() {
+        let parent = CurrentThread::bind();
+        let before = parent.scheduling_state().unwrap();
+        let (query, queries) = mpsc::channel();
+        let (sample, samples) = mpsc::channel();
+        let host = HostThread::spawn_suspended("running-priority".into(), move || {
+            for () in queries {
+                sample
+                    .send(
+                        CurrentThread::bind()
+                            .scheduling_state()
+                            .unwrap()
+                            .priority_increment,
+                    )
+                    .unwrap();
+            }
+            Ok(0)
+        })
+        .unwrap();
+        let control = host.control();
+        control.commit_running_with(0x1234, || Ok(())).unwrap();
+        for requested in [2, 0] {
+            assert_eq!(
+                control.set_priority_increment(requested).unwrap().current,
+                requested
+            );
+            query.send(()).unwrap();
+            assert_eq!(
+                samples
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .unwrap(),
+                requested
+            );
+        }
+        assert!(control.set_priority_increment(1).is_err());
+        assert_eq!(parent.scheduling_state().unwrap(), before);
+        drop(query);
+        assert_eq!(host.join().unwrap(), HostThreadExit::Returned(Ok(0)));
+        assert!(control.set_priority_increment(2).is_err());
+    }
+
     #[cfg(windows)]
     #[test]
     fn parked_child_priority_commands_apply_and_restore_before_entry() {
@@ -328,7 +477,6 @@ mod tests {
         );
         reset.0 = None;
         control.resume().unwrap();
-        assert!(control.set_priority_increment(2).is_err());
         assert_eq!(host.join().unwrap(), HostThreadExit::Returned(Ok(0)));
         assert!(control.set_priority_increment(2).is_err());
         assert_eq!(parent.scheduling_state().unwrap(), before);
