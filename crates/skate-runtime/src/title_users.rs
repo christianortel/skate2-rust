@@ -128,7 +128,7 @@ impl NativeTitleUsers {
             generation: self.generation,
             successful_queries: self.queries,
             slots: self.slots.clone(),
-            guest_coverage: "Only reached vacant-slot constructor and achievement queries: NotSignedIn0, NoSuchUser HRESULT or Win32 absent-user error; no guest mapping for native-bound profiles, Xbox/Live identity or achievement enumerator",
+            guest_coverage: "Reached vacant-slot constructor, NetConn poll and achievement queries: NotSignedIn0, NoSuchUser HRESULT or Win32 absent-user error; no guest mapping for native-bound profiles, Xbox/Live identity or achievement enumerator",
         }
     }
 
@@ -332,6 +332,15 @@ impl NativeKernel {
         target: u32,
     ) -> Result<(u32, Option<u32>), Fault> {
         let current = self.thread_objects.validate_current(machine, target)?;
+        if ordinal == 528
+            && target == SIGNIN
+            && matches!(
+                machine.ctx.lr as u32,
+                0x82c6_17e8 | 0x82c6_158c | 0x82c6_1508
+            )
+        {
+            return self.netconn_user_poll_context(machine, target, current);
+        }
         if !self.thread_objects.is_initial_thread(current) {
             return Err(unavailable(target));
         }
@@ -447,6 +456,37 @@ impl NativeKernel {
             None
         };
         Ok((index, output))
+    }
+
+    fn netconn_user_poll_context(
+        &self,
+        machine: &Machine,
+        target: u32,
+        current: u32,
+    ) -> Result<(u32, Option<u32>), Fault> {
+        // These are source API calls on the current owned four-slot registry.
+        // No constructor object or unused loop register is an API input.
+        let (lr, parent_pc, parent_word, frame) = match machine.ctx.lr as u32 {
+            0x82c6_17e8 => (0x82c6_17e8, 0x82c6_17e4, 0x4b76_d35d, 224),
+            0x82c6_158c => (0x82c6_158c, 0x82c6_1588, 0x4b76_d5b9, 112),
+            0x82c6_1508 => (0x82c6_1508, 0x82c6_1504, 0x4b76_d63d, 112),
+            _ => return Err(unavailable(target)),
+        };
+        if !machine.exclusive_single_thread
+            || machine.last_pc != Some(0x823c_eb40)
+            || !equal_address(machine.ctx.lr, lr)
+            || machine.memory.load_u32(GuestAddr(0x823c_eb40))? != 0x4893_953c
+            || machine.memory.load_u32(GuestAddr(parent_pc))? != parent_word
+        {
+            return Err(unavailable(target));
+        }
+        let stack = word(machine, 1, target)?;
+        self.validate_owned_title_frame(machine, current, stack, frame, target)?;
+        let index = word(machine, 3, target)?;
+        if index >= 4 {
+            return Err(unavailable(target));
+        }
+        Ok((index, None))
     }
 
     pub(super) fn title_user_service(

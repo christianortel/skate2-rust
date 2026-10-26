@@ -1,12 +1,18 @@
 # Project status and evidence
 
-Checkpoint: 2026-10-25 (local date). **This is a native Rust recompilation research project, not a playable port yet.** The latest user instruction makes a working Windows x64 Rust game the immediate priority. Linux, Android and multiplayer follow that result; the original Linux-first order is superseded. The requested standalone game, launcher/settings, dedicated renderer, campaign, replay, audio, saves and full multiplayer are not replaced by a compile check or a working menu.
+Checkpoint: 2026-10-26 (local date). **This is a native Rust recompilation research project, not a playable port yet.** The latest user instruction makes a working Windows x64 Rust game the immediate priority. Linux, Android and multiplayer follow that result; the original Linux-first order is superseded. The requested standalone game, launcher/settings, dedicated renderer, campaign, replay, audio, saves and full multiplayer are not replaced by a compile check or a working menu.
 
 The full-game objective remains. Translation, native Windows services and actual world-resource/rendering integration now run in parallel toward one real Free Skate area. A successful Windows acceptance requires original startup to reach a usable game window, functioning input, and actual playable gameplay. Independent asset previews and bounded startup probes do not satisfy that acceptance.
 
 The final execution path must contain compiled native Rust game code and platform adapters. No Xenia/ReXGlue runtime, carried-forward C++ game, general PowerPC interpreter/JIT, Wine, Proton or streaming is acceptable. Development comparisons are separate from this invariant and must not become player dependencies.
 
 ## Implemented and checked
+
+The newest original-entry run, v23, executes **3,976,775 parent statements** across a selection of **3,770 AOT ranges**. Original hardware setup now completes the actual native Windows volume-capacity, display, default audio-endpoint and UI-language queries. It reaches `NetDll_XNetGetTitleXnAddr` at `82C80360`; that query is the next native-service boundary. No original game window, frame or gameplay has been reached. Evidence: `private/analysis/natural-entry-unified-v23/execution.json` and its frozen precompile/build-input manifests.
+
+The last broad check was 601 workspace tests and the 848-case CPU regression, before the subsequent packed-word-store and audio/language changes. Those changes received one compiled packed-store test and seven focused native/runtime tests respectively. Broad checks are not repeated for every startup step. The original-entry builder now reuses a stable incremental build directory while binding each actual compiler input to its immutable probe snapshot before and after compilation. Evidence: `private/evidence/windows-float-integer-20261025-v1-tested-sources.json`, `windows-packed-stw-20261025-v1-focused-sources.json`, `windows-system-telemetry-20261025-v1-focused-sources.json`, and `private/analysis/natural-entry-unified-v23/build-input-binding.json`.
+
+The following consolidated and historical records retain their own source compositions:
 
 The consolidated verification record is `private/evidence/windows-native-network-renderer-20261025-v4.json`: **18,841 frozen entries** checked across accepted startup through v15, both REA translation batches, the exact new compiler regression, and separate renderer packages. All 118 current Rust source and build-input identities match the 584-test snapshot. Later v18 has a separate source/executable and actual execution-boundary check; its complete changed-state acceptance remains pending. These records preserve distinct source compositions and do not establish a game frame.
 

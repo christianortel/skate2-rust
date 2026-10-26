@@ -4,8 +4,9 @@
 //! accepted polls. A changed mask publishes storage ID11, without an initial
 //! event. This is logical-volume membership only, not physical/media presence.
 //! No sign-in, Guide UI, Live, friends or other platform events are invented.
-//! Original whole consumer823BFD68 proves its storage parameter is dead: only
-//! the ID is written on that exact route. Its parameter remains unspecified.
+//! Whole consumers823BFD68 and828DD560 prove storage11's parameter is dead on
+//! their exact routes: only the ID is written and the parameter is unspecified.
+//! The manager's other IDs9/10 have live parameters and no publisher here.
 //! Raw image SHA256 de86d0d44ba52271f884d8c17557332757f3589431e7b9c330dd7bfd9c1f8e11.
 use crate::{NativeKernel, ServiceOutput};
 use native_platform::volumes::{LogicalDrives, query_logical_drives};
@@ -193,6 +194,7 @@ fn poll_context(machine: &Machine, target: u32) -> Result<Poll, Fault> {
         0x82c6_1da4 => (0x480a_62c9, 10, false),
         0x82c6_1de4 => (0x480a_6289, 14, false),
         0x823b_fe34 => (0x4894_8239, STORAGE, true),
+        0x828d_d8b4 => (0x4842_a7b9, 0, true),
         _ => return Err(unavailable(target)),
     };
     if target != POLL {
@@ -202,7 +204,12 @@ fn poll_context(machine: &Machine, target: u32) -> Result<Poll, Fault> {
     let stack = word(machine, 1, target)?;
     let id_output = word(machine, 5, target)?;
     let parameter_output = word(machine, 6, target)?;
-    let (id_offset, param_offset) = if dead { (0x50, 0x54) } else { (0x54, 0x50) };
+    // Output layout and storage-parameter consumption are independent source
+    // facts. The manager ignores storage11 but still uses the standard layout.
+    let (id_offset, param_offset) = match pc {
+        0x823b_fe34 => (0x50, 0x54),
+        _ => (0x54, 0x50),
+    };
     if word(machine, 4, target)? != filter
         || stack.checked_add(id_offset) != Some(id_output)
         || stack.checked_add(param_offset) != Some(parameter_output)
@@ -608,6 +615,68 @@ mod tests {
         Ok(LogicalDrives {
             assigned_letters: mask,
         })
+    }
+
+    #[test]
+    fn manager_unfiltered_poll_uses_standard_outputs_with_dead_storage_parameter() {
+        let (mut m, _) = system_fixture();
+        system_create_context(&mut m);
+        let mut hub = NativeNotifications::bind().unwrap();
+        let (handle, _) = hub
+            .service_with_query(&mut m, 650, CREATE, || observation(4))
+            .unwrap();
+        m.memory
+            .map(
+                GuestAddr(0x828d_d8b4),
+                0x4842_a7b9u32.to_be_bytes().to_vec(),
+            )
+            .unwrap();
+        m.last_pc = Some(0x828d_d8b4);
+        m.ctx.lr = 0x828d_d8b8;
+        m.ctx.gpr[3..7].copy_from_slice(&[
+            u64::from(handle),
+            0,
+            u64::from(STACK + 0x54),
+            u64::from(STACK + 0x50),
+        ]);
+        let before = m.memory.read::<256>(GuestAddr(STACK), 1).unwrap();
+        let (returned, empty) = hub
+            .service_with_query(&mut m, 651, POLL, || observation(4))
+            .unwrap();
+        assert_eq!(returned, 0);
+        assert_eq!(m.memory.read::<256>(GuestAddr(STACK), 1).unwrap(), before);
+        assert!(matches!(
+            empty,
+            NativeNotificationReceipt::Polled {
+                match_id: 0,
+                returned_id: None,
+                id_output_bytes: 0,
+                parameter_output_bytes: 0,
+                ..
+            }
+        ));
+        let (returned, delivered) = hub
+            .service_with_query(&mut m, 651, POLL, || observation(12))
+            .unwrap();
+        assert_eq!(returned, 1);
+        let after = m.memory.read::<256>(GuestAddr(STACK), 1).unwrap();
+        assert_eq!(&after[..0x54], &before[..0x54]);
+        assert_eq!(&after[0x58..], &before[0x58..]);
+        assert_eq!(m.memory.load_u32(GuestAddr(STACK + 0x54)).unwrap(), 11);
+        assert!(matches!(delivered, NativeNotificationReceipt::Polled {
+            match_id:0, returned_id:Some(11), id_output_address, parameter_output_address,
+            id_output_bytes:4, parameter_output_bytes:0, ..
+        } if id_output_address==STACK+0x54 && parameter_output_address==STACK+0x50));
+        let state = hub.snapshot();
+        m.ctx.gpr[5..7].copy_from_slice(&[u64::from(STACK + 0x50), u64::from(STACK + 0x54)]);
+        assert!(
+            hub.service_with_query(&mut m, 651, POLL, || panic!(
+                "swapped manager outputs queried OS"
+            ))
+            .is_err()
+        );
+        assert_eq!(hub.snapshot(), state);
+        assert_eq!(m.memory.read::<256>(GuestAddr(STACK), 1).unwrap(), after);
     }
 
     #[test]

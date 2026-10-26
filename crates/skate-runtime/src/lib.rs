@@ -17,12 +17,14 @@ mod notifications;
 mod performance_frequency;
 mod semaphore_wait;
 mod synchronization;
+mod system_telemetry;
 mod thread_objects;
 mod thread_runtime;
 mod time;
 mod timebase;
 mod timer;
 mod timer_wait;
+mod title_address;
 mod title_users;
 mod tls;
 pub mod video;
@@ -56,6 +58,10 @@ use skate_import::{
     xex_image::extract_image,
 };
 use std::collections::BTreeMap;
+pub use system_telemetry::{
+    NativeSystemTelemetrySnapshot, SystemTelemetryKind, SystemTelemetryObservation,
+    SystemTelemetryQuery, SystemTelemetryReceipt, SystemTelemetrySource,
+};
 pub use thread_objects::{ChildThreadObjectSnapshot, ThreadObjectsSnapshot, ThreadTransition};
 pub use thread_runtime::{
     ChildThreadLayout, ChildThreadSnapshot, CommittedThreadSpawn, PreparedThreadSpawn,
@@ -64,6 +70,9 @@ pub use thread_runtime::{
 pub use timebase::{SKATE2_TIMEBASE_HZ, TimebaseRead, TimebaseSnapshot};
 pub use timer::{TimerArmReceipt, TimerWaitPoll};
 pub use timer_wait::TimerWaitRequest;
+pub use title_address::{
+    NativeTitleAddressSnapshot, TitleAddressObservation, TitleAddressQuery, TitleAddressReceipt,
+};
 pub use title_users::{NativePcProfileKey, NativeTitleUserReceipt, NativeTitleUsersSnapshot};
 pub use virtual_memory::PhysicalAllocationSnapshot;
 
@@ -113,6 +122,12 @@ pub struct ServiceCall {
 #[derive(Debug, Serialize)]
 #[serde(tag = "kind")]
 pub enum ServiceOutput {
+    NativeTitleAddress {
+        receipt: TitleAddressReceipt,
+    },
+    NativeSystemTelemetry {
+        receipt: SystemTelemetryReceipt,
+    },
     NativeContentDevice {
         receipt: ContentDeviceReceipt,
     },
@@ -173,6 +188,8 @@ pub struct NativeKernel {
     named_objects: named_objects::NativeNamedObjects,
     content_files: content_files::NativeContentFiles,
     content_device: Option<content_device::NativeContentDevice>,
+    system_telemetry: Option<system_telemetry::NativeSystemTelemetry>,
+    title_address: Option<title_address::NativeTitleAddress>,
     timebase: timebase::NativeTimebase,
     delays: delay_wait::NativeDelays,
     thread_objects: thread_objects::NativeThreadObjects,
@@ -343,6 +360,8 @@ impl BootState {
             named_objects: named_objects::NativeNamedObjects::new(layout.initial_thread),
             content_files: content_files::NativeContentFiles::default(),
             content_device: None,
+            system_telemetry: None,
+            title_address: None,
             timebase: timebase::NativeTimebase::default(),
             delays: delay_wait::NativeDelays::default(),
             thread_objects: thread_objects::NativeThreadObjects::new(
@@ -1171,6 +1190,8 @@ mod tests {
             named_objects: named_objects::NativeNamedObjects::new(0x4000),
             content_files: content_files::NativeContentFiles::default(),
             content_device: None,
+            system_telemetry: None,
+            title_address: None,
             timebase: timebase::NativeTimebase::default(),
             delays: delay_wait::NativeDelays::default(),
             thread_objects: thread_objects::NativeThreadObjects::new(0x4000, 0x9000),

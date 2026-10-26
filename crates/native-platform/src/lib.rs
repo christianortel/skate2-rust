@@ -6,6 +6,8 @@ use std::{fs::File, io};
 pub mod capacity;
 pub mod display;
 pub mod network;
+pub mod network_adapter;
+pub mod system_telemetry;
 pub mod thread;
 pub mod volumes;
 

@@ -108,6 +108,20 @@ pub(super) struct NativeThreadRuntime {
 }
 
 impl NativeThreadRuntime {
+    pub(super) fn stack_contains(&self, thread: u32, pcr: u32, stack: u32, bytes: usize) -> bool {
+        self.children.iter().any(|child| {
+            child.layout.thread == thread
+                && child.layout.processor_control == pcr
+                && child.exit_code.is_none()
+                && stack >= child.layout.stack_base
+                && u64::from(stack)
+                    .checked_add(bytes as u64)
+                    .is_some_and(|end| {
+                        end <= u64::from(child.layout.stack_base)
+                            + u64::from(child.layout.stack_size)
+                    })
+        })
+    }
     pub(super) fn has_children(&self) -> bool {
         !self.children.is_empty()
     }
@@ -123,6 +137,34 @@ impl NativeThreadRuntime {
 }
 
 impl NativeKernel {
+    /// A frame in the current registered native title thread's owned stack.
+    /// Source callers provide their exact frame size; this does not create or
+    /// migrate a thread or infer ownership merely from mapped RAM.
+    pub(super) fn validate_owned_title_frame(
+        &self,
+        machine: &Machine,
+        caller: u32,
+        stack: u32,
+        bytes: usize,
+        target: u32,
+    ) -> Result<(), Fault> {
+        let pcr = u32::try_from(machine.ctx.gpr[13]).map_err(|_| unavailable(target))?;
+        let owned = if self.thread_objects.is_initial_thread(caller) {
+            self.virtual_memory.initial_stack_contains(stack, bytes)
+        } else {
+            self.thread_runtime
+                .stack_contains(caller, pcr, stack, bytes)
+        };
+        if !owned || !stack.is_multiple_of(16) {
+            return Err(unavailable(target));
+        }
+        machine.memory.validate_range(GuestAddr(stack), bytes, 16)?;
+        if u64::from(machine.memory.load_u32(GuestAddr(stack))?) != u64::from(stack) + bytes as u64
+        {
+            return Err(unavailable(target));
+        }
+        Ok(())
+    }
     /// Intercept only lifecycle imports whose ABI is independently verified.
     /// Returning None delegates every other service to the existing kernel.
     pub fn thread_service_request(

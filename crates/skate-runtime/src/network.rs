@@ -190,6 +190,28 @@ fn caller(machine: &Machine, target: u32, allowed: &[(u32, u32)]) -> Result<(), 
 }
 
 impl NativeLaunchNetwork {
+    #[cfg(all(test, windows))]
+    pub(super) fn lan_policy_fixture() -> Self {
+        // Synthetic source-policy fixture with four genuinely owned Windows
+        // startup references. Existing route tests cover their original callers.
+        let mut provider = Self::bind().unwrap();
+        for (route, requested_version) in [
+            (NetworkStartupRoute::XnetStartup, 0x0202),
+            (NetworkStartupRoute::XnetStartup, 0x0202),
+            (NetworkStartupRoute::SocketWsa22, 0x0202),
+            (NetworkStartupRoute::ConfigWsa20, 0x0002),
+        ] {
+            provider.leases.push(OwnedStartup {
+                route,
+                requested_version,
+                native: WinsockLease::startup(requested_version).unwrap(),
+            });
+        }
+        provider.config = Some(CONFIG);
+        provider.xnet_startups = 2;
+        provider.wsa_startups = 2;
+        provider
+    }
     pub(super) fn bind() -> io::Result<Self> {
         if !cfg!(windows) {
             return Err(io::Error::new(
