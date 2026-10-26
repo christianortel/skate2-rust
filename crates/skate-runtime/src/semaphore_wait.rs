@@ -1,8 +1,9 @@
-//! Retained infinite semaphore waits under an exclusive native process lease.
+//! Retained semaphore waits under an exclusive native process lease.
 //! The frontend releases RAM while parked and rechecks the ticket after every
 //! notification; a successful release owns the permit before the waiter wakes.
 use crate::{NativeKernel, ServiceCall, ServiceOutput};
 use ppc_runtime::{Fault, Machine};
+use std::time::Instant;
 
 pub struct SemaphoreWaitRequest {
     retained: crate::named_objects::RetainedSemaphoreWait,
@@ -10,6 +11,14 @@ pub struct SemaphoreWaitRequest {
     target: u32,
     caller: u32,
     arguments: [u32; 4],
+}
+
+impl SemaphoreWaitRequest {
+    /// Wake the native frontend at this real monotonic deadline, then reacquire
+    /// the process lease and poll. A deadline wake never grants a permit.
+    pub fn deadline(&self) -> Option<Instant> {
+        self.retained.deadline()
+    }
 }
 
 impl NativeKernel {
@@ -91,16 +100,18 @@ impl NativeKernel {
         {
             return Err(unavailable());
         }
-        if !self
-            .named_objects
-            .poll_semaphore_wait(machine, &request.retained, request.target)?
-        {
+        let Some(status) = self.named_objects.poll_semaphore_wait_status(
+            machine,
+            &request.retained,
+            request.target,
+        )?
+        else {
             return Ok(false);
-        }
-        machine.ctx.gpr[3] = 0;
+        };
+        machine.ctx.gpr[3] = u64::from(status);
         machine.mark_gprs_known(1 << 3);
         let call = &mut self.calls[request.call_index];
-        call.result = Some(0);
+        call.result = Some(u64::from(status));
         call.completed = true;
         Ok(true)
     }
@@ -118,8 +129,12 @@ impl NativeKernel {
             .wait_notification_generation
             .checked_add(1)
             .ok_or_else(unavailable)?;
-        for value in &machine.ctx.gpr[3..6] {
-            if *value != u64::from(*value as u32) && *value != *value as u32 as i32 as i64 as u64 {
+        // The console release count is the signed word in r4. Original callers
+        // can leave unrelated upper bits after full-width arithmetic; only the
+        // handle and optional output pointer need canonical address extension.
+        for register in [3, 5] {
+            let value = machine.ctx.gpr[register];
+            if value != u64::from(value as u32) && value != value as u32 as i32 as i64 as u64 {
                 return Err(unavailable());
             }
         }
@@ -182,6 +197,270 @@ mod tests {
         (m, k, handle)
     }
 
+    fn finite_request(
+        machine: &mut Machine,
+        kernel: &mut NativeKernel,
+        handle: u32,
+        interval: i64,
+    ) -> SemaphoreWaitRequest {
+        machine
+            .memory
+            .store_u64(GuestAddr(OUT + 8), interval as u64)
+            .unwrap();
+        machine.ctx.gpr[3..7].copy_from_slice(&[u64::from(handle), 1, 0, u64::from(OUT + 8)]);
+        machine.mark_gprs_known(0b1111 << 3);
+        kernel.begin_semaphore_wait(machine, WAIT).unwrap().unwrap()
+    }
+
+    fn expire(request: &SemaphoreWaitRequest) {
+        let deadline = request.deadline().unwrap();
+        std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+        assert!(Instant::now() >= deadline);
+    }
+
+    #[test]
+    fn finite_zero_timeout_never_invents_a_permit_and_available_count_wins() {
+        for count in [0, 1] {
+            let (mut m, mut k, handle) = fixture(count);
+            let request = finite_request(&mut m, &mut k, handle, 0);
+            assert!(request.deadline().unwrap() <= Instant::now());
+            assert!(k.poll_semaphore_wait(&mut m, &request).unwrap());
+            let status = if count == 0 { 0x102 } else { 0 };
+            assert_eq!(m.ctx.gpr[3], status);
+            assert!(m.gpr_known(3));
+            let call = k.calls.last().unwrap();
+            assert!(call.completed);
+            assert_eq!(call.result, Some(status));
+            assert!(call.outputs.is_empty());
+            let snapshot = k.named_objects.snapshot();
+            assert!(snapshot.pending_semaphore_waits.is_empty());
+            assert_eq!(
+                snapshot.objects[0].state,
+                ObjectState::Semaphore {
+                    count: 0,
+                    maximum: 3
+                }
+            );
+            assert_eq!(
+                snapshot.transitions.last().unwrap().operation,
+                if count == 0 {
+                    "semaphore_wait_timeout"
+                } else {
+                    "semaphore_wait_acquire"
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn finite_release_after_deadline_before_poll_keeps_the_later_permit_available() {
+        for next_infinite_wait in [false, true] {
+            let (mut m, mut k, handle) = fixture(0);
+            let timed = finite_request(&mut m, &mut k, handle, -100_000); // 10 ms.
+            let timed_call = k.calls.len() - 1;
+            let infinite = next_infinite_wait.then(|| {
+                m.ctx.gpr[3..7].copy_from_slice(&[u64::from(handle), 1, 0, 0]);
+                k.begin_semaphore_wait(&m, WAIT).unwrap().unwrap()
+            });
+            expire(&timed);
+            // No waiter poll occurs before this release. The registry must
+            // independently exclude expired tickets from permit assignment.
+            m.ctx.gpr[3..6].copy_from_slice(&[u64::from(handle), 1, 0]);
+            k.call(&mut m, RELEASE).unwrap();
+            let ServiceOutput::SemaphoreReleased { receipt } = &k.calls.last().unwrap().outputs[0]
+            else {
+                panic!("release receipt")
+            };
+            assert_eq!(
+                receipt.granted_wait_ids.len(),
+                usize::from(next_infinite_wait)
+            );
+            assert_eq!(receipt.resulting_count, u32::from(!next_infinite_wait));
+            assert!(k.poll_semaphore_wait(&mut m, &timed).unwrap());
+            assert_eq!(m.ctx.gpr[3], 0x102);
+            assert_eq!(k.calls[timed_call].result, Some(0x102));
+            if let Some(infinite) = infinite {
+                assert!(infinite.deadline().is_none());
+                assert!(k.poll_semaphore_wait(&mut m, &infinite).unwrap());
+                assert_eq!(m.ctx.gpr[3], 0);
+            }
+            assert_eq!(
+                k.named_objects.snapshot().objects[0].state,
+                ObjectState::Semaphore {
+                    count: u32::from(!next_infinite_wait),
+                    maximum: 3
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn finite_release_before_deadline_remains_owned_when_poll_occurs_after_expiry() {
+        let (mut m, mut k, handle) = fixture(0);
+        let request = finite_request(&mut m, &mut k, handle, -2_500_000); // 250 ms.
+        let call_index = k.calls.len() - 1;
+        m.ctx.gpr[3..6].copy_from_slice(&[u64::from(handle), 1, 0]);
+        k.call(&mut m, RELEASE).unwrap();
+        let ServiceOutput::SemaphoreReleased { receipt } = &k.calls.last().unwrap().outputs[0]
+        else {
+            panic!("release receipt")
+        };
+        assert_eq!(receipt.granted_wait_ids.len(), 1);
+        // The granted ticket retains its object after the only handle closes.
+        m.ctx.gpr[3] = u64::from(handle);
+        k.call(&mut m, CLOSE).unwrap();
+        assert!(k.named_objects.snapshot().handles.is_empty());
+        assert_eq!(k.named_objects.snapshot().objects.len(), 1);
+        expire(&request);
+        assert!(k.poll_semaphore_wait(&mut m, &request).unwrap());
+        assert_eq!(m.ctx.gpr[3], 0);
+        assert_eq!(k.calls[call_index].result, Some(0));
+        assert!(k.named_objects.snapshot().objects.is_empty());
+        assert!(
+            k.named_objects
+                .snapshot()
+                .transitions
+                .last()
+                .unwrap()
+                .destroyed
+        );
+    }
+
+    #[test]
+    fn finite_timeout_retires_the_last_closed_handle_reference_without_success() {
+        let (mut m, mut k, handle) = fixture(0);
+        let request = finite_request(&mut m, &mut k, handle, -100_000);
+        let call_index = k.calls.len() - 1;
+        m.ctx.gpr[3] = u64::from(handle);
+        k.call(&mut m, CLOSE).unwrap();
+        assert!(k.named_objects.snapshot().handles.is_empty());
+        assert_eq!(k.named_objects.snapshot().objects.len(), 1);
+        expire(&request);
+        assert!(k.poll_semaphore_wait(&mut m, &request).unwrap());
+        assert_eq!(m.ctx.gpr[3], 0x102);
+        assert!(m.gpr_known(3));
+        assert_eq!(k.calls[call_index].result, Some(0x102));
+        let snapshot = k.named_objects.snapshot();
+        assert!(snapshot.objects.is_empty() && snapshot.pending_semaphore_waits.is_empty());
+        let transition = snapshot.transitions.last().unwrap();
+        assert_eq!(transition.operation, "semaphore_wait_timeout");
+        assert!(transition.destroyed);
+    }
+
+    #[test]
+    fn finite_invalid_controls_timeout_ranges_clock_and_unknown_inputs_are_transactional() {
+        for case in 0..12 {
+            let (mut m, mut k, handle) = fixture(1);
+            m.memory
+                .store_u64(GuestAddr(OUT + 8), (-10_000_000_i64) as u64)
+                .unwrap();
+            m.ctx.gpr[3..7].copy_from_slice(&[u64::from(handle), 1, 0, u64::from(OUT + 8)]);
+            match case {
+                0 => m.memory.store_u64(GuestAddr(OUT + 8), 1).unwrap(),
+                1 => m
+                    .memory
+                    .store_u64(GuestAddr(OUT + 8), i64::MIN as u64)
+                    .unwrap(),
+                2 => m.ctx.gpr[6] = u64::from(OUT + 9),
+                3 => m.ctx.gpr[6] = 0x8000,
+                4 => m.ctx.gpr[6] |= 1_u64 << 40,
+                5 => m.ctx.gpr[4] = 0,
+                6 => m.ctx.gpr[5] = 1,
+                7 => m.invalidate_gpr(6, 0x1234),
+                8 => m.invalidate_gpr(4, 0x1234),
+                9 => m.invalidate_gpr(5, 0x1234),
+                10 => m.invalidate_gpr(13, 0x1234),
+                _ => m.exclusive_single_thread = false,
+            }
+            let snapshot = k.named_objects.snapshot();
+            let registers = m.ctx.gpr;
+            let known: [Option<u32>; 32] = std::array::from_fn(|i| m.gpr_unknown_origin(i));
+            let bytes = m.memory.read::<16>(GuestAddr(OUT), 8).unwrap();
+            assert!(k.begin_semaphore_wait(&m, WAIT).is_err());
+            assert_eq!(k.named_objects.snapshot(), snapshot);
+            assert_eq!(m.ctx.gpr, registers);
+            assert_eq!(
+                std::array::from_fn::<_, 32, _>(|i| m.gpr_unknown_origin(i)),
+                known
+            );
+            assert_eq!(m.memory.read::<16>(GuestAddr(OUT), 8).unwrap(), bytes);
+            let call = k.calls.last().unwrap();
+            assert!(!call.completed && call.result.is_none() && call.outputs.is_empty());
+        }
+    }
+
+    #[test]
+    fn finite_pending_and_tampered_audit_do_not_publish_or_retire_a_ticket() {
+        let (mut m, mut k, handle) = fixture(0);
+        let request = finite_request(&mut m, &mut k, handle, -10_000_000);
+        let deadline = request.deadline();
+        let call_index = k.calls.len() - 1;
+        // The checked timeout is copied; future guest edits cannot rearm it.
+        m.memory.store_u64(GuestAddr(OUT + 8), 0).unwrap();
+        let snapshot = k.named_objects.snapshot();
+        let registers = m.ctx.gpr;
+        assert!(!k.poll_semaphore_wait(&mut m, &request).unwrap());
+        assert_eq!(request.deadline(), deadline);
+        assert_eq!(k.named_objects.snapshot(), snapshot);
+        assert_eq!(m.ctx.gpr, registers);
+        assert!(!k.calls[call_index].completed);
+        k.calls[call_index].arguments[3] = Some(0);
+        assert!(k.poll_semaphore_wait(&mut m, &request).is_err());
+        assert_eq!(k.named_objects.snapshot(), snapshot);
+        assert_eq!(m.ctx.gpr, registers);
+    }
+
+    #[test]
+    fn finite_native_frontend_deadline_wakes_without_a_notification_or_fake_permit() {
+        use ppc_runtime::process::ProcessCoordinator;
+        let (mut m, k, handle) = fixture(0);
+        m.memory
+            .store_u64(GuestAddr(OUT + 8), (-200_000_i64) as u64)
+            .unwrap();
+        m.ctx.gpr[3..7].copy_from_slice(&[u64::from(handle), 1, 0, u64::from(OUT + 8)]);
+        let process = ProcessCoordinator::new(std::mem::take(&mut m.memory), k);
+        process
+            .lease(&mut m)
+            .unwrap()
+            .run(|m, s| {
+                let request = s.kernel_mut()?.begin_semaphore_wait(m, WAIT)?.unwrap();
+                let deadline = request.deadline().unwrap();
+                loop {
+                    let observed = process.notification()?;
+                    if s.kernel_mut()?.poll_semaphore_wait(m, &request)? {
+                        break;
+                    }
+                    s.with_released(m, || {
+                        process.wait_for_notification_until(observed, deadline)
+                    })?;
+                }
+                assert!(Instant::now() >= deadline);
+                assert!(m.exclusive_single_thread);
+                assert_eq!(m.ctx.gpr[3], 0x102);
+                assert_eq!(s.kernel_mut()?.wait_notification_generation(), 0);
+                assert_eq!(m.memory.load_u32(GuestAddr(OUT + 4))?, 0xa5a5_a5a5);
+                Ok(())
+            })
+            .unwrap();
+        process.stop(Fault::NativeProcessUnavailable);
+        let (_, kernel) = process.take_stopped_state().unwrap();
+        assert!(
+            kernel
+                .named_objects
+                .snapshot()
+                .pending_semaphore_waits
+                .is_empty()
+        );
+        assert_eq!(kernel.calls.last().unwrap().result, Some(0x102));
+        assert_eq!(
+            kernel.named_objects.snapshot().objects[0].state,
+            ObjectState::Semaphore {
+                count: 0,
+                maximum: 3
+            }
+        );
+    }
+
     #[test]
     fn pending_wait_preserves_provenance_and_commits_only_its_own_permit() {
         let (mut m, mut k, handle) = fixture(0);
@@ -237,6 +516,51 @@ mod tests {
         let before = k.named_objects.snapshot();
         assert!(k.poll_semaphore_wait(&mut m, &request).is_err());
         assert_eq!(k.named_objects.snapshot(), before);
+    }
+
+    #[test]
+    fn release_count_uses_its_console_word_and_preserves_real_permit_handoff() {
+        for count_register in [1, 0xffff_ffff_0000_0001, 0x1234_5678_0000_0001] {
+            let (mut m, mut k, handle) = fixture(0);
+            let request = k.begin_semaphore_wait(&m, WAIT).unwrap().unwrap();
+            m.ctx.gpr[3..6].copy_from_slice(&[
+                u64::from(handle),
+                count_register,
+                u64::from(OUT + 4),
+            ]);
+            k.call(&mut m, RELEASE).unwrap();
+            assert_eq!(m.ctx.gpr[3], 0);
+            assert_eq!(m.memory.load_u32(GuestAddr(OUT + 4)).unwrap(), 0);
+            let call = k.calls.last().unwrap();
+            assert!(call.completed);
+            assert_eq!(call.arguments[1], Some(1));
+            let ServiceOutput::SemaphoreReleased { receipt } = &call.outputs[0] else {
+                panic!("release receipt")
+            };
+            assert_eq!((receipt.released, receipt.resulting_count), (1, 0));
+            assert_eq!(receipt.granted_wait_ids.len(), 1);
+            assert!(k.poll_semaphore_wait(&mut m, &request).unwrap());
+            assert_eq!(m.ctx.gpr[3], 0);
+        }
+
+        for (register, value) in [
+            (4, 0xffff_ffff_0000_0000),
+            (4, 0x0000_0000_8000_0001),
+            (3, 0x1234_5678_4000_0004),
+            (5, 0x1234_5678_0000_3004),
+        ] {
+            let (mut m, mut k, handle) = fixture(0);
+            let _request = k.begin_semaphore_wait(&m, WAIT).unwrap().unwrap();
+            m.ctx.gpr[3..6].copy_from_slice(&[u64::from(handle), 1, u64::from(OUT + 4)]);
+            m.ctx.gpr[register] = value;
+            let before = k.named_objects.snapshot();
+            let generation = k.wait_notification_generation();
+            assert!(k.call(&mut m, RELEASE).is_err());
+            assert_eq!(k.named_objects.snapshot(), before);
+            assert_eq!(k.wait_notification_generation(), generation);
+            assert_eq!(m.memory.load_u32(GuestAddr(OUT + 4)).unwrap(), 0xa5a5_a5a5);
+            assert!(!k.calls.last().unwrap().completed);
+        }
     }
 
     #[test]
@@ -322,15 +646,22 @@ mod tests {
 
     #[test]
     fn registered_child_releases_process_lease_and_observes_pre_wait_permit() {
-        registered_child_wait(true);
+        registered_child_wait(true, 1, None);
     }
 
     #[test]
     fn registered_child_ignores_unrelated_notification_and_stops_without_success() {
-        registered_child_wait(false);
+        registered_child_wait(false, 1, None);
     }
 
-    fn registered_child_wait(release_permit: bool) {
+    #[test]
+    fn registered_child_quantum_policies_wake_a_finite_wait_with_its_real_permit() {
+        for quantum in [1, 64] {
+            registered_child_wait(true, quantum, Some(-50_000_000));
+        }
+    }
+
+    fn registered_child_wait(release_permit: bool, quantum: usize, interval: Option<i64>) {
         use crate::ThreadServiceRequest;
         use crate::host_thread::{HostThread, HostThreadExit};
         use ppc_runtime::process::ProcessCoordinator;
@@ -352,6 +683,12 @@ mod tests {
                 (GuestAddr(0x82c8bae0), vec![0; 4]),
             ])
             .unwrap();
+        if let Some(interval) = interval {
+            parent
+                .memory
+                .store_u64(GuestAddr(SHARED + 8), interval as u64)
+                .unwrap();
+        }
         for (target, ordinal) in [(THREAD_CREATE, 13), (THREAD_RESUME, 245), (THREAD_EXIT, 25)] {
             kernel
                 .imports
@@ -379,6 +716,7 @@ mod tests {
         let (finished, done) = mpsc::sync_channel(1);
         let stop = Fault::UntranslatedCode(0x1234);
         let result = process.lease(&mut parent).unwrap().run(|m, s| {
+            s.set_quantum(quantum)?;
             m.ctx.gpr[3..10].copy_from_slice(&[
                 u64::from(OUT + 4),
                 0,
@@ -400,8 +738,22 @@ mod tests {
                 HostThread::spawn_suspended("registered-semaphore-waiter".into(), move || {
                     let mut child = layout.make_machine();
                     let result = child_process.lease(&mut child)?.run(|m, s| {
-                        m.ctx.gpr[3..7].copy_from_slice(&[u64::from(handle), 1, 0, 0]);
+                        s.set_quantum(quantum)?;
+                        for pc in 0..quantum {
+                            s.checkpoint(m, pc as u32)?;
+                        }
+                        m.ctx.gpr[3..7].copy_from_slice(&[
+                            u64::from(handle),
+                            1,
+                            0,
+                            if interval.is_some() {
+                                u64::from(SHARED + 8)
+                            } else {
+                                0
+                            },
+                        ]);
                         let request = s.kernel_mut()?.begin_semaphore_wait(m, WAIT)?.unwrap();
+                        assert_eq!(request.deadline().is_some(), interval.is_some());
                         let mut first = true;
                         loop {
                             let observation = child_process.notification()?;
@@ -424,9 +776,14 @@ mod tests {
                                 }
                                 // Parent notification intentionally precedes the first
                                 // host wait. The observed revision prevents lost wakes.
-                                child_process.wait_for_notification(observation)
+                                match request.deadline() {
+                                    Some(deadline) => child_process
+                                        .wait_for_notification_until(observation, deadline),
+                                    None => child_process.wait_for_notification(observation),
+                                }
                             })?;
                         }
+                        assert_eq!(m.ctx.gpr[3], 0);
                         assert_eq!(m.memory.load_u32(GuestAddr(SHARED))?, 0x12345678);
                         m.memory.store_u32(GuestAddr(SHARED + 4), 73)?;
                         m.ctx.gpr[3] = 77;
@@ -465,6 +822,9 @@ mod tests {
             })?;
             // Getting this lease proves the child has returned the shared RAM.
             m.memory.store_u32(GuestAddr(SHARED), 0x12345678)?;
+            for pc in 0..quantum {
+                s.checkpoint(m, pc as u32)?;
+            }
             let before = s.kernel_mut()?.wait_notification_generation();
             if release_permit {
                 m.ctx.gpr[3..6].copy_from_slice(&[u64::from(handle), 1, 0]);

@@ -7,10 +7,12 @@ mod content_cache;
 mod content_device;
 mod content_files;
 mod counted_strings;
+mod critical_wait;
 mod delay_wait;
 mod event_signal;
 mod event_wait;
 pub mod host_thread;
+mod input;
 mod named_objects;
 mod network;
 mod network_event_wait;
@@ -40,8 +42,13 @@ pub use content_device::{
     ContentDeviceObservation, ContentDeviceQuery, ContentDeviceReceipt, NativeContentDeviceSnapshot,
 };
 pub use content_files::{ContentFileSnapshot, ContentFilesSnapshot};
+pub use critical_wait::{
+    CriticalSectionQueueSnapshot, CriticalSectionReceipt, CriticalSectionStep,
+    CriticalSectionWaitRequest, CriticalSectionsSnapshot,
+};
 pub use delay_wait::{DelayWaitRequest, NativeDelayReceipt};
 pub use event_wait::EventWaitRequest;
+pub use input::{NativeInputKind, NativeInputReceipt};
 pub use named_objects::{EventSignalReceipt, NamedObjectsSnapshot, SemaphoreReleaseReceipt};
 pub use network::{
     LAUNCH_ABI_TARGET, LAUNCH_SDK_REQUEST, LaunchNetworkReceipt, LaunchNetworkSnapshot,
@@ -129,6 +136,12 @@ pub struct ServiceCall {
 #[derive(Debug, Serialize)]
 #[serde(tag = "kind")]
 pub enum ServiceOutput {
+    NativeInput {
+        receipt: NativeInputReceipt,
+    },
+    NativeCriticalSection {
+        receipt: CriticalSectionReceipt,
+    },
     NativeTitleAddress {
         receipt: TitleAddressReceipt,
     },
@@ -207,6 +220,7 @@ pub struct NativeKernel {
     tick_count: Option<tick_count::NativeTickCount>,
     delays: delay_wait::NativeDelays,
     alertable_delays: alertable_delay::NativeAlertableDelays,
+    critical_sections: critical_wait::NativeCriticalSections,
     thread_objects: thread_objects::NativeThreadObjects,
     thread_runtime: thread_runtime::NativeThreadRuntime,
     // The shared process kernel outlives all child operations. Startup leases
@@ -381,6 +395,7 @@ impl BootState {
             tick_count: None,
             delays: delay_wait::NativeDelays::default(),
             alertable_delays: alertable_delay::NativeAlertableDelays::default(),
+            critical_sections: critical_wait::NativeCriticalSections::default(),
             thread_objects: thread_objects::NativeThreadObjects::new(
                 layout.initial_thread,
                 layout.thread_type_identity,
@@ -510,6 +525,8 @@ impl Services for NativeKernel {
             .cloned()
             .ok_or(Fault::ServiceUnavailable { target })?;
         let argument_count = match (library.as_str(), ordinal) {
+            ("xam.xex", 400 | 401) => 3,
+            ("xam.xex", 402) => 6,
             ("xam.xex", 642) => 0,
             ("xboxkrnl.exe", 131) => 0,
             ("xboxkrnl.exe", 90) => 3,
@@ -522,10 +539,11 @@ impl Services for NativeKernel {
             ("xam.xex", 750) => 8,
             ("xam.xex", 606) => 2,
             ("xboxkrnl.exe", 207) => 1,
+            ("xboxkrnl.exe", 293 | 304) => 1,
             ("xboxkrnl.exe", 405) => 2,
             ("xboxkrnl.exe", 407) => 3,
             ("xam.xex", 977) => 1,
-            ("xboxkrnl.exe", 310) => 1,
+            ("xboxkrnl.exe", 309 | 310) => 1,
             ("xboxkrnl.exe", 33 | 246) => 2,
             ("xboxkrnl.exe", 243) => 3,
             ("xboxkrnl.exe", 13) => 7,
@@ -563,6 +581,8 @@ impl Services for NativeKernel {
         // Validate only actual inputs. Volatile registers outside a service's
         // contract may remain unknown without fabricating values in evidence.
         let required = match (library.as_str(), ordinal) {
+            ("xam.xex", 400 | 401) => (0b111 << 3) | (1 << 13) | (1 << 1),
+            ("xam.xex", 402) => (0b11_1111 << 3) | (1 << 13) | (1 << 1),
             ("xam.xex", 642) => 1 << 13,
             ("xboxkrnl.exe", 131) => 1 << 13,
             ("xam.xex", 80) => (0b111 << 3) | (1 << 13) | (1 << 1),
@@ -578,6 +598,7 @@ impl Services for NativeKernel {
             ("xboxkrnl.exe", 33) => 0b11 << 3,
             ("xboxkrnl.exe", 132 | 198 | 302 | 404) => 1 << 3,
             ("xboxkrnl.exe", 299 | 300 | 303) => (1 << 3) | (1 << 4),
+            ("xboxkrnl.exe", 309) => 1 << 3,
             ("xboxkrnl.exe", 204) => 0b1_1111 << 3,
             ("xboxkrnl.exe", 186) => 0b11_1111 << 3,
             ("xboxkrnl.exe", 189) => 0b11 << 3,
@@ -692,6 +713,29 @@ impl Services for NativeKernel {
             None
         } else {
             let word_result = match (library.as_str(), ordinal) {
+                ("xam.xex", 400..=402) => {
+                    self.calls
+                        .last_mut()
+                        .expect("call recorded")
+                        .outputs
+                        .try_reserve(1)
+                        .map_err(|_| Fault::ServiceUnavailable { target })?;
+                    let receipt = input::service(machine, ordinal, target)?;
+                    let status = receipt.native_status;
+                    let allowed = receipt.status_return_allowed;
+                    self.calls
+                        .last_mut()
+                        .expect("call recorded")
+                        .outputs
+                        .push(ServiceOutput::NativeInput { receipt });
+                    // The normal capabilities caller reads an unsourced stack
+                    // subtype after error. Preserve the real error receipt but
+                    // do not complete that original call or modify r3/memory.
+                    if !allowed {
+                        return Err(Fault::ServiceUnavailable { target });
+                    }
+                    Some(status)
+                }
                 ("xam.xex", 977) => {
                     // BootState verifies the supported XEX before constructing
                     // this kernel. The adapter additionally requires one of
@@ -710,6 +754,10 @@ impl Services for NativeKernel {
                     self.notify_thread_name(machine, target)?;
                     None
                 }
+                ("xboxkrnl.exe", 309) => Some(
+                    native_platform::status::nt_status_to_dos_error(arguments[0])
+                        .map_err(|_| Fault::ServiceUnavailable { target })?,
+                ),
                 ("xboxkrnl.exe", 33) => {
                     if !machine.exclusive_single_thread {
                         return Err(Fault::ServiceUnavailable { target });
@@ -854,7 +902,17 @@ impl Services for NativeKernel {
                     target,
                 )?),
                 ("xboxkrnl.exe", 293) => {
-                    synchronization::enter_critical_section(machine, arguments[0], target)?;
+                    if self.has_critical_waiters(arguments[0]) {
+                        self.critical_section_recorded(
+                            machine,
+                            target,
+                            293,
+                            self.calls.len() - 1,
+                            false,
+                        )?;
+                    } else {
+                        synchronization::enter_critical_section(machine, arguments[0], target)?;
+                    }
                     None
                 }
                 ("xboxkrnl.exe", 299) => {
@@ -865,10 +923,16 @@ impl Services for NativeKernel {
                     None
                 }
                 ("xboxkrnl.exe", 302) => {
+                    if self.has_critical_waiters(arguments[0]) {
+                        return Err(Fault::ServiceUnavailable { target });
+                    }
                     synchronization::initialize_critical_section(machine, arguments[0])?;
                     None
                 }
                 ("xboxkrnl.exe", 303) => {
+                    if self.has_critical_waiters(arguments[0]) {
+                        return Err(Fault::ServiceUnavailable { target });
+                    }
                     Some(synchronization::initialize_critical_section_with_spin(
                         machine,
                         arguments[0],
@@ -877,7 +941,17 @@ impl Services for NativeKernel {
                     )?)
                 }
                 ("xboxkrnl.exe", 304) => {
-                    synchronization::leave_critical_section(machine, arguments[0], target)?;
+                    if self.has_critical_waiters(arguments[0]) {
+                        self.critical_section_recorded(
+                            machine,
+                            target,
+                            304,
+                            self.calls.len() - 1,
+                            false,
+                        )?;
+                    } else {
+                        synchronization::leave_critical_section(machine, arguments[0], target)?;
+                    }
                     None
                 }
                 _ => return Err(Fault::ServiceUnavailable { target }),
@@ -898,6 +972,32 @@ impl Services for NativeKernel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_input_unbound_caller_never_completes_or_queries_hardware() {
+        let (mut m, mut kernel) = fixture();
+        m.exclusive_single_thread = true;
+        m.ctx.gpr[13] = 0x8000;
+        m.ctx.gpr[3] = 0;
+        m.ctx.gpr[4] = 1;
+        m.ctx.gpr[5] = 0x1050;
+        m.last_pc = None;
+        for (ordinal, target, count) in [
+            (400, 0x82d0_836c, 3),
+            (401, 0x82d0_837c, 3),
+            (402, 0x82d0_838c, 6),
+        ] {
+            kernel.imports.insert(target, ("xam.xex".into(), ordinal));
+            let before = m.ctx.gpr;
+            assert!(kernel.call(&mut m, target).is_err());
+            assert_eq!(m.ctx.gpr, before);
+            let call = kernel.calls.last().unwrap();
+            assert_eq!(call.arguments.len(), count);
+            assert!(!call.completed);
+            assert_eq!(call.result, None);
+            assert!(call.outputs.is_empty());
+        }
+    }
 
     #[cfg(windows)]
     #[test]
@@ -1217,6 +1317,7 @@ mod tests {
             tick_count: None,
             delays: delay_wait::NativeDelays::default(),
             alertable_delays: alertable_delay::NativeAlertableDelays::default(),
+            critical_sections: critical_wait::NativeCriticalSections::default(),
             thread_objects: thread_objects::NativeThreadObjects::new(0x4000, 0x9000),
             thread_runtime: thread_runtime::NativeThreadRuntime::new(vec![0; 8], 64, 262144),
             calls: Vec::new(),
@@ -1227,6 +1328,88 @@ mod tests {
         };
         (machine, kernel)
     }
+    #[cfg(windows)]
+    #[test]
+    fn native_nt_status_to_dos_error_consumes_only_the_known_status_word() {
+        const TARGET: u32 = 0x2244;
+        for (raw, expected) in [
+            (0_u64, 0_u64),
+            (0xc000_00bb, 50),
+            (0xffff_ffff_c000_00bb, 50),
+            (0x1234_5678_c000_00bb, 50),
+        ] {
+            let (mut machine, mut kernel) = fixture();
+            kernel.imports.insert(TARGET, ("xboxkrnl.exe".into(), 309));
+            machine.ctx.gpr[3] = raw;
+            machine.mark_gprs_known(1 << 3);
+            for register in 4..32 {
+                machine.ctx.gpr[register] = 0x1122_3344_0000_0000 | register as u64;
+                machine.invalidate_gpr(register, 0x9000 + register as u32 * 4);
+            }
+            let registers = machine.ctx.gpr;
+            let memory = machine.memory.read::<128>(GuestAddr(0x1000), 4).unwrap();
+            let control = (
+                machine.ctx.lr,
+                machine.ctx.ctr,
+                machine.ctx.cr,
+                machine.ctx.xer,
+            );
+            kernel.call(&mut machine, TARGET).unwrap();
+            assert_eq!(machine.ctx.gpr[3], expected);
+            assert!(machine.gpr_known(3));
+            assert_eq!(&machine.ctx.gpr[4..], &registers[4..]);
+            for register in 4..32 {
+                assert_eq!(
+                    machine.gpr_unknown_origin(register),
+                    Some(0x9000 + register as u32 * 4)
+                );
+            }
+            assert_eq!(
+                machine.memory.read::<128>(GuestAddr(0x1000), 4).unwrap(),
+                memory
+            );
+            assert_eq!(
+                (
+                    machine.ctx.lr,
+                    machine.ctx.ctr,
+                    machine.ctx.cr,
+                    machine.ctx.xer
+                ),
+                control
+            );
+            let call = kernel.calls.last().unwrap();
+            assert_eq!(call.arguments, [Some(raw as u32)]);
+            assert_eq!(call.result, Some(expected));
+            assert!(call.completed);
+            assert!(call.outputs.is_empty());
+        }
+
+        let (mut machine, mut kernel) = fixture();
+        kernel.imports.insert(TARGET, ("xboxkrnl.exe".into(), 309));
+        machine.ctx.gpr[3] = 0xc000_00bb;
+        machine.invalidate_gpr(3, 0x9876);
+        let registers = machine.ctx.gpr;
+        let memory = machine.memory.read::<128>(GuestAddr(0x1000), 4).unwrap();
+        assert!(matches!(
+            kernel.call(&mut machine, TARGET),
+            Err(Fault::UnknownGpr {
+                register: 3,
+                provenance_pc: 0x9876
+            })
+        ));
+        assert_eq!(machine.ctx.gpr, registers);
+        assert_eq!(
+            machine.memory.read::<128>(GuestAddr(0x1000), 4).unwrap(),
+            memory
+        );
+        assert_eq!(machine.gpr_unknown_origin(3), Some(0x9876));
+        let call = kernel.calls.last().unwrap();
+        assert_eq!(call.arguments, [None]);
+        assert_eq!(call.result, None);
+        assert!(!call.completed);
+        assert!(call.outputs.is_empty());
+    }
+
     #[test]
     fn native_timebase_hook_records_real_reads_without_changing_machine_state() {
         let (mut machine, mut kernel) = fixture();

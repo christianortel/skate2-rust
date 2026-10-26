@@ -2,9 +2,12 @@
 //! This is not a CPU interpreter and does not implement a complete Xenon CPU.
 #![forbid(unsafe_code)]
 
+mod byte_buffer;
+mod native64;
 pub mod process;
 mod scalar_fp;
 pub mod vector_fp;
+pub use native64::ReconstructedBlock64;
 pub use scalar_fp::{
     bounded_fctid, bounded_fdiv, bounded_fmadd, bounded_fmsub, bounded_fmsubs, bounded_fmul,
     bounded_fnmsub,
@@ -78,12 +81,48 @@ struct Region {
 /// Sparse host allocations, independent of guest addresses or host pointer width.
 /// Scalar structure accesses are naturally aligned. Explicit ordinary-RAM
 /// instruction helpers also admit unaligned accesses; no access spans mappings.
-#[derive(Clone, Debug, Default)]
+#[derive(Debug, Default)]
 pub struct GuestMemory {
     regions: Vec<Region>,
+    // Only ProcessServices retains a strong live guard. A copied RAM image must
+    // never acquire the provenance of the actual coordinator-owned allocation.
+    process_lease: Option<std::sync::Weak<ProcessRamLease>>,
+}
+
+#[derive(Debug)]
+struct ProcessRamLease {
+    owner: std::thread::ThreadId,
+    live: std::sync::atomic::AtomicBool,
+}
+
+impl Clone for GuestMemory {
+    fn clone(&self) -> Self {
+        Self {
+            regions: self.regions.clone(),
+            process_lease: None,
+        }
+    }
 }
 
 impl GuestMemory {
+    fn begin_process_lease(&mut self) -> std::sync::Arc<ProcessRamLease> {
+        let guard = std::sync::Arc::new(ProcessRamLease {
+            owner: std::thread::current().id(),
+            live: std::sync::atomic::AtomicBool::new(true),
+        });
+        self.process_lease = Some(std::sync::Arc::downgrade(&guard));
+        guard
+    }
+
+    fn has_current_process_lease(&self) -> bool {
+        self.process_lease
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade)
+            .is_some_and(|guard| {
+                guard.owner == std::thread::current().id()
+                    && guard.live.load(std::sync::atomic::Ordering::Acquire)
+            })
+    }
     /// Immutable regions in insertion order. Evidence writers should sort by
     /// guest address when canonicalizing independently constructed mappings.
     pub fn regions(&self) -> impl Iterator<Item = (GuestAddr, &[u8])> {
@@ -390,6 +429,9 @@ pub struct Machine {
     pub exclusive_single_thread: bool,
     pub native_block_budget: usize,
     pub reconstructed_blocks: Vec<ReconstructedBlock>,
+    /// Full-width receipts for the separately approved doubleword recipes.
+    /// Existing word32 receipts and serialized values retain their old shape.
+    pub reconstructed_blocks64: Vec<ReconstructedBlock64>,
     unknown_gprs: [Option<u32>; 32],
 }
 impl Default for Machine {
@@ -404,6 +446,7 @@ impl Default for Machine {
             exclusive_single_thread: false,
             native_block_budget: 100_000,
             reconstructed_blocks: Vec::new(),
+            reconstructed_blocks64: Vec::new(),
             unknown_gprs: [None; 32],
         }
     }

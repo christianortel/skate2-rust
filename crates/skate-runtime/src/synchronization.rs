@@ -71,7 +71,7 @@ pub fn initialize_critical_section_with_spin(
     Ok(0)
 }
 
-fn section(machine: &Machine, address: u32, target: u32) -> Result<[u8; 28], Fault> {
+pub(crate) fn section(machine: &Machine, address: u32, target: u32) -> Result<[u8; 28], Fault> {
     let bytes: [u8; 28] = machine.memory.read(GuestAddr(address), 4)?;
     if bytes[0] != 1 || bytes[4..8] != [0; 4] {
         return Err(unavailable(target));
@@ -79,7 +79,7 @@ fn section(machine: &Machine, address: u32, target: u32) -> Result<[u8; 28], Fau
     Ok(bytes)
 }
 
-fn word(bytes: &[u8; 28], offset: usize) -> u32 {
+pub(crate) fn word(bytes: &[u8; 28], offset: usize) -> u32 {
     u32::from_be_bytes(bytes[offset..offset + 4].try_into().expect("fixed field"))
 }
 

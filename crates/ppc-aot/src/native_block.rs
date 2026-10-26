@@ -33,6 +33,7 @@ pub enum Kind {
     Increment,
     Decrement,
     Exchange,
+    Exchange64,
     Add,
     CompareExchange,
 }
@@ -40,7 +41,7 @@ impl Kind {
     pub fn words(self) -> usize {
         match self {
             Self::Increment | Self::Decrement => WORDS,
-            Self::Exchange => EXCHANGE_WORDS,
+            Self::Exchange | Self::Exchange64 => EXCHANGE_WORDS,
             Self::Add => ADD_WORDS,
             Self::CompareExchange => COMPARE_EXCHANGE_WORDS,
         }
@@ -50,6 +51,7 @@ impl Kind {
             Self::Increment => atomic_increment(words).map(Operation::Increment),
             Self::Decrement => atomic_decrement(words).map(Operation::Decrement),
             Self::Exchange => atomic_exchange(words).map(Operation::Exchange),
+            Self::Exchange64 => atomic_exchange64(words).map(Operation::Exchange64),
             Self::Add => atomic_add(words).map(Operation::Add),
             Self::CompareExchange => atomic_compare_exchange(words).map(Operation::CompareExchange),
         }
@@ -60,6 +62,7 @@ pub enum Operation {
     Increment(AtomicIncrement),
     Decrement(AtomicIncrement),
     Exchange(AtomicExchange),
+    Exchange64(AtomicExchange),
     Add(AtomicAdd),
     CompareExchange(AtomicCompareExchange),
 }
@@ -67,7 +70,7 @@ impl Operation {
     pub fn words(self) -> usize {
         match self {
             Self::Increment(_) | Self::Decrement(_) => WORDS,
-            Self::Exchange(_) => EXCHANGE_WORDS,
+            Self::Exchange(_) | Self::Exchange64(_) => EXCHANGE_WORDS,
             Self::Add(_) => ADD_WORDS,
             Self::CompareExchange(_) => COMPARE_EXCHANGE_WORDS,
         }
@@ -86,6 +89,10 @@ impl Operation {
                 "m.reconstruct_atomic_exchange(0x{pc:08x},{},{},{},{},{})?;",
                 b.address, b.result, b.source, b.saved, b.disable
             ),
+            Self::Exchange64(b) => format!(
+                "m.reconstruct_atomic_exchange64(0x{pc:08x},{},{},{},{},{})?;",
+                b.address, b.result, b.source, b.saved, b.disable
+            ),
             Self::Add(b) => format!("m.reconstruct_atomic_add(0x{pc:08x},{:?})?;", b.registers),
             Self::CompareExchange(b) => format!(
                 "m.reconstruct_atomic_compare_exchange(0x{pc:08x},{:?})?;",
@@ -93,6 +100,42 @@ impl Operation {
             ),
         }
     }
+}
+pub fn atomic_exchange64(words: &[u32]) -> Option<AtomicExchange> {
+    if words.len() != EXCHANGE_WORDS {
+        return None;
+    }
+    let saved = ((words[0] >> 21) & 31) as usize;
+    let disable = ((words[1] >> 21) & 31) as usize;
+    let result = ((words[2] >> 21) & 31) as usize;
+    let address = ((words[2] >> 11) & 31) as usize;
+    let source = ((words[3] >> 21) & 31) as usize;
+    let registers = [address, result, source, saved, disable];
+    if disable != 13
+        || registers
+            .iter()
+            .enumerate()
+            .any(|(i, r)| registers[..i].contains(r))
+    {
+        return None;
+    }
+    let expected = [
+        0x7c0000a6 | (saved as u32) << 21,
+        0x7c010164 | (disable as u32) << 21,
+        // Full doubleword, canonical RA=0 and EH=0. No generic reservation
+        // opcodes are admitted; all reserved bits and both L1 words are exact.
+        0x7c0000a8 | (result as u32) << 21 | (address as u32) << 11,
+        0x7c0001ad | (source as u32) << 21 | (address as u32) << 11,
+        0x7c010164 | (saved as u32) << 21,
+        0x4082ffec,
+    ];
+    (words == expected).then_some(AtomicExchange {
+        address,
+        result,
+        source,
+        saved,
+        disable,
+    })
 }
 pub fn atomic_compare_exchange(words: &[u32]) -> Option<AtomicCompareExchange> {
     if words.len() != COMPARE_EXCHANGE_WORDS {

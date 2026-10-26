@@ -6,6 +6,50 @@ mod emitter;
 fn x_form(d: u32, a: u32, b: u32, xo: u32, record: bool) -> u32 {
     (31 << 26) | (d << 21) | (a << 16) | (b << 11) | (xo << 1) | u32::from(record)
 }
+fn write_native_exchange64_fixtures() {
+    // Exactly the three observed forms, isolated from surrounding game work.
+    let cases = [
+        (0x82401724, [7, 9, 11, 8, 13]),
+        (0x827d1270, [10, 11, 30, 9, 13]),
+        (0x82b37040, [5, 7, 30, 6, 13]),
+    ];
+    let base = cases[0].0;
+    let mut image = vec![0; (cases[2].0 - base + 28) as usize];
+    let mut functions = Vec::new();
+    for (pc, [a, old, source, saved, disable]) in cases {
+        let words: [u32; 7] = [
+            0x7c0000a6 | saved << 21,
+            0x7c010164 | disable << 21,
+            0x7c0000a8 | old << 21 | a << 11,
+            0x7c0001ad | source << 21 | a << 11,
+            0x7c010164 | saved << 21,
+            0x4082ffec,
+            0x4e800020,
+        ];
+        for (index, word) in words.into_iter().enumerate() {
+            let offset = (pc - base) as usize + index * 4;
+            image[offset..offset + 4].copy_from_slice(&word.to_be_bytes());
+        }
+        functions.push(emitter::Function {
+            address: pc,
+            instructions: 7,
+        });
+    }
+    let source = emitter::emit_with_options(
+        &image,
+        base,
+        &functions,
+        &emitter::EmitOptions {
+            allow_untranslated_edges: true,
+            native_exchange64_blocks: &cases.map(|(pc, _)| pc),
+            ..Default::default()
+        },
+    )
+    .expect("three exact doubleword exchange fixtures translate");
+    let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    std::fs::write(out.join("native_exchange64.rs"), source)
+        .expect("write doubleword exchange fixtures");
+}
 fn rotate(op: u32, source: u32, target: u32, shift: u32, begin: u32, end: u32) -> u32 {
     (op << 26) | (source << 21) | (target << 16) | (shift << 11) | (begin << 6) | (end << 1)
 }
@@ -50,17 +94,21 @@ fn rotate_insert(source: u32, target: u32, shift: u32, begin: u32) -> u32 {
         | ((shift & 32) >> 4)
 }
 fn main() {
+    write_native_exchange64_fixtures();
     write_xoris_fixtures();
     write_count_leading_doubleword_fixtures();
     write_scalar_frontier_fixtures();
     write_gamma_scalar_fixtures();
     write_indexed_single_memory_fixtures();
     write_indexed_halfword_load_fixtures();
+    write_indexed_word_load_fixtures();
+    write_signed_high_doubleword_fixtures();
     write_ds_word_algebraic_fixtures();
     write_formatter_integer_fixtures();
     write_packed_word_store_fixture();
     write_vector_byte_splat_fixtures();
     write_add_record_fixtures();
+    write_word_record_fixtures();
     write_floating_fused_fixtures();
     write_floating_move_fixtures();
     println!("cargo:rerun-if-changed=src/lib.rs");
@@ -133,10 +181,12 @@ fn main() {
             fault_unsupported_instructions: false,
             native_atomic_blocks: &[],
             native_exchange_blocks: &[],
+            native_exchange64_blocks: &[],
             native_add_blocks: &[],
             native_compare_exchange_blocks: &[],
             native_decrement_blocks: &[],
             local_indirect_edges: &[],
+            word_record_adds: &[],
         },
     )
     .expect("synthetic test instructions must translate");
@@ -245,10 +295,12 @@ fn main() {
             fault_unsupported_instructions: false,
             native_atomic_blocks: &[],
             native_exchange_blocks: &[],
+            native_exchange64_blocks: &[],
             native_add_blocks: &[],
             native_compare_exchange_blocks: &[],
             native_decrement_blocks: &[],
             local_indirect_edges: &[],
+            word_record_adds: &[],
         },
     )
     .expect("bounded synthetic control flow must translate");
@@ -2098,6 +2150,74 @@ fn write_indexed_halfword_load_fixtures() {
         .expect("write indexed halfword load fixtures");
 }
 
+fn write_indexed_word_load_fixtures() {
+    let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR"));
+    let mut image = Vec::new();
+    let mut functions = Vec::new();
+    let mut metadata = String::from("pub const CASES: &[(u32,usize,usize,usize)] = &[\n");
+    let roles = (0..32).flat_map(|d| {
+        [
+            (d, 0, 0),
+            (d, d, d),
+            (d, 0, (d + 1) % 32),
+            (d, (d + 1) % 32, 0),
+            (d, (d + 1) % 32, (d + 2) % 32),
+            (d, d, (d + 1) % 32),
+            (d, (d + 1) % 32, d),
+        ]
+    });
+    for (d, a, b) in roles.chain([(11, 27, 30)]) {
+        let address = 0x250000 + image.len() as u32;
+        image.extend_from_slice(&x_form(d, a, b, 23, false).to_be_bytes());
+        image.extend_from_slice(&0x4e800020_u32.to_be_bytes());
+        functions.push(emitter::Function {
+            address,
+            instructions: 2,
+        });
+        metadata.push_str(&format!("({address},{d},{a},{b}),\n"));
+    }
+    metadata.push_str("];\n");
+    let mut source = emitter::emit(&image, 0x250000, &functions)
+        .expect("ordinary RAM indexed word-load fixtures translate");
+    source.push_str(&metadata);
+    std::fs::write(out.join("indexed_word_load.rs"), source)
+        .expect("write ordinary RAM indexed word-load fixtures");
+}
+
+fn write_signed_high_doubleword_fixtures() {
+    let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR"));
+    let mut image = Vec::new();
+    let mut functions = Vec::new();
+    let mut metadata = String::from("pub const CASES: &[(u32,usize,usize,usize)] = &[\n");
+    let roles = (0..32).flat_map(|d| {
+        [
+            (d, 0, 0),
+            (d, d, d),
+            (d, 0, (d + 1) % 32),
+            (d, (d + 1) % 32, 0),
+            (d, (d + 1) % 32, (d + 2) % 32),
+            (d, d, (d + 1) % 32),
+            (d, (d + 1) % 32, d),
+        ]
+    });
+    for (d, a, b) in roles.chain([(6, 31, 8)]) {
+        let address = 0x270000 + image.len() as u32;
+        image.extend_from_slice(&x_form(d, a, b, 73, false).to_be_bytes());
+        image.extend_from_slice(&0x4e800020_u32.to_be_bytes());
+        functions.push(emitter::Function {
+            address,
+            instructions: 2,
+        });
+        metadata.push_str(&format!("({address},{d},{a},{b}),\n"));
+    }
+    metadata.push_str("];\n");
+    let mut source = emitter::emit(&image, 0x270000, &functions)
+        .expect("nonrecording signed high doubleword fixtures translate");
+    source.push_str(&metadata);
+    std::fs::write(out.join("signed_high_doubleword.rs"), source)
+        .expect("write signed high doubleword fixtures");
+}
+
 fn write_add_record_fixtures() {
     let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
     let mut image = Vec::new();
@@ -2160,6 +2280,84 @@ fn write_add_record_fixtures() {
     .expect("recording ADD fixtures and explicit OE boundaries translate");
     source.push_str(&metadata);
     std::fs::write(out.join("add_record.rs"), source).expect("write recording ADD fixtures");
+}
+
+fn write_word_record_fixtures() {
+    let base = 0x300000;
+    let mut image = Vec::new();
+    let mut functions = Vec::new();
+    let mut annotations = Vec::new();
+    let mut metadata = String::from("pub const CASES: &[(u32,usize,usize,usize)] = &[\n");
+    let mut layouts = vec![(5, 3, 4)];
+    for d in 0..32 {
+        let next = (d + 1) % 32;
+        layouts.extend([
+            (d, next, (d + 2) % 32),
+            (d, d, next),
+            (d, next, d),
+            (d, d, d),
+            (d, next, next),
+            (d, 0, next),
+            (d, next, 0),
+        ]);
+    }
+    for (d, a, b) in layouts {
+        let pc = base + image.len() as u32;
+        let word = x_form(d, a, b, 266, true);
+        image.extend_from_slice(&word.to_be_bytes());
+        image.extend_from_slice(&0x4e800020_u32.to_be_bytes());
+        functions.push(emitter::Function {
+            address: pc,
+            instructions: 2,
+        });
+        annotations.push((pc, word));
+        metadata.push_str(&format!("({pc},{d},{a},{b}),\n"));
+    }
+    metadata.push_str("];\n");
+    image.resize(0x1050, 0);
+    for (offset, words) in [
+        (0x1000, vec![x_form(5, 3, 4, 266, true), 0x4e800020]),
+        (
+            0x1020,
+            vec![
+                x_form(5, 3, 4, 266, true),
+                0x41820008,
+                0x38c00063,
+                0x4e800020,
+            ],
+        ),
+        (
+            0x1040,
+            vec![
+                x_form(5, 3, 4, 266, true),
+                0x41820008,
+                0x38c00063,
+                0x4e800020,
+            ],
+        ),
+    ] {
+        for (i, word) in words.iter().enumerate() {
+            image[offset + i * 4..offset + i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+        }
+        functions.push(emitter::Function {
+            address: base + offset as u32,
+            instructions: words.len(),
+        });
+    }
+    annotations.push((base + 0x1020, x_form(5, 3, 4, 266, true)));
+    let mut source = emitter::emit_with_options(
+        &image,
+        base,
+        &functions,
+        &emitter::EmitOptions {
+            word_record_adds: &annotations,
+            ..Default::default()
+        },
+    )
+    .expect("source-declared word record fixtures translate");
+    source.push_str(&metadata);
+    let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    std::fs::write(out.join("word_record.rs"), source).expect("write word record fixtures");
 }
 
 fn write_floating_move_fixtures() {

@@ -28,6 +28,9 @@ pub struct EmitOptions<'a> {
     pub native_decrement_blocks: &'a [u32],
     /// Separate exact six-word exchange idiom; never selected by increment opt-in.
     pub native_exchange_blocks: &'a [u32],
+    /// Separate exact six-word LDARX/STDCX exchange, with distinct roles and
+    /// canonical r13/L1 input. Runtime requires a real current-thread RAM lease.
+    pub native_exchange64_blocks: &'a [u32],
     /// Separate exact seven-word register-add idiom. Increment/exchange
     /// opt-ins cannot select it, and all six register roles must be distinct.
     pub native_add_blocks: &'a [u32],
@@ -38,6 +41,11 @@ pub struct EmitOptions<'a> {
     /// non-linking BCTR is accepted; unlisted dynamic targets fault. This is
     /// native CFG lowering, never a runtime instruction decoder.
     pub local_indirect_edges: &'a [(u32, u32)],
+    /// Source-declared (PC, expected word) ADD. sites whose CR0 classification
+    /// uses the signed low word. Only exact ADD Rc=1/OE=0 is admitted; the GPR
+    /// result stays 64-bit and stale source words fail generation.
+    /// Unannotated record forms retain their conservative dual-width knowledge.
+    pub word_record_adds: &'a [(u32, u32)],
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -152,6 +160,12 @@ pub fn emit_with_options(
         )
         .chain(
             options
+                .native_exchange64_blocks
+                .iter()
+                .map(|&pc| (pc, native_block::Kind::Exchange64)),
+        )
+        .chain(
+            options
                 .native_add_blocks
                 .iter()
                 .map(|&pc| (pc, native_block::Kind::Add)),
@@ -212,6 +226,43 @@ pub fn emit_with_options(
     };
     if starts.iter().chain(&external).any(|&pc| interior(pc)) {
         return Err("declared target inside native reconstruction".into());
+    }
+    let mut word_record_adds = BTreeSet::new();
+    for &(pc, expected_word) in options.word_record_adds {
+        if pc % 4 != 0
+            || !word_record_adds.insert(pc)
+            || intervals
+                .iter()
+                .filter(|&&(a, b)| u64::from(pc) >= a && u64::from(pc) < b)
+                .count()
+                != 1
+            || options
+                .excluded_ranges
+                .iter()
+                .any(|&(a, b)| pc >= a && pc < b)
+            || native_blocks.iter().any(|(&a, block)| {
+                pc >= a && u64::from(pc) < u64::from(a) + block.words() as u64 * 4
+            })
+        {
+            return Err(format!("invalid word-record ADD inventory at {pc:08x}"));
+        }
+        let offset = pc
+            .checked_sub(base)
+            .ok_or("word-record ADD below mapped base")? as usize;
+        let bytes = image
+            .get(
+                offset
+                    ..offset
+                        .checked_add(4)
+                        .ok_or("word-record ADD range overflow")?,
+            )
+            .ok_or("word-record ADD outside mapped image")?;
+        let word = u32::from_be_bytes(bytes.try_into().expect("four-byte instruction"));
+        if word != expected_word || word & 0xfc00_07ff != 0x7c00_0215 {
+            return Err(format!(
+                "word-record annotation requires ADD Rc=1/OE=0 at {pc:08x}"
+            ));
+        }
     }
     let mut local_indirect: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
     for &(site, target) in options.local_indirect_edges {
@@ -421,6 +472,12 @@ pub fn emit_with_options(
                 31 if xo == 11 && w & 1 == 0 => format!(
                     "m.ctx.gpr[{d}] = (u64::from(m.ctx.gpr[{a}] as u32) * u64::from(m.ctx.gpr[{b}] as u32)) >> 32;"
                 ),
+                // PowerPC2.02 BookI p57: signed 64x64 product, high 64 bits.
+                // Rc0 changes no special registers; the reserved OE bit and
+                // unrequested recording form remain outside this exact match.
+                31 if xo == 73 && w & 1 == 0 => format!(
+                    "m.ctx.gpr[{d}] = (((m.ctx.gpr[{a}] as i64 as i128) * (m.ctx.gpr[{b}] as i64 as i128)) >> 64) as u64;"
+                ),
                 31 if xo == 233 && w & 1 == 0 => {
                     format!("m.ctx.gpr[{d}] = m.ctx.gpr[{a}].wrapping_mul(m.ctx.gpr[{b}]);")
                 }
@@ -489,7 +546,7 @@ pub fn emit_with_options(
                     "m.ctx.gpr[{d}] = m.memory.load_u64(m.indexed_ea({a},{b}))?;"
                 ),
                 31 if xo == 23 && w & 1 == 0 => format!(
-                    "m.ctx.gpr[{d}] = u64::from(m.memory.load_u32(m.indexed_ea({a},{b}))?);"
+                    "m.ctx.gpr[{d}] = u64::from(m.memory.load_u32_ram(m.indexed_ea({a},{b}))?);"
                 ),
                 31 if xo == 341 && w & 1 == 0 => format!(
                     "m.ctx.gpr[{d}] = m.memory.load_u32_ram(m.indexed_ea({a},{b}))? as i32 as i64 as u64;"
@@ -795,7 +852,13 @@ pub fn emit_with_options(
                     format!("m.store_fpr_word({d},m.indexed_ea({a},{b}))?;")
                 }
                 31 if xo == 266 => {
-                    let record = if w & 1 != 0 { "m.record_result(value)?;" } else { "" };
+                    let record = if word_record_adds.contains(&pc) {
+                        "m.compare_word(0,value as u32,0,true);"
+                    } else if w & 1 != 0 {
+                        "m.record_result(value)?;"
+                    } else {
+                        ""
+                    };
                     format!("let value = m.ctx.gpr[{a}].wrapping_add(m.ctx.gpr[{b}]); {record} m.ctx.gpr[{d}] = value;")
                 }
                 31 if xo == 40 => {

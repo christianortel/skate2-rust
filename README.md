@@ -2,7 +2,7 @@
 
 An isolated effort to rebuild the supported Xbox 360 Skate 2 revision as a native Rust application. **Windows x64 comes first**, following the user's latest priority; Linux x64, Android ARM64 and multiplayer follow the working Windows game. This is a standalone Skate 2 project.
 
-**The game is not playable in this repository yet.** The original XEX entry now executes static initialization and completes network startup in native Rust, with five real worker threads and actual Windows Winsock initialization. Independent native GPU probes render recovered world meshes and materials. Startup and rendering are still separate: no game-driven frame, controllable skater or usable game window is established. Campaign, audio, saves and multiplayer remain ahead.
+**The game is not playable in this repository yet.** The original XEX entry executes static initialization, network startup and archive loading in native Rust, with nine real worker threads, Windows Winsock initialization, and reads from the verified `render.big` archive. Its native graphics profile is installed, but the original device initialization call has not been reached. Independent GPU probes render recovered world meshes and materials; no game-driven frame, controllable skater or usable game window is established. Campaign, audio, saves and multiplayer remain ahead.
 
 The first implemented result is a small machine-word-to-Rust AOT translator, checked big-endian guest memory, a direct Rust XEX extractor/importer, and recovery tools for actual game shader assets. **The normal import-to-AOT path requires no emulator or ReXGlue/Xenia binary or library.** See [current evidence and milestones](docs/project-status.md), [CPU experiment](docs/cpu-slice.md), [direct loader](docs/direct-loader.md), [renderer experiment](docs/renderer-experiment.md), and [platform checks](docs/platform-validation.md).
 
@@ -26,6 +26,8 @@ cargo build --workspace --release --locked
 ```
 
 Offline builds require the locked dependencies to have been fetched first. These are developer commands, not a player installation workflow. Portable tool setup and cross-platform checks are documented under `scripts/` and `docs/`.
+
+To build a frozen private native-entry candidate on Windows, use `scripts/Build-NativeStartup.ps1 -Probe private/analysis/<candidate>`. The wrapper loads the isolated Rust/MSVC environment, finds Python, and invokes the source-bound incremental builder. Its output is a startup research executable; compilation does not establish a working game. Fresh candidates that require the frozen opt1 profile use the same command with `-Optimize`; this keeps overflow checks and debug assertions enabled and uses a separate build cache.
 
 With the supported inputs imported and extracted, reproduce the Windows startup probe:
 

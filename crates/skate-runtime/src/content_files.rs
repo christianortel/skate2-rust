@@ -22,6 +22,7 @@ const NAME_INVALID: u32 = 0xc000_0033;
 const NAME_NOT_FOUND: u32 = 0xc000_0034;
 const SHARING_VIOLATION: u32 = 0xc000_0043;
 const INSUFFICIENT_RESOURCES: u32 = 0xc000_009a;
+const NOT_SUPPORTED: u32 = 0xc000_00bb;
 const IO_DEVICE_ERROR: u32 = 0xc000_0185;
 const FILE_CORRUPT: u32 = 0xc000_0102;
 const HANDLE_BASE: u32 = 0x5000_0000;
@@ -649,7 +650,7 @@ impl NativeContentFiles {
         if length != 0 {
             machine
                 .memory
-                .validate_range(GuestAddr(output), length as usize, 1)?;
+                .validate_buffer(GuestAddr(output), length as usize)?;
             disjoint(output, length as usize, status_out, 8, target)?;
         }
         let offset = if offset_ptr == 0 {
@@ -723,7 +724,7 @@ impl NativeContentFiles {
         };
         // Output ranges were validated before host I/O. The adapter's logical
         // cursor changes only after all guest outputs have committed.
-        machine.memory.write_slice(GuestAddr(output), &bytes, 1)?;
+        machine.memory.write_buffer(GuestAddr(output), &bytes)?;
         iosb(machine, status_out, SUCCESS, count as u32)?;
         open.state.position = position + count as u64;
         if let Some(plan) = cache_plan {
@@ -743,10 +744,13 @@ impl NativeContentFiles {
         // The original seek-to-end wrapper requests the console's 56-byte
         // network-open record. Native metadata comes from the same verified
         // open handle, never from guessed allocation sizes or timestamps.
-        // Other classes and all metadata mutation remain unsupported.
+        // Imported native files do not preserve an original disc sector.
+        // Class 26 reports that absent capability as an NT failure so the
+        // original title's optional-query fallback can execute.
         let size = match (ordinal, class) {
             (232 | 247, 14) => 8,
             (232, 17) => 4,
+            (232, 26) => 4,
             (232, 34) => 56,
             _ => return Err(unavailable(target)),
         };
@@ -761,6 +765,10 @@ impl NativeContentFiles {
         let Some(open) = self.handles.iter_mut().find(|h| h.state.handle == handle) else {
             return iosb(machine, status_out, INVALID_HANDLE, 0);
         };
+        if class == 26 {
+            // Do not publish an invented LBA or change either file cursor.
+            return iosb(machine, status_out, NOT_SUPPORTED, 0);
+        }
         if ordinal == 247 {
             let position = u64::from_be_bytes(machine.memory.read::<8>(GuestAddr(information), 4)?);
             if position > i64::MAX as u64 {
@@ -1451,6 +1459,101 @@ pub(crate) mod tests {
             INVALID_HANDLE
         );
         assert_eq!(f.machine.memory.load_u32(GuestAddr(0x1014)).unwrap(), 0);
+    }
+
+    #[test]
+    fn optional_disc_sector_query_fails_without_publishing_a_sector_or_moving_the_file() {
+        let mut f = Fixture::new();
+        let h = f.open();
+        assert_eq!(f.read(h, 8, None), SUCCESS);
+        let before = f.files.snapshot();
+        let cursor = f.files.handles[0].file.stream_position().unwrap();
+        assert_eq!(
+            f.files.service(
+                &mut f.machine,
+                232,
+                [h, 0x1010, 0x1204, 4, 26, 0, 0, 0],
+                TARGET,
+            ).unwrap(),
+            NOT_SUPPORTED
+        );
+        assert_eq!(f.machine.memory.load_u32(GuestAddr(0x1010)).unwrap(), NOT_SUPPORTED);
+        assert_eq!(f.machine.memory.load_u32(GuestAddr(0x1014)).unwrap(), 0);
+        assert_eq!(f.machine.memory.read::<16>(GuestAddr(0x1200), 1).unwrap(), [0xa5; 16]);
+        assert_eq!(f.files.snapshot(), before);
+        assert_eq!(f.files.handles[0].file.stream_position().unwrap(), cursor);
+        let memory = f.machine.memory.read::<4096>(GuestAddr(0x1000), 1).unwrap();
+        for (status, output, length) in [
+            (0x1010, 0x1204, 3),
+            (0x1011, 0x1204, 4),
+            (0x1010, 0x1014, 4),
+            (0x1010, 0x3000, 4),
+        ] {
+            assert!(f.files.service(
+                &mut f.machine, 232,
+                [h, status, output, length, 26, 0, 0, 0], TARGET,
+            ).is_err());
+            assert_eq!(f.machine.memory.read::<4096>(GuestAddr(0x1000), 1).unwrap(), memory);
+            assert_eq!(f.files.snapshot(), before);
+        }
+        assert_eq!(f.read(h, 6, None), SUCCESS);
+        assert_eq!(f.machine.memory.read::<6>(GuestAddr(0x1300), 1).unwrap(), *b" title");
+        assert_eq!(f.files.close(h), SUCCESS);
+        assert_eq!(f.files.service(
+            &mut f.machine, 232,
+            [h, 0x1010, 0x1204, 4, 26, 0, 0, 0], TARGET,
+        ).unwrap(), INVALID_HANDLE);
+        assert_eq!(f.machine.memory.read::<16>(GuestAddr(0x1200), 1).unwrap(), [0xa5; 16]);
+    }
+
+    #[test]
+    fn native_file_read_spans_committed_pages_and_rejects_a_gap_before_host_io() {
+        const FIRST: u32 = 0x111a_0000;
+        const SECOND: u32 = 0x111b_0000;
+        const OUTPUT: u32 = 0x111a_f5c0;
+        const LENGTH: u32 = 0x57e0;
+        const SPLIT: usize = 0xa40;
+        let content: Vec<u8> = (0..0xe000).map(|n| ((n * 17 + 9) % 251) as u8).collect();
+        for cached in [false, true] {
+            let mut f = Fixture::with_content(&content);
+            let h = f.open();
+            if cached { f.files.configure_cache([0, 256], TARGET).unwrap(); }
+            // Reverse insertion order also exercises the sparse mapping model.
+            f.machine.memory.map_regions_atomic(vec![
+                (GuestAddr(SECOND), vec![0xa5; 0x10000]),
+                (GuestAddr(FIRST), vec![0xa5; 0x10000]),
+            ]).unwrap();
+            f.machine.memory.store_u64(GuestAddr(0x1200), 0x8000).unwrap();
+            assert_eq!(f.files.service(
+                &mut f.machine, 247,
+                [h, 0x1010, 0x1200, 8, 14, 0, 0, 0], TARGET,
+            ).unwrap(), SUCCESS);
+            assert_eq!(f.files.service(
+                &mut f.machine, 240,
+                [h, 0, 0, 0, 0x1010, OUTPUT, LENGTH, 0], TARGET,
+            ).unwrap(), SUCCESS);
+            let first = f.machine.memory.regions().find(|(a,_)| a.0 == FIRST).unwrap().1;
+            let second = f.machine.memory.regions().find(|(a,_)| a.0 == SECOND).unwrap().1;
+            assert_eq!(&first[0xf5c0..], &content[0x8000..0x8000 + SPLIT]);
+            assert_eq!(&second[..LENGTH as usize - SPLIT], &content[0x8000 + SPLIT..0xd7e0]);
+            assert_eq!(&first[0xf5bc..0xf5c0], &[0xa5; 4]);
+            assert_eq!(&second[0x4da0..0x4da4], &[0xa5; 4]);
+            assert_eq!(f.machine.memory.load_u32(GuestAddr(0x1014)).unwrap(), LENGTH);
+            assert_eq!(f.files.snapshot().handles[0].position, 0xd7e0);
+            f.machine.memory.unmap_exact(GuestAddr(SECOND), 0x10000).unwrap();
+            let before = f.files.snapshot();
+            let cursor = f.files.handles[0].file.stream_position().unwrap();
+            let iosb = f.machine.memory.read::<8>(GuestAddr(0x1010), 4).unwrap();
+            let first = f.machine.memory.regions().find(|(a,_)| a.0 == FIRST).unwrap().1.to_vec();
+            assert!(f.files.service(
+                &mut f.machine, 240,
+                [h, 0, 0, 0, 0x1010, OUTPUT, LENGTH, 0], TARGET,
+            ).is_err());
+            assert_eq!(f.files.snapshot(), before);
+            assert_eq!(f.files.handles[0].file.stream_position().unwrap(), cursor);
+            assert_eq!(f.machine.memory.read::<8>(GuestAddr(0x1010), 4).unwrap(), iosb);
+            assert_eq!(f.machine.memory.regions().find(|(a,_)| a.0 == FIRST).unwrap().1, first);
+        }
     }
 
     #[cfg(windows)]

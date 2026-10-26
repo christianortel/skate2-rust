@@ -8,7 +8,7 @@ fn hex(value: &str) -> Result<u32, Box<dyn std::error::Error>> {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args().collect();
     if args.len() < 5 {
-        return Err("usage: ppc-aot MAPPED_IMAGE BASE_HEX FUNCTION_SPEC PRIVATE_OUTPUT.rs [--bounded] [--fault-unsupported-instructions] [--extern=ADDRESS_HEX]\nSpec lines: ADDRESS_HEX INSTRUCTION_COUNT; # comments allowed".into());
+        return Err("usage: ppc-aot MAPPED_IMAGE BASE_HEX FUNCTION_SPEC PRIVATE_OUTPUT.rs [--bounded] [--fault-unsupported-instructions] [--extern=ADDRESS_HEX] [--word-record=ADD_PC_HEX:EXPECTED_WORD_HEX]\nSpec lines: ADDRESS_HEX INSTRUCTION_COUNT; # comments allowed".into());
     }
     let mut options = EmitOptions::default();
     let mut external = Vec::new();
@@ -16,9 +16,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut native_atomic = Vec::new();
     let mut native_decrement = Vec::new();
     let mut native_exchange = Vec::new();
+    let mut native_exchange64 = Vec::new();
     let mut native_add = Vec::new();
     let mut native_compare_exchange = Vec::new();
     let mut local_indirect = Vec::new();
+    let mut word_record_adds = Vec::new();
     for arg in &args[5..] {
         if arg == "--bounded" {
             options.allow_untranslated_edges = true;
@@ -35,6 +37,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             native_decrement.push(hex(value)?);
         } else if let Some(value) = arg.strip_prefix("--native-exchange=") {
             native_exchange.push(hex(value)?);
+        } else if let Some(value) = arg.strip_prefix("--native-exchange64=") {
+            native_exchange64.push(hex(value)?);
         } else if let Some(value) = arg.strip_prefix("--native-add=") {
             native_add.push(hex(value)?);
         } else if let Some(value) = arg.strip_prefix("--native-compare-exchange=") {
@@ -44,6 +48,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .split_once(':')
                 .ok_or("local target must be SITE:TARGET")?;
             local_indirect.push((hex(site)?, hex(target)?));
+        } else if let Some(value) = arg.strip_prefix("--word-record=") {
+            let (pc, word) = value
+                .split_once(':')
+                .ok_or("word record must be PC:EXPECTED_WORD")?;
+            word_record_adds.push((hex(pc)?, hex(word)?));
         } else {
             return Err(format!("unknown option {arg}").into());
         }
@@ -53,9 +62,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     options.native_atomic_blocks = &native_atomic;
     options.native_decrement_blocks = &native_decrement;
     options.native_exchange_blocks = &native_exchange;
+    options.native_exchange64_blocks = &native_exchange64;
     options.native_add_blocks = &native_add;
     options.native_compare_exchange_blocks = &native_compare_exchange;
     options.local_indirect_edges = &local_indirect;
+    options.word_record_adds = &word_record_adds;
     let output = private_output::prepare(&std::env::current_dir()?, Path::new(&args[4]), "rs")?;
     let image = std::fs::read(&args[1])?;
     let base = hex(&args[2])?;

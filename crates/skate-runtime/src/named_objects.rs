@@ -6,9 +6,10 @@ use crate::timer::{NativeTimer, TimerArmReceipt, TimerScheduleSnapshot, TimerWai
 use ppc_runtime::{Fault, GuestAddr, Machine};
 use serde::Serialize;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 const SUCCESS: u32 = 0;
+const TIMEOUT: u32 = 0x102;
 const NAME_EXISTS: u32 = 0x4000_0000;
 const INVALID_HANDLE: u32 = 0xc000_0008;
 const MUTANT_NOT_OWNED: u32 = 0xc000_0046;
@@ -130,6 +131,10 @@ pub struct PendingSemaphoreWait {
     pub thread: u32,
     #[serde(skip_serializing_if = "event_wait_not_granted")]
     pub granted: bool,
+    // A native monotonic instant has no portable serialized representation.
+    // The original timeout pointer remains in the audited service arguments.
+    #[serde(skip)]
+    deadline: Option<Instant>,
 }
 
 /// A single permit reservation bound to one registry, caller and object.
@@ -137,6 +142,13 @@ pub struct PendingSemaphoreWait {
 pub(super) struct RetainedSemaphoreWait {
     identity: Arc<()>,
     id: u64,
+    deadline: Option<Instant>,
+}
+
+impl RetainedSemaphoreWait {
+    pub(super) fn deadline(&self) -> Option<Instant> {
+        self.deadline
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -719,11 +731,31 @@ impl NativeNamedObjects {
         args: [u32; 4],
         target: u32,
     ) -> Result<RetainedSemaphoreWait, Fault> {
-        if !machine.exclusive_single_thread || args[1..] != [1, 0, 0] {
+        if !machine.exclusive_single_thread || args[1] != 1 || args[2] != 0 {
             return Err(unavailable(target));
         }
         machine.require_known_gprs((0b1111 << 3) | (1 << 13))?;
         let thread = self.thread(machine, target)?;
+        // Only null/infinite and nonpositive relative NT timeout words are
+        // admitted. Validate the complete guest word and native clock range
+        // before reserving a ticket or consuming an already available permit.
+        let deadline = if args[3] == 0 {
+            None
+        } else {
+            let interval = machine.memory.load_u64(GuestAddr(args[3]))? as i64;
+            if interval > 0 {
+                return Err(unavailable(target));
+            }
+            let nanos = interval
+                .unsigned_abs()
+                .checked_mul(100)
+                .ok_or_else(|| unavailable(target))?;
+            Some(
+                Instant::now()
+                    .checked_add(Duration::from_nanos(nanos))
+                    .ok_or_else(|| unavailable(target))?,
+            )
+        };
         let index = self.index(args[0]).ok_or_else(|| unavailable(target))?;
         let ObjectState::Semaphore { count, maximum } = self.objects[index].state else {
             return Err(unavailable(target));
@@ -749,6 +781,7 @@ impl NativeNamedObjects {
             handle: args[0],
             thread,
             granted,
+            deadline,
         });
         self.objects[index].state = ObjectState::Semaphore {
             count: count - u32::from(granted),
@@ -759,15 +792,31 @@ impl NativeNamedObjects {
         Ok(RetainedSemaphoreWait {
             identity: Arc::clone(&self.identity),
             id,
+            deadline,
         })
     }
 
+    /// Legacy infinite-wait helper retained for the registry's original tests.
     pub(super) fn poll_semaphore_wait(
         &mut self,
         machine: &Machine,
         wait: &RetainedSemaphoreWait,
         target: u32,
     ) -> Result<bool, Fault> {
+        if wait.deadline.is_some() {
+            return Err(unavailable(target));
+        }
+        Ok(self.poll_semaphore_wait_status(machine, wait, target)? == Some(SUCCESS))
+    }
+
+    /// A grant owns its permit even if polling occurs after the deadline.
+    /// An ungranted expired ticket retires with TIMEOUT without consuming count.
+    pub(super) fn poll_semaphore_wait_status(
+        &mut self,
+        machine: &Machine,
+        wait: &RetainedSemaphoreWait,
+        target: u32,
+    ) -> Result<Option<u32>, Fault> {
         if !machine.exclusive_single_thread || !Arc::ptr_eq(&self.identity, &wait.identity) {
             return Err(unavailable(target));
         }
@@ -778,7 +827,7 @@ impl NativeNamedObjects {
             .position(|x| x.id == wait.id)
             .ok_or_else(|| unavailable(target))?;
         let pending = &self.pending_semaphore_waits[pending_index];
-        if pending.thread != thread {
+        if pending.thread != thread || pending.deadline != wait.deadline {
             return Err(unavailable(target));
         }
         let index = self
@@ -789,9 +838,16 @@ impl NativeNamedObjects {
         if !matches!(self.objects[index].state, ObjectState::Semaphore { .. }) {
             return Err(unavailable(target));
         }
-        if !pending.granted {
-            return Ok(false);
-        }
+        let status = if pending.granted {
+            SUCCESS
+        } else if pending
+            .deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            TIMEOUT
+        } else {
+            return Ok(None);
+        };
         if self.transitions.len() >= 100_000 {
             return Err(unavailable(target));
         }
@@ -809,11 +865,20 @@ impl NativeNamedObjects {
                 .pending_semaphore_waits
                 .iter()
                 .any(|x| x.object_id == pending.object_id);
-        self.record("semaphore_wait_acquire", pending.handle, index, destroyed);
+        self.record(
+            if status == SUCCESS {
+                "semaphore_wait_acquire"
+            } else {
+                "semaphore_wait_timeout"
+            },
+            pending.handle,
+            index,
+            destroyed,
+        );
         if destroyed {
             self.objects.remove(index);
         }
-        Ok(true)
+        Ok(Some(status))
     }
 
     fn thread(&self, machine: &Machine, target: u32) -> Result<u32, Fault> {
@@ -1208,7 +1273,7 @@ impl NativeNamedObjects {
             .try_reserve(1)
             .map_err(|_| unavailable(target))?;
         let object_id = self.objects[index].id;
-        let eligible = self
+        let reservable = self
             .pending_semaphore_waits
             .iter()
             .filter(|wait| wait.object_id == object_id && !wait.granted)
@@ -1216,8 +1281,12 @@ impl NativeNamedObjects {
             .min(release as usize);
         let mut granted_wait_ids = Vec::new();
         granted_wait_ids
-            .try_reserve_exact(eligible)
+            .try_reserve_exact(reservable)
             .map_err(|_| unavailable(target))?;
+        // One release linearization snapshot, captured after all fallible
+        // reservations. Expired ungranted tickets cannot take a later permit,
+        // even if their owning thread has not polled and retired them yet.
+        let now = Instant::now();
         // Validation, count limit and all fallible audit reservations precede
         // the previous-count output and owned permit/ticket mutations.
         if previous != 0 {
@@ -1226,13 +1295,17 @@ impl NativeNamedObjects {
         for wait in self
             .pending_semaphore_waits
             .iter_mut()
-            .filter(|wait| wait.object_id == object_id && !wait.granted)
-            .take(eligible)
+            .filter(|wait| {
+                wait.object_id == object_id
+                    && !wait.granted
+                    && wait.deadline.is_none_or(|deadline| now < deadline)
+            })
+            .take(release as usize)
         {
             wait.granted = true;
             granted_wait_ids.push(wait.id);
         }
-        let resulting_count = next - eligible as u32;
+        let resulting_count = next - granted_wait_ids.len() as u32;
         self.objects[index].state = ObjectState::Semaphore {
             count: resulting_count,
             maximum,

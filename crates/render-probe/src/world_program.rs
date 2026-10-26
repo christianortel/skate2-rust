@@ -86,6 +86,53 @@ pub struct RasterState {
     pub color_write: wgpu::ColorWrites,
 }
 
+/// Complete caller-owned state for this bounded triangle-list program family.
+/// The caller must derive these values from the actual selected source state
+/// and target. This API does not decode title enums or supply missing state.
+/// Stencil reference and blend constant are dynamic pass state, so both are
+/// retained and reapplied with every encoded draw instead of being inherited.
+#[derive(Clone, Debug)]
+pub struct NativePipelineState {
+    pub color: wgpu::ColorTargetState,
+    pub primitive: wgpu::PrimitiveState,
+    pub depth_stencil: wgpu::DepthStencilState,
+    pub multisample: wgpu::MultisampleState,
+    pub stencil_reference: u32,
+    pub blend_constant: wgpu::Color,
+}
+impl NativePipelineState {
+    fn validate(&self) -> Result<()> {
+        if !matches!(
+            self.color.format,
+            wgpu::TextureFormat::Rgba8Unorm
+                | wgpu::TextureFormat::Rgba8UnormSrgb
+                | wgpu::TextureFormat::Bgra8Unorm
+                | wgpu::TextureFormat::Bgra8UnormSrgb
+        ) || !matches!(
+            self.depth_stencil.format,
+            wgpu::TextureFormat::Depth32Float | wgpu::TextureFormat::Depth32FloatStencil8
+        ) || self.primitive.topology != wgpu::PrimitiveTopology::TriangleList
+            || self.primitive.strip_index_format.is_some()
+            || self.multisample.count != 1
+            || self.multisample.alpha_to_coverage_enabled
+            || self.stencil_reference > 255
+            || !self.depth_stencil.bias.slope_scale.is_finite()
+            || !self.depth_stencil.bias.clamp.is_finite()
+            || [
+                self.blend_constant.r,
+                self.blend_constant.g,
+                self.blend_constant.b,
+                self.blend_constant.a,
+            ]
+            .into_iter()
+            .any(|value| !value.is_finite() || !(0.0..=1.0).contains(&value))
+        {
+            return Err("unresolved or unsupported native world pipeline state".into());
+        }
+        Ok(())
+    }
+}
+
 /// Explicit native state. There is no inherited/default sampler state here.
 #[derive(Clone, Copy, Debug)]
 pub struct SamplerState {
@@ -204,27 +251,71 @@ pub struct NativeProgram {
     queue: wgpu::Queue,
     pipeline: wgpu::RenderPipeline,
     layouts: [wgpu::BindGroupLayout; 2],
+    stencil_reference: u32,
+    blend_constant: wgpu::Color,
 }
 impl NativeProgram {
+    /// Historical component profile: Depth32Float, no stencil/bias/blending.
+    /// A live source integration must use `new_with_pipeline_state` with every
+    /// value supplied from its proved target and state records.
     pub async fn new(
         device: wgpu::Device,
         queue: wgpu::Queue,
         source: ProgramSource<'_>,
         state: RasterState,
     ) -> Result<Self> {
+        Self::new_with_pipeline_state(
+            device,
+            queue,
+            source,
+            NativePipelineState {
+                color: wgpu::ColorTargetState {
+                    format: state.color_format,
+                    blend: None,
+                    write_mask: state.color_write,
+                },
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    front_face: state.front_face,
+                    cull_mode: state.cull_mode,
+                    ..Default::default()
+                },
+                depth_stencil: wgpu::DepthStencilState {
+                    format: wgpu::TextureFormat::Depth32Float,
+                    depth_write_enabled: Some(state.depth_write),
+                    depth_compare: Some(state.depth_compare),
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                },
+                multisample: wgpu::MultisampleState::default(),
+                stencil_reference: 0,
+                blend_constant: wgpu::Color::TRANSPARENT,
+            },
+        )
+        .await
+    }
+
+    /// Build with the actual source-derived target and complete state. This
+    /// accepts V4's Depth32FloatStencil8 storage without discarding stencil,
+    /// raster bias or blending. No GPU work occurs until state/source checks
+    /// pass; driver feature and shader compatibility errors remain errors.
+    /// Device/queue generation, source shader translation and attachment
+    /// ownership are obligations of the source-bound frontend.
+    /// V4's original D24FS8 quantization and alias conversion still require
+    /// source proof; accepting Float32/stencil storage is not that proof.
+    pub async fn new_with_pipeline_state(
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+        source: ProgramSource<'_>,
+        state: NativePipelineState,
+    ) -> Result<Self> {
+        state.validate()?;
         if source.vertex_wgsl.len() > 1024 * 1024
             || source.fragment_wgsl.len() > 1024 * 1024
             || sha256(source.vertex_wgsl.as_bytes()) != source.vertex_sha256
             || sha256(source.fragment_wgsl.as_bytes()) != source.fragment_sha256
             || source.vertex_entry.is_empty()
             || source.fragment_entry.is_empty()
-            || !matches!(
-                state.color_format,
-                wgpu::TextureFormat::Rgba8Unorm
-                    | wgpu::TextureFormat::Rgba8UnormSrgb
-                    | wgpu::TextureFormat::Bgra8Unorm
-                    | wgpu::TextureFormat::Bgra8UnormSrgb
-            )
         {
             return Err("world program source identity or color format invalid".into());
         }
@@ -302,29 +393,14 @@ impl NativeProgram {
                     attributes: &attributes,
                 })],
             },
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                front_face: state.front_face,
-                cull_mode: state.cull_mode,
-                ..Default::default()
-            },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: wgpu::TextureFormat::Depth32Float,
-                depth_write_enabled: Some(state.depth_write),
-                depth_compare: Some(state.depth_compare),
-                stencil: Default::default(),
-                bias: Default::default(),
-            }),
-            multisample: Default::default(),
+            primitive: state.primitive,
+            depth_stencil: Some(state.depth_stencil),
+            multisample: state.multisample,
             fragment: Some(wgpu::FragmentState {
                 module: &fragment,
                 entry_point: Some(source.fragment_entry),
                 compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: state.color_format,
-                    blend: None,
-                    write_mask: state.color_write,
-                })],
+                targets: &[Some(state.color)],
             }),
             multiview_mask: None,
             cache: None,
@@ -336,6 +412,8 @@ impl NativeProgram {
             queue,
             pipeline,
             layouts,
+            stencil_reference: state.stencil_reference,
+            blend_constant: state.blend_constant,
         })
     }
 
@@ -542,6 +620,8 @@ impl NativeProgram {
         }
         validate_ranges(batch, draw.index_count, &draw.primitive_ranges)?;
         pass.set_pipeline(&self.pipeline);
+        pass.set_stencil_reference(self.stencil_reference);
+        pass.set_blend_constant(self.blend_constant);
         pass.set_bind_group(0, &draw.groups[0], &[]);
         pass.set_bind_group(1, &draw.groups[1], &[]);
         pass.set_vertex_buffer(0, draw.vertices.slice(..));
@@ -646,6 +726,87 @@ fn validate_mesh(mesh: &OwnedMesh, batch: &OwnedDrawBatch, vertices: &[Vertex]) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn explicit_pipeline_example() -> NativePipelineState {
+        // Typed API example only. No original state observation or GPU action.
+        NativePipelineState {
+            color: wgpu::ColorTargetState {
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                blend: Some(wgpu::BlendState {
+                    color: wgpu::BlendComponent {
+                        src_factor: wgpu::BlendFactor::Constant,
+                        dst_factor: wgpu::BlendFactor::OneMinusConstant,
+                        operation: wgpu::BlendOperation::ReverseSubtract,
+                    },
+                    alpha: wgpu::BlendComponent::REPLACE,
+                }),
+                write_mask: wgpu::ColorWrites::RED | wgpu::ColorWrites::ALPHA,
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                strip_index_format: None,
+                front_face: wgpu::FrontFace::Cw,
+                cull_mode: Some(wgpu::Face::Front),
+                unclipped_depth: false,
+                polygon_mode: wgpu::PolygonMode::Fill,
+                conservative: false,
+            },
+            depth_stencil: wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32FloatStencil8,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                stencil: wgpu::StencilState {
+                    front: wgpu::StencilFaceState {
+                        compare: wgpu::CompareFunction::GreaterEqual,
+                        fail_op: wgpu::StencilOperation::Replace,
+                        depth_fail_op: wgpu::StencilOperation::IncrementWrap,
+                        pass_op: wgpu::StencilOperation::Invert,
+                    },
+                    back: wgpu::StencilFaceState::IGNORE,
+                    read_mask: 0x6d,
+                    write_mask: 0x97,
+                },
+                bias: wgpu::DepthBiasState {
+                    constant: -3,
+                    slope_scale: 1.5,
+                    clamp: 0.25,
+                },
+            },
+            multisample: wgpu::MultisampleState {
+                count: 1,
+                mask: 5,
+                alpha_to_coverage_enabled: false,
+            },
+            stencil_reference: 0xa6,
+            blend_constant: wgpu::Color {
+                r: 0.125,
+                g: 0.25,
+                b: 0.5,
+                a: 1.0,
+            },
+        }
+    }
+    #[test]
+    fn native_pipeline_state_accepts_explicit_v4_attachment_profile() {
+        assert!(explicit_pipeline_example().validate().is_ok());
+    }
+    #[test]
+    fn native_pipeline_state_rejects_unresolved_attachment_and_dynamic_values() {
+        for case in 0..9 {
+            let mut state = explicit_pipeline_example();
+            match case {
+                0 => state.color.format = wgpu::TextureFormat::R32Uint,
+                1 => state.depth_stencil.format = wgpu::TextureFormat::Rgba8Unorm,
+                2 => state.primitive.topology = wgpu::PrimitiveTopology::TriangleStrip,
+                3 => state.primitive.strip_index_format = Some(wgpu::IndexFormat::Uint16),
+                4 => state.multisample.count = 4,
+                5 => state.multisample.alpha_to_coverage_enabled = true,
+                6 => state.stencil_reference = 256,
+                7 => state.depth_stencil.bias.slope_scale = f32::NAN,
+                _ => state.blend_constant.a = f64::INFINITY,
+            }
+            assert!(state.validate().is_err());
+        }
+    }
     #[test]
     fn constants_preserve_bits_and_reject_bad_inputs() {
         let v: Vec<u8> = (0..32)

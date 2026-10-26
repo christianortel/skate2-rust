@@ -283,12 +283,14 @@ impl<K: Services + Send> ProcessCoordinator<K> {
         let state = self.acquire(true)?;
         let previous_exclusive = machine.exclusive_single_thread;
         machine.memory = state.memory;
+        let ram_lease = machine.memory.begin_process_lease();
         machine.exclusive_single_thread = true;
         Ok(ProcessSession {
             machine,
             services: ProcessServices {
                 coordinator: self.clone(),
                 kernel: Some(state.kernel),
+                ram_lease: Some(ram_lease),
                 quantum: 64,
                 remaining: 64,
                 // Native state must be returned by the owning host thread.
@@ -313,6 +315,7 @@ impl<K: Services + Send> ProcessCoordinator<K> {
 pub struct ProcessServices<K> {
     coordinator: ProcessCoordinator<K>,
     kernel: Option<K>,
+    ram_lease: Option<Arc<crate::ProcessRamLease>>,
     quantum: usize,
     remaining: usize,
     not_send: PhantomData<Rc<()>>,
@@ -340,6 +343,12 @@ impl<K: Services + Send> ProcessServices<K> {
 
     fn release(&mut self, machine: &mut Machine) -> Result<(), Fault> {
         let kernel = self.kernel.take().ok_or(Fault::NativeProcessUnavailable)?;
+        if let Some(guard) = self.ram_lease.take() {
+            guard
+                .live
+                .store(false, std::sync::atomic::Ordering::Release);
+        }
+        machine.memory.process_lease = None;
         let memory = std::mem::take(&mut machine.memory);
         machine.exclusive_single_thread = false;
         self.coordinator.publish(ProcessState { memory, kernel })
@@ -361,6 +370,7 @@ impl<K: Services + Send> ProcessServices<K> {
         }
         let state = self.coordinator.acquire(false)?;
         machine.memory = state.memory;
+        self.ram_lease = Some(machine.memory.begin_process_lease());
         self.kernel = Some(state.kernel);
         machine.exclusive_single_thread = true;
         self.remaining = self.quantum;
@@ -480,6 +490,7 @@ mod tests {
     #[derive(Default)]
     struct Kernel {
         calls: usize,
+        checkpoints: usize,
     }
     impl Services for Kernel {
         fn call(&mut self, _: &mut Machine, target: u32) -> Result<(), Fault> {
@@ -490,6 +501,10 @@ mod tests {
         fn read_timebase(&mut self, _: &mut Machine, pc: u32) -> Result<u64, Fault> {
             Ok(u64::from(pc) + 123)
         }
+        fn checkpoint(&mut self, _: &mut Machine, _: u32) -> Result<(), Fault> {
+            self.checkpoints += 1;
+            Ok(())
+        }
     }
     fn process() -> ProcessCoordinator<Kernel> {
         let mut memory = GuestMemory::default();
@@ -498,53 +513,56 @@ mod tests {
     }
 
     #[test]
-    fn actual_threads_share_one_allocation_and_kernel_but_keep_registers() {
-        let p = process();
-        let mut handles = Vec::new();
-        for index in 0..4 {
-            let p = p.clone();
-            handles.push(thread::spawn(move || {
-                let mut m = Machine::default();
-                m.ctx.gpr[3] = index;
-                m.invalidate_gpr(9, 0x1234);
-                let mut pointer = 0;
-                {
-                    let mut session = p.lease(&mut m).unwrap();
-                    session
-                        .run(|m, s| {
-                            s.set_quantum(1)?;
-                            pointer = m.memory.regions().next().unwrap().1.as_ptr() as usize;
-                            for _ in 0..200 {
-                                assert!(m.exclusive_single_thread);
-                                let value = m.memory.load_u32(GuestAddr(0x1000))?;
-                                m.memory.store_u32(GuestAddr(0x1000), value + 1)?;
-                                s.call(m, 7)?;
-                                assert_eq!(s.read_timebase(m, 100)?, 223);
-                                s.checkpoint(m, 0)?;
-                                assert_eq!(m.ctx.gpr[3], index);
-                                assert_eq!(m.gpr_unknown_origin(9), Some(0x1234));
-                                assert_eq!(
-                                    m.memory.regions().next().unwrap().1.as_ptr() as usize,
-                                    pointer
-                                );
-                            }
-                            Ok(())
-                        })
-                        .unwrap();
-                }
-                assert!(!m.exclusive_single_thread);
-                assert!(m.memory.regions().next().is_none());
-                pointer
-            }));
+    fn quantum_policies_share_one_allocation_and_kernel_but_keep_registers() {
+        for quantum in [1, 64] {
+            let p = process();
+            let mut handles = Vec::new();
+            for index in 0..4 {
+                let p = p.clone();
+                handles.push(thread::spawn(move || {
+                    let mut m = Machine::default();
+                    m.ctx.gpr[3] = index;
+                    m.invalidate_gpr(9, 0x1234);
+                    let mut pointer = 0;
+                    {
+                        let mut session = p.lease(&mut m).unwrap();
+                        session
+                            .run(|m, s| {
+                                s.set_quantum(quantum)?;
+                                pointer = m.memory.regions().next().unwrap().1.as_ptr() as usize;
+                                for _ in 0..200 {
+                                    assert!(m.exclusive_single_thread);
+                                    let value = m.memory.load_u32(GuestAddr(0x1000))?;
+                                    m.memory.store_u32(GuestAddr(0x1000), value + 1)?;
+                                    s.call(m, 7)?;
+                                    assert_eq!(s.read_timebase(m, 100)?, 223);
+                                    s.checkpoint(m, 0)?;
+                                    assert_eq!(m.ctx.gpr[3], index);
+                                    assert_eq!(m.gpr_unknown_origin(9), Some(0x1234));
+                                    assert_eq!(
+                                        m.memory.regions().next().unwrap().1.as_ptr() as usize,
+                                        pointer
+                                    );
+                                }
+                                Ok(())
+                            })
+                            .unwrap();
+                    }
+                    assert!(!m.exclusive_single_thread);
+                    assert!(m.memory.regions().next().is_none());
+                    pointer
+                }));
+            }
+            let pointers: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+            assert!(pointers.iter().all(|p| *p == pointers[0]));
+            assert!(p.take_stopped_state().is_err());
+            p.stop(Fault::NativeProcessUnavailable);
+            let (memory, kernel) = p.take_stopped_state().unwrap();
+            assert_eq!(memory.load_u32(GuestAddr(0x1000)).unwrap(), 800);
+            assert_eq!(kernel.calls, 800);
+            assert_eq!(kernel.checkpoints, 800);
+            assert!(p.take_stopped_state().is_err());
         }
-        let pointers: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
-        assert!(pointers.iter().all(|p| *p == pointers[0]));
-        assert!(p.take_stopped_state().is_err());
-        p.stop(Fault::NativeProcessUnavailable);
-        let (memory, kernel) = p.take_stopped_state().unwrap();
-        assert_eq!(memory.load_u32(GuestAddr(0x1000)).unwrap(), 800);
-        assert_eq!(kernel.calls, 800);
-        assert!(p.take_stopped_state().is_err());
     }
 
     #[test]
@@ -815,34 +833,122 @@ mod tests {
     }
 
     #[test]
-    fn queued_threads_acquire_before_a_releasing_owner_can_reacquire() {
-        let p = process();
-        let mut m = Machine::default();
-        let mut session = p.lease(&mut m).unwrap();
-        let other = p.clone();
-        let worker = thread::spawn(move || {
+    fn quantum_policies_handoff_at_the_bound_with_fifo_and_fresh_lease_ownership() {
+        for quantum in [1, 64] {
+            let p = process();
             let mut m = Machine::default();
-            other
-                .lease(&mut m)
-                .unwrap()
-                .run(|m, _| m.memory.store_u32(GuestAddr(0x1000), 1))
+            m.ctx.gpr[7] = 0x12345678;
+            m.invalidate_gpr(9, 0x1234);
+            let mut session = p.lease(&mut m).unwrap();
+            let other = p.clone();
+            let worker = thread::spawn(move || {
+                let mut m = Machine::default();
+                let mut pointer = 0;
+                other
+                    .lease(&mut m)
+                    .unwrap()
+                    .run(|m, _| {
+                        assert!(m.exclusive_single_thread);
+                        pointer = m.memory.regions().next().unwrap().1.as_ptr() as usize;
+                        m.memory.store_u32(GuestAddr(0x1000), 1)
+                    })
+                    .unwrap();
+                assert!(m.memory.regions().next().is_none());
+                pointer
+            });
+            // Wait only for ticket registration, not title execution under our lease.
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while p.lock().unwrap().next_ticket < 2 {
+                assert!(std::time::Instant::now() < deadline);
+                thread::yield_now();
+            }
+            let mut expected_pointer = 0;
+            session
+                .run(|m, s| {
+                    s.set_quantum(quantum)?;
+                    let local = Box::new(0x9876_u64);
+                    let local_pointer = &*local as *const u64;
+                    let pointer = m.memory.regions().next().unwrap().1.as_ptr() as usize;
+                    let previous_lease = Arc::clone(s.ram_lease.as_ref().unwrap());
+                    for checkpoint in 1..=quantum {
+                        assert_eq!(m.memory.load_u32(GuestAddr(0x1000))?, 0);
+                        assert!(
+                            previous_lease
+                                .live
+                                .load(std::sync::atomic::Ordering::Acquire)
+                        );
+                        s.checkpoint(m, checkpoint as u32)?;
+                        assert!(m.exclusive_single_thread);
+                        assert_eq!(s.kernel_mut()?.checkpoints, checkpoint);
+                        if checkpoint < quantum {
+                            assert_eq!(m.memory.load_u32(GuestAddr(0x1000))?, 0);
+                            assert!(Arc::ptr_eq(s.ram_lease.as_ref().unwrap(), &previous_lease));
+                        }
+                    }
+                    assert_eq!(m.memory.load_u32(GuestAddr(0x1000))?, 1);
+                    assert!(
+                        !previous_lease
+                            .live
+                            .load(std::sync::atomic::Ordering::Acquire)
+                    );
+                    assert!(!Arc::ptr_eq(s.ram_lease.as_ref().unwrap(), &previous_lease));
+                    assert_eq!(
+                        m.memory.regions().next().unwrap().1.as_ptr() as usize,
+                        pointer
+                    );
+                    assert_eq!(m.ctx.gpr[7], 0x12345678);
+                    assert_eq!(m.gpr_unknown_origin(9), Some(0x1234));
+                    assert_eq!((&*local as *const u64, *local), (local_pointer, 0x9876));
+                    expected_pointer = pointer;
+                    Ok(())
+                })
                 .unwrap();
-        });
-        // Wait only for ticket registration, not title execution under our lease.
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while p.lock().unwrap().next_ticket < 2 {
-            assert!(std::time::Instant::now() < deadline);
-            thread::yield_now();
+            drop(session);
+            assert_eq!(worker.join().unwrap(), expected_pointer);
         }
-        session
-            .run(|m, s| {
-                s.yield_now(m)?;
-                assert_eq!(m.memory.load_u32(GuestAddr(0x1000))?, 1);
-                Ok(())
-            })
-            .unwrap();
-        drop(session);
-        worker.join().unwrap();
+    }
+
+    #[test]
+    fn quantum_policies_observe_terminal_fault_at_every_checkpoint_before_handoff_is_due() {
+        for quantum in [1, 64] {
+            let p = process();
+            let mut m = Machine::default();
+            let terminal = Fault::UntranslatedCode(0x1234);
+            {
+                let mut session = p.lease(&mut m).unwrap();
+                let result = session.run(|m, s| {
+                    s.set_quantum(quantum)?;
+                    s.checkpoint(m, 1)?;
+                    let checkpoint_count = s.kernel.as_ref().unwrap().checkpoints;
+                    assert_eq!(checkpoint_count, 1);
+                    if quantum == 64 {
+                        assert_eq!(s.remaining, 63);
+                    }
+                    m.memory.store_u32(GuestAddr(0x1000), 73)?;
+                    let before = m.ctx.clone();
+                    let lease = Arc::clone(s.ram_lease.as_ref().unwrap());
+                    p.stop(terminal.clone());
+                    p.stop(Fault::NativeProcessUnavailable); // First terminal wins.
+                    assert_eq!(s.checkpoint(m, 2), Err(terminal.clone()));
+                    assert_eq!(s.kernel.as_ref().unwrap().checkpoints, checkpoint_count);
+                    assert!(Arc::ptr_eq(s.ram_lease.as_ref().unwrap(), &lease));
+                    assert!(lease.live.load(std::sync::atomic::Ordering::Acquire));
+                    assert!(m.exclusive_single_thread);
+                    assert_eq!(m.ctx.gpr, before.gpr);
+                    assert_eq!(
+                        (m.ctx.cr, m.ctx.xer, m.ctx.lr, m.ctx.ctr),
+                        (before.cr, before.xer, before.lr, before.ctr)
+                    );
+                    assert_eq!(m.memory.load_u32(GuestAddr(0x1000))?, 73);
+                    Err(terminal.clone())
+                });
+                assert_eq!(result, Err(terminal));
+            }
+            assert!(m.memory.regions().next().is_none());
+            let (memory, kernel) = p.take_stopped_state().unwrap();
+            assert_eq!(kernel.checkpoints, 1);
+            assert_eq!(memory.load_u32(GuestAddr(0x1000)).unwrap(), 73);
+        }
     }
 
     #[test]
