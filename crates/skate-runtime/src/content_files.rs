@@ -179,6 +179,43 @@ fn disjoint(a: u32, an: usize, b: u32, bn: usize, target: u32) -> Result<(), Fau
 }
 
 impl NativeContentFiles {
+    /// Retain the exact mounted import root for an explicitly registered native
+    /// capacity policy. Mounting alone never assigns a guest device identity.
+    pub(super) fn retain_capacity_root(&self) -> io::Result<(File, PathBuf, String)> {
+        let mount = self.mount.as_ref().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotConnected, "title content is not mounted")
+        })?;
+        for ancestor in mount.root.ancestors() {
+            ordinary(ancestor)?;
+        }
+        let mut options = OpenOptions::new();
+        options.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            // Directory semantics, inspect final reparse object, retain without
+            // delete sharing. No data/metadata writes are requested.
+            options.share_mode(3).custom_flags(0x0220_0000);
+        }
+        let directory = options.open(&mount.root)?;
+        if !directory.metadata()?.is_dir() || !ordinary(&mount.root)?.is_dir() {
+            return Err(invalid(
+                "mounted capacity root is not an ordinary directory",
+            ));
+        }
+        let manifest = mount.root.join("import-manifest.json");
+        let metadata = ordinary(&manifest)?;
+        if !metadata.is_file()
+            || metadata.len() > 4 * 1024 * 1024
+            || format!("{:x}", Sha256::digest(fs::read(manifest)?)) != mount.digest
+        {
+            return Err(invalid(
+                "mounted import manifest changed before device registration",
+            ));
+        }
+        Ok((directory, mount.root.clone(), mount.digest.clone()))
+    }
+
     /// Mount once, before calls. The manifest is an allowlist, not a path hint.
     /// Bytes are SHA-256 verified through the opened read-only handle on each
     /// open. Mounting does not load or hash the entire multi-gigabyte image.

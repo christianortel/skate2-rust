@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 mod content_cache;
+mod content_device;
 mod content_files;
 mod counted_strings;
 mod delay_wait;
@@ -28,6 +29,9 @@ pub mod video;
 mod virtual_memory;
 
 pub use content_cache::{ContentCacheReadReceipt, ContentCacheReceipt, ContentCacheSnapshot};
+pub use content_device::{
+    ContentDeviceObservation, ContentDeviceQuery, ContentDeviceReceipt, NativeContentDeviceSnapshot,
+};
 pub use content_files::{ContentFileSnapshot, ContentFilesSnapshot};
 pub use delay_wait::{DelayWaitRequest, NativeDelayReceipt};
 pub use event_wait::EventWaitRequest;
@@ -109,6 +113,9 @@ pub struct ServiceCall {
 #[derive(Debug, Serialize)]
 #[serde(tag = "kind")]
 pub enum ServiceOutput {
+    NativeContentDevice {
+        receipt: ContentDeviceReceipt,
+    },
     GuestU64 {
         address: u32,
         value: u64,
@@ -165,6 +172,7 @@ pub struct NativeKernel {
     tls: tls::NativeTls,
     named_objects: named_objects::NativeNamedObjects,
     content_files: content_files::NativeContentFiles,
+    content_device: Option<content_device::NativeContentDevice>,
     timebase: timebase::NativeTimebase,
     delays: delay_wait::NativeDelays,
     thread_objects: thread_objects::NativeThreadObjects,
@@ -334,6 +342,7 @@ impl BootState {
             )?,
             named_objects: named_objects::NativeNamedObjects::new(layout.initial_thread),
             content_files: content_files::NativeContentFiles::default(),
+            content_device: None,
             timebase: timebase::NativeTimebase::default(),
             delays: delay_wait::NativeDelays::default(),
             thread_objects: thread_objects::NativeThreadObjects::new(
@@ -377,6 +386,12 @@ impl NativeKernel {
     /// Explicitly expose only files listed by this imported title's manifest.
     /// Unsupported guest file operations remain unavailable after mounting.
     pub fn mount_game_content(&mut self, root: impl AsRef<std::path::Path>) -> std::io::Result<()> {
+        if self.content_device.is_some() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "registered content device prevents remounting its imported root",
+            ));
+        }
         self.content_files.mount(root.as_ref())
     }
 
@@ -466,6 +481,7 @@ impl Services for NativeKernel {
             ("xam.xex", 528) => 1,
             ("xam.xex", 522) => 3,
             ("xam.xex", 750) => 8,
+            ("xam.xex", 606) => 2,
             ("xboxkrnl.exe", 207) => 1,
             ("xboxkrnl.exe", 405) => 2,
             ("xboxkrnl.exe", 407) => 3,
@@ -1154,6 +1170,7 @@ mod tests {
             tls: tls::NativeTls::new(64, 0x4000, 0x5000).unwrap(),
             named_objects: named_objects::NativeNamedObjects::new(0x4000),
             content_files: content_files::NativeContentFiles::default(),
+            content_device: None,
             timebase: timebase::NativeTimebase::default(),
             delays: delay_wait::NativeDelays::default(),
             thread_objects: thread_objects::NativeThreadObjects::new(0x4000, 0x9000),
