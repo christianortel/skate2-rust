@@ -1,0 +1,178 @@
+    // SPDX-License-Identifier: MIT (workspace-authored entry fragment).
+    // Replaces only the pinned REA entry point in a fresh private generated copy.
+    @Override
+    public void run() throws Exception {
+        String[] arguments = getScriptArgs();
+        if (arguments.length != 2) throw new IllegalArgumentException("Private request and fresh output required");
+        Path root = Path.of(System.getProperty("skate.analysis.privateRoot")).toRealPath();
+        Path input = Path.of(arguments[0]).toRealPath();
+        Path output = Path.of(arguments[1]).toAbsolutePath().normalize();
+        if (!input.startsWith(root) || !output.getParent().toRealPath().startsWith(root) || Files.exists(output, LinkOption.NOFOLLOW_LINKS))
+            throw new IllegalArgumentException("Private paths and absent output required");
+        if (Files.size(input) > 65536) throw new IllegalArgumentException("Request exceeds 64KiB");
+        JsonObject request = JsonParser.parseString(Files.readString(input, StandardCharsets.UTF_8)).getAsJsonObject();
+        requireKeys(request, Set.of("schema_version","image","functions","windows","queries"));
+        if (request.get("schema_version").getAsInt() != 1) throw new IllegalArgumentException("Unsupported request schema");
+        JsonObject profile = request.getAsJsonObject("image");
+        requireKeys(profile, Set.of("path","sha256","mapped_base","bytes","language_id","compiler_spec"));
+        String expectedSha = profile.get("sha256").getAsString();
+        if (!expectedSha.matches("[0-9a-f]{64}") || currentProgram == null ||
+            !currentProgram.getExecutableFormat().equals("Raw Binary") ||
+            !profile.get("language_id").getAsString().equals("PowerPC:BE:64:64-32addr") ||
+            !currentProgram.getLanguageID().getIdAsString().equals("PowerPC:BE:64:64-32addr") ||
+            !profile.get("compiler_spec").getAsString().equals("default") ||
+            !currentProgram.getCompilerSpec().getCompilerSpecID().getIdAsString().equals("default") ||
+            !Application.getApplicationVersion().equals("12.1.4") ||
+            !expectedSha.equals(currentProgram.getExecutableSHA256()))
+            throw new IllegalStateException("Program format, language, provider or imported-byte identity mismatch");
+        sessionDefaultAddressSpace = currentProgram.getAddressFactory().getDefaultAddressSpace();
+        long mappedBase = projectBatchAddress(profile.get("mapped_base").getAsString());
+        int mappedBytes = projectBatchInteger(profile.get("bytes"),4,67108864);
+        if (mappedBase % 4 != 0 || mappedBytes % 4 != 0 || mappedBase + mappedBytes > 0x100000000L)
+            throw new IllegalArgumentException("Mapped range invalid");
+        Address mappedStart = sessionDefaultAddressSpace.getAddress(mappedBase);
+        MemoryBlock[] blocks = currentProgram.getMemory().getBlocks();
+        if (blocks.length != 1 || !blocks[0].isInitialized() || !blocks[0].getStart().equals(mappedStart) || blocks[0].getSize() != mappedBytes)
+            throw new IllegalStateException("Static image mapping mismatch");
+        MessageDigest digest = MessageDigest.getInstance("SHA-256");
+        byte[] chunk = new byte[65536];
+        for (long offset = 0; offset < mappedBytes;) {
+            monitor.checkCancelled();
+            int count = (int)Math.min(chunk.length,mappedBytes-offset);
+            if (currentProgram.getMemory().getBytes(mappedStart.add(offset),chunk,0,count) != count) throw new IllegalStateException("Short mapped-byte read");
+            digest.update(chunk,0,count); offset += count;
+        }
+        if (!java.util.HexFormat.of().formatHex(digest.digest()).equals(expectedSha)) throw new IllegalStateException("Mapped-byte SHA mismatch");
+        JsonArray functions = request.getAsJsonArray("functions");
+        JsonArray windows = request.getAsJsonArray("windows");
+        if (functions.size() > 8 || windows.size() > 8) throw new IllegalArgumentException("Scope count exceeds budget");
+        List<long[]> ranges = new ArrayList<>();
+        Map<String,Integer> wholeFunctions = new LinkedHashMap<>();
+        int totalBytes = 0;
+        for (int kind = 0; kind < 2; kind++) {
+            for (JsonElement element : kind == 0 ? functions : windows) {
+                JsonObject item = element.getAsJsonObject(); requireKeys(item,Set.of("address","bytes","sha256"));
+                String selected = item.get("address").getAsString();
+                long raw = projectBatchAddress(selected);
+                int size = projectBatchInteger(item.get("bytes"),4,kind == 0 ? 4096 : 256);
+                if (raw % 4 != 0 || size % 4 != 0 || raw < mappedBase || raw + size > mappedBase + mappedBytes)
+                    throw new IllegalArgumentException("Scope outside mapped image or unaligned");
+                for (long[] prior : ranges) if (raw < prior[1] && raw + size > prior[0]) throw new IllegalArgumentException("Overlapping scope");
+                ranges.add(new long[]{raw,raw+size}); totalBytes += size;
+                if (totalBytes > 16384) throw new IllegalArgumentException("Selected byte budget exceeded");
+                Address start = sessionDefaultAddressSpace.getAddress(raw);
+                byte[] bytes = new byte[size];
+                if (currentProgram.getMemory().getBytes(start,bytes) != size ||
+                    !java.util.HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes)).equals(item.get("sha256").getAsString()))
+                    throw new IllegalStateException("Selected static-byte SHA mismatch");
+                // Restricted in-memory metadata only. The wrapper opens -readOnly
+                // -noanalysis, and compares every persistent project file afterward.
+                AddressSet body = new AddressSet(start,start.add(size-1));
+                for (int offset = 0; offset < size; offset += 4) {
+                    monitor.checkCancelled();
+                    new ghidra.app.cmd.disassemble.DisassembleCommand(start.add(offset),body,false).applyTo(currentProgram,monitor);
+                }
+                if (kind == 0) {
+                    Function function = currentProgram.getFunctionManager().getFunctionAt(start);
+                    if (function == null) function = currentProgram.getFunctionManager().createFunction("bounded_"+start,start,body,SourceType.USER_DEFINED);
+                    if (function == null || function.getBody().getNumAddresses() != size ||
+                        !function.getBody().getMinAddress().equals(start) || !function.getBody().getMaxAddress().equals(start.add(size-1)))
+                        throw new IllegalStateException("Existing function extent differs from supplied whole-function evidence");
+                    wholeFunctions.put(selected,size);
+                }
+            }
+        }
+        if (ranges.isEmpty()) throw new IllegalArgumentException("Explicit scope required");
+        // Upstream reference handlers have no pagination. Refuse this bounded
+        // batch before calling them if the selected scope exceeds our edge budget.
+        int referenceEdges = 0;
+        for (long[] range : ranges) for (long raw = range[0]; raw < range[1]; raw += 4) {
+            monitor.checkCancelled(); Address selected = sessionDefaultAddressSpace.getAddress(raw);
+            ReferenceIterator incoming = currentProgram.getReferenceManager().getReferencesTo(selected);
+            while (incoming.hasNext()) { incoming.next(); if (++referenceEdges > 4096) throw new IllegalStateException("Reference edge budget exceeded"); }
+            for (Reference outgoing : currentProgram.getReferenceManager().getReferencesFrom(selected))
+                if (++referenceEdges > 4096) throw new IllegalStateException("Reference edge budget exceeded");
+        }
+        JsonArray queries = request.getAsJsonArray("queries");
+        if (queries.size() < 1 || queries.size() > 24) throw new IllegalArgumentException("1..24 bounded queries required");
+        // Validate every requested operation before any analysis handler runs.
+        for (JsonElement element : queries) {
+            JsonObject query = element.getAsJsonObject(); requireKeys(query,Set.of("method","params"));
+            String method = query.get("method").getAsString();
+            if (!Set.of("read_bytes","read_function_instructions","analyze_function","inspect_native_instruction","resolve_native_call_targets","xrefs").contains(method))
+                throw new IllegalArgumentException("Only six read-only REA handlers admitted");
+            boolean procedure = method.equals("read_function_instructions") || method.equals("analyze_function");
+            JsonObject params = query.getAsJsonObject("params");
+            requireKeys(params,procedure ? method.equals("analyze_function") ? Set.of("procedure") : Set.of("document","procedure") :
+                method.equals("read_bytes") ? Set.of("document","address","length") : Set.of("document","address"));
+            if (params.has("document") && !params.get("document").isJsonNull()) throw new IllegalArgumentException("Current program only");
+            String selected = params.get(procedure ? "procedure" : "address").getAsString();
+            long raw = projectBatchAddress(selected);
+            int size = method.equals("read_bytes") ? projectBatchInteger(params.get("length"),1,4096) : 4;
+            if (!method.equals("read_bytes") && raw % 4 != 0) throw new IllegalArgumentException("PowerPC instruction/reference query must be word aligned");
+            boolean contained = false;
+            for (long[] range : ranges) if (raw >= range[0] && raw+size <= range[1]) contained = true;
+            if (procedure ? !wholeFunctions.containsKey(selected) : !contained) throw new IllegalArgumentException("Query outside explicit scope");
+        }
+        JsonObject envelope = new JsonObject();
+        envelope.addProperty("schema_version",1);
+        envelope.addProperty("scope","Project-local MIT REA bridge handler reuse on independently attested static PowerPC program; not stock CLI support, canonical REA session, recovered source, game execution or ABI proof");
+        envelope.addProperty("upstream_commit","1770f38cfc6cbe87491d0de8b8730c305c5cf8ea");
+        envelope.addProperty("language_id",currentProgram.getLanguageID().getIdAsString());
+        envelope.addProperty("compiler_spec",currentProgram.getCompilerSpec().getCompilerSpecID().getIdAsString());
+        envelope.addProperty("ghidra_version",Application.getApplicationVersion());
+        envelope.addProperty("original_image_sha256",expectedSha);
+        envelope.addProperty("mapped_bytes_sha256",expectedSha);
+        envelope.addProperty("mapped_start",profile.get("mapped_base").getAsString());
+        envelope.addProperty("mapped_bytes",mappedBytes);
+        envelope.addProperty("program_image_base",canonicalAddress(currentProgram.getImageBase()));
+        envelope.addProperty("rea_raw_preparation_flag_forged",false);
+        envelope.addProperty("transport","none; bounded in-process batch");
+        envelope.addProperty("target_executed",false);
+        envelope.addProperty("selected_reference_edges_examined",referenceEdges);
+        envelope.addProperty("temporary_metadata","Selected disassembly and explicit whole-function extents in memory; read-only project changes discarded");
+        JsonArray observations = new JsonArray();
+        initializeDecompiler();
+        try {
+            for (JsonElement element : queries) {
+                monitor.checkCancelled();
+                JsonObject query = element.getAsJsonObject();
+                String method = query.get("method").getAsString();
+                JsonObject params = query.getAsJsonObject("params");
+                JsonElement result;
+                switch (method) {
+                    case "read_bytes": result = readMemoryBytes(params); break;
+                    case "read_function_instructions": result = readFunctionInstructions(params); break;
+                    case "analyze_function": {
+                        FunctionAnalysisObservation analysis = analyzeFunctionObservation(params);
+                        result = functionObservation(analysis.dossier(),analysis.limitations()); break;
+                    }
+                    case "inspect_native_instruction": result = inspectNativeInstruction(params,true); break;
+                    case "resolve_native_call_targets": result = resolveNativeCallTargets(params); break;
+                    case "xrefs": result = xrefs(params); break;
+                    default: throw new IllegalStateException("Unreachable method");
+                }
+                JsonObject observation = new JsonObject();
+                observation.addProperty("method",method); observation.add("params",params); observation.add("result",result); observations.add(observation);
+            }
+        } finally {
+            if (decompiler != null) { decompiler.dispose(); decompiler = null; }
+        }
+        envelope.add("observations",observations); envelope.addProperty("complete",true);
+        byte[] serialized = (GSON.toJson(envelope)+"\n").getBytes(StandardCharsets.UTF_8);
+        if (serialized.length > 16777216) throw new IllegalStateException("Serialized output exceeds 16MiB budget");
+        Files.write(output,serialized,StandardOpenOption.CREATE_NEW,StandardOpenOption.WRITE);
+        println("Project-local REA observations saved; no target execution or project save requested.");
+    }
+
+    private long projectBatchAddress(String value) {
+        if (!value.matches("0x[0-9a-f]{8}")) throw new IllegalArgumentException("Canonical lowercase 32-bit address required");
+        return Long.parseUnsignedLong(value.substring(2),16);
+    }
+
+    private int projectBatchInteger(JsonElement value,int minimum,int maximum) {
+        java.math.BigDecimal decimal = value.getAsBigDecimal();
+        int integer = decimal.intValueExact();
+        if (integer < minimum || integer > maximum) throw new IllegalArgumentException("Integer resource budget exceeded");
+        return integer;
+    }
