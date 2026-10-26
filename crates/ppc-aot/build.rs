@@ -52,6 +52,7 @@ fn rotate_insert(source: u32, target: u32, shift: u32, begin: u32) -> u32 {
 fn main() {
     write_indexed_halfword_load_fixtures();
     write_ds_word_algebraic_fixtures();
+    write_formatter_integer_fixtures();
     write_vector_byte_splat_fixtures();
     write_add_record_fixtures();
     write_floating_fused_fixtures();
@@ -1777,6 +1778,64 @@ fn main() {
     let source =
         emitter::emit(&image, 0x1d0000, &functions).expect("native process fixtures translate");
     std::fs::write(out.join("process_threads.rs"), source).expect("write process fixtures");
+}
+
+fn write_formatter_integer_fixtures() {
+    let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR"));
+    let mut image = Vec::new();
+    let mut functions = Vec::new();
+    let mut append = |word: u32| {
+        let address = 0x280000 + image.len() as u32;
+        image.extend_from_slice(&word.to_be_bytes());
+        image.extend_from_slice(&0x4e800020_u32.to_be_bytes());
+        functions.push(emitter::Function {
+            address,
+            instructions: 2,
+        });
+        address
+    };
+    let mut metadata = String::from("pub const LHA: &[(u32,usize,usize,i16)] = &[\n");
+    for d in 0..32 {
+        for a in [0, d, (d + 1) % 32] {
+            for displacement in [-32768_i16, -32767, -2, -1, 0, 1, 2, 32767] {
+                let word = (42 << 26) | (d << 21) | (a << 16) | u32::from(displacement as u16);
+                let address = append(word);
+                metadata.push_str(&format!("({address},{d},{a},{displacement}),\n"));
+            }
+        }
+    }
+    metadata.push_str("];\npub const EXTSH: &[(u32,usize,usize,bool)] = &[\n");
+    for source in 0..32 {
+        for destination in 0..32 {
+            for record in [false, true] {
+                let address = append(x_form(source, destination, 0, 922, record));
+                metadata.push_str(&format!("({address},{source},{destination},{record}),\n"));
+            }
+        }
+    }
+    metadata.push_str("];\npub const SRD: &[(u32,usize,usize,usize)] = &[\n");
+    for destination in 0..32 {
+        let next = (destination + 1) % 32;
+        let next2 = (destination + 2) % 32;
+        for (source, shift) in [
+            (destination, destination),
+            (destination, next),
+            (next, destination),
+            (next, next),
+            (next, next2),
+            (0, next),
+            (next, 0),
+        ] {
+            let address = append(x_form(source, destination, shift, 539, false));
+            metadata.push_str(&format!("({address},{source},{destination},{shift}),\n"));
+        }
+    }
+    metadata.push_str("];\n");
+    let mut source = emitter::emit(&image, 0x280000, &functions)
+        .expect("strict halfword-sign and logical doubleword-shift fixtures translate");
+    source.push_str(&metadata);
+    std::fs::write(out.join("formatter_integer.rs"), source)
+        .expect("write formatter integer fixtures");
 }
 
 fn write_ds_word_algebraic_fixtures() {

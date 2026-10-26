@@ -472,6 +472,16 @@ pub fn emit_with_options(
                         "let value = m.ctx.gpr[{d}] as i8 as i64 as u64; {record} m.ctx.gpr[{a}] = value;"
                     )
                 }
+                31 if xo == 922 && b == 0 => {
+                    let record = if w & 1 != 0 {
+                        "m.record_result(value)?;"
+                    } else {
+                        ""
+                    };
+                    format!(
+                        "let value = m.ctx.gpr[{d}] as i16 as i64 as u64; {record} m.ctx.gpr[{a}] = value;"
+                    )
+                }
                 31 if xo == 21 && w & 1 == 0 => format!(
                     "m.ctx.gpr[{d}] = m.memory.load_u64(m.indexed_ea({a},{b}))?;"
                 ),
@@ -487,8 +497,14 @@ pub fn emit_with_options(
                 31 if xo == 24 && w & 1 == 0 => format!(
                     "m.ctx.gpr[{a}] = u64::from((m.ctx.gpr[{d}] as u32).checked_shl((m.ctx.gpr[{b}] & 63) as u32).unwrap_or(0));"
                 ),
+                31 if xo == 539 && w & 1 == 0 => format!(
+                    "m.ctx.gpr[{a}] = m.ctx.gpr[{d}].checked_shr((m.ctx.gpr[{b}] & 127) as u32).unwrap_or(0);"
+                ),
                 40 => format!(
                     "m.ctx.gpr[{d}] = u64::from(u16::from_be_bytes(m.memory.read(m.ea({a},{imm}),2)?));"
+                ),
+                42 => format!(
+                    "m.ctx.gpr[{d}] = i16::from_be_bytes(m.memory.read(m.ea({a},{imm}),2)?) as i64 as u64;"
                 ),
                 31 if xo == 824 => format!(
                     "m.ctx.gpr[{a}] = m.shift_right_word(m.ctx.gpr[{d}],{b},{})?;",
