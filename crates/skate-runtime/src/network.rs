@@ -14,6 +14,12 @@
 //! The exact extra 2.0 caller never reads its output buffer. Host WSADATA
 //! pointers and architecture-dependent fields are never serialized.
 
+#[path = "title_network_startup.rs"]
+mod title_network_startup;
+pub use title_network_startup::{
+    TitleNetworkObservation, TitleNetworkReceipt, TitleNetworkRequest, TitleNetworkSnapshot,
+};
+
 use native_platform::network::{WinsockInformation, WinsockLease};
 use ppc_runtime::{Fault, GuestAddr, Machine};
 use serde::Serialize;
@@ -38,6 +44,8 @@ pub enum NetworkAbiProfile {
     Skate2WindowsLaunchV1,
     /// Adds only the original config helper's proven dead-output WSA2.0 form.
     Skate2WindowsLaunchV2,
+    /// Adds the source-owned title network initializer without replacing its baseline.
+    Skate2WindowsLaunchV3,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -45,6 +53,8 @@ pub enum NetworkStartupRoute {
     XnetStartup,
     SocketWsa22,
     ConfigWsa20,
+    TitleXnetStartup,
+    TitleWsa22,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -81,12 +91,15 @@ pub struct LaunchNetworkSnapshot {
     pub key_capacity: usize,
     pub registered_keys: usize,
     pub retained_config: Option<[u8; 13]>,
+    /// Original launch routes only; additional title ownership is in title_owner.
     pub successful_xnet_startups: u32,
     pub successful_wsa_startups: u32,
     pub successful_wsa22_startups: u32,
     pub successful_wsa20_startups: u32,
+    /// References retained by this registry, not a process-global OS counter.
     pub active_native_leases: usize,
     pub native_startup_references: Vec<NativeStartupReference>,
+    pub title_owner: Option<TitleNetworkSnapshot>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -142,6 +155,7 @@ pub(super) struct NativeLaunchNetwork {
     leases: Vec<OwnedStartup>,
     xnet_startups: u32,
     wsa_startups: u32,
+    title_owner: Option<title_network_startup::TitleOwner>,
 }
 
 struct OwnedStartup {
@@ -235,10 +249,11 @@ impl NativeLaunchNetwork {
             leases,
             xnet_startups: 0,
             wsa_startups: 0,
+            title_owner: None,
         })
     }
 
-    pub(super) fn snapshot(&self) -> LaunchNetworkSnapshot {
+    pub(super) fn baseline_snapshot(&self) -> LaunchNetworkSnapshot {
         LaunchNetworkSnapshot {
             profile: NetworkAbiProfile::Skate2WindowsLaunchV2,
             declared_abi_target: LAUNCH_ABI_TARGET,
@@ -258,6 +273,7 @@ impl NativeLaunchNetwork {
             successful_wsa22_startups: self.route_count(NetworkStartupRoute::SocketWsa22),
             successful_wsa20_startups: self.route_count(NetworkStartupRoute::ConfigWsa20),
             active_native_leases: self.leases.len(),
+            title_owner: None,
             native_startup_references: self
                 .leases
                 .iter()
@@ -274,6 +290,29 @@ impl NativeLaunchNetwork {
                 })
                 .collect(),
         }
+    }
+
+    pub(super) fn baseline_capability_snapshot(&self) -> Option<LaunchNetworkSnapshot> {
+        if self
+            .title_owner
+            .as_ref()
+            .is_some_and(|o| !o.recognized(self.module.0))
+        {
+            return None;
+        }
+        Some(self.baseline_snapshot())
+    }
+
+    pub(super) fn snapshot(&self) -> LaunchNetworkSnapshot {
+        let mut snapshot = self.baseline_snapshot();
+        if let Some(owner) = &self.title_owner {
+            let title = owner.snapshot();
+            snapshot.profile = NetworkAbiProfile::Skate2WindowsLaunchV3;
+            snapshot.active_native_leases += title.active_native_leases;
+            owner.append_references(&mut snapshot.native_startup_references);
+            snapshot.title_owner = Some(title);
+        }
+        snapshot
     }
 
     fn route_count(&self, route: NetworkStartupRoute) -> u32 {

@@ -249,7 +249,11 @@ impl NativeKernel {
             })
     }
     fn title_address_capability(&self) -> Result<LaunchNetworkSnapshot, Fault> {
-        let snapshot = self.launch_network_snapshot().ok_or_else(unavailable)?;
+        let snapshot = self
+            .launch_network
+            .as_ref()
+            .and_then(|p| p.baseline_capability_snapshot())
+            .ok_or_else(unavailable)?;
         if snapshot.security != NetworkSecurityPolicy::RejectAllTransport
             || snapshot.registered_keys != 0
             || snapshot.retained_config != Some([13, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0])
@@ -452,7 +456,10 @@ impl NativeKernel {
             listener: request.context.listener,
             output_address: request.context.output,
             network_module_identity: capability.module_identity,
-            active_native_leases: capability.active_native_leases,
+            active_native_leases: self
+                .launch_network_snapshot()
+                .ok_or_else(unavailable)?
+                .active_native_leases,
             registered_secure_keys: capability.registered_keys,
             adapter,
             return_flags: flags,
@@ -715,5 +722,48 @@ mod tests {
         m.ctx.gpr[3] = 0;
         k.title_users = None;
         assert!(k.call(&mut m, 0x82d0_807c).is_err());
+    }
+    #[test]
+    fn lan_pending_queries_survive_recognized_title_reference_addition_and_removal() {
+        let (mut machine, mut kernel) = fixture();
+        let request = kernel
+            .begin_title_address_query(&machine, TARGET)
+            .unwrap()
+            .unwrap();
+        let observation = request.observe_with(|| Ok(sample()));
+        kernel
+            .launch_network
+            .as_mut()
+            .unwrap()
+            .title_reference_fixture(true);
+        kernel
+            .complete_title_address_query(&mut machine, request, observation)
+            .unwrap();
+        let ServiceOutput::NativeTitleAddress { receipt } =
+            &kernel.calls.last().unwrap().outputs[0]
+        else {
+            panic!("wrong receipt")
+        };
+        assert_eq!(receipt.active_native_leases, 6);
+        reset(&mut machine);
+        let request = kernel
+            .begin_title_address_query(&machine, TARGET)
+            .unwrap()
+            .unwrap();
+        let observation = request.observe_with(|| Ok(sample()));
+        kernel
+            .launch_network
+            .as_mut()
+            .unwrap()
+            .title_reference_fixture(false);
+        kernel
+            .complete_title_address_query(&mut machine, request, observation)
+            .unwrap();
+        let ServiceOutput::NativeTitleAddress { receipt } =
+            &kernel.calls.last().unwrap().outputs[0]
+        else {
+            panic!("wrong receipt")
+        };
+        assert_eq!(receipt.active_native_leases, 4);
     }
 }

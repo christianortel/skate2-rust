@@ -42,7 +42,8 @@ pub use named_objects::{EventSignalReceipt, NamedObjectsSnapshot, SemaphoreRelea
 pub use network::{
     LAUNCH_ABI_TARGET, LAUNCH_SDK_REQUEST, LaunchNetworkReceipt, LaunchNetworkSnapshot,
     NativeStartupReference, NetworkAbiProfile, NetworkOutputCoverage, NetworkSecurityPolicy,
-    NetworkStartupRoute, WSA_STARTUP_EX_TARGET, XNET_STARTUP_EX_TARGET,
+    NetworkStartupRoute, TitleNetworkObservation, TitleNetworkReceipt, TitleNetworkRequest,
+    TitleNetworkSnapshot, WSA_STARTUP_EX_TARGET, XNET_STARTUP_EX_TARGET,
 };
 pub use network_event_wait::{NetworkEventWaitReceipt, NetworkEventWaitRequest};
 pub use notifications::{
@@ -163,6 +164,9 @@ pub enum ServiceOutput {
     },
     LaunchNetwork {
         receipt: LaunchNetworkReceipt,
+    },
+    NativeTitleNetwork {
+        receipt: TitleNetworkReceipt,
     },
     NativeDelay {
         receipt: NativeDelayReceipt,

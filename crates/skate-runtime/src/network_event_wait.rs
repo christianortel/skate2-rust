@@ -99,7 +99,14 @@ impl NativeKernel {
         {
             return Err(unavailable());
         }
-        let provider = self.launch_network_snapshot().ok_or_else(unavailable)?;
+        // This worker owns the original launch capability. Recognized title
+        // startup references may coexist or retire while its event is pending;
+        // they do not replace or invalidate the original reference routes.
+        let provider = self
+            .launch_network
+            .as_ref()
+            .and_then(|provider| provider.baseline_capability_snapshot())
+            .ok_or_else(unavailable)?;
         if provider.successful_xnet_startups != 2
             || provider.successful_wsa_startups < 1
             || provider.active_native_leases < 3
@@ -485,6 +492,87 @@ mod tests {
         });
         let k = finish(process, host);
         assert!(k.named_objects_snapshot().pending_event_waits.is_empty());
+    }
+
+    #[test]
+    fn pending_wait_survives_recognized_title_reference_changes() {
+        let (mut parent, mut kernel, event) = fixture();
+        // Retain the four actual original-route references and two separately
+        // owned title references. No socket traffic or signal is manufactured.
+        kernel.launch_network = Some(crate::network::NativeLaunchNetwork::lan_policy_fixture());
+        kernel
+            .launch_network
+            .as_mut()
+            .unwrap()
+            .title_reference_fixture(true);
+        let (process, host) = spawn_socket(&mut parent, kernel, event, |m, s, event| {
+            let baseline = s
+                .kernel_mut()?
+                .launch_network
+                .as_ref()
+                .unwrap()
+                .baseline_snapshot();
+            assert_eq!(baseline.active_native_leases, 4);
+            assert_eq!(
+                s.kernel_mut()?
+                    .launch_network_snapshot()
+                    .unwrap()
+                    .active_native_leases,
+                6
+            );
+            let request = s
+                .kernel_mut()?
+                .begin_network_event_wait(m, TARGET)?
+                .unwrap();
+            let registers = m.ctx.gpr;
+            let lock = m.memory.read::<40>(GuestAddr(SOCKET + LOCK_OFFSET), 4)?;
+            for active in [false, true] {
+                s.kernel_mut()?
+                    .launch_network
+                    .as_mut()
+                    .unwrap()
+                    .title_reference_fixture(active);
+                assert_eq!(
+                    s.kernel_mut()?
+                        .launch_network_snapshot()
+                        .unwrap()
+                        .active_native_leases,
+                    if active { 6 } else { 4 }
+                );
+                assert!(!s.kernel_mut()?.poll_network_event_wait(m, &request)?);
+                assert_eq!(m.ctx.gpr, registers);
+                assert_eq!(
+                    m.memory.read::<40>(GuestAddr(SOCKET + LOCK_OFFSET), 4)?,
+                    lock
+                );
+                assert_eq!(
+                    s.kernel_mut()?
+                        .launch_network
+                        .as_ref()
+                        .unwrap()
+                        .baseline_snapshot(),
+                    baseline
+                );
+            }
+            m.ctx.gpr[3..5].copy_from_slice(&[u64::from(event), 0]);
+            s.kernel_mut()?.call(m, SIGNAL)?;
+            wait_inputs(m, event);
+            assert!(s.kernel_mut()?.poll_network_event_wait(m, &request)?);
+            let call = &s.kernel_mut()?.calls[request.call_index];
+            assert!(call.completed && call.result == Some(0));
+            assert_eq!(
+                request.receipt.provider_module_identity,
+                baseline.module_identity
+            );
+            Ok(())
+        });
+        let kernel = finish(process, host);
+        assert!(
+            kernel
+                .named_objects_snapshot()
+                .pending_event_waits
+                .is_empty()
+        );
     }
 
     #[test]
