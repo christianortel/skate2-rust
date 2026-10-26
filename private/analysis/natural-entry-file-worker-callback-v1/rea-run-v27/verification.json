@@ -1,0 +1,9 @@
+{
+  "schema_version": 1,
+  "passed": true,
+  "project_files_unchanged": 9,
+  "observations": 9,
+  "source_image_bytes_compared": 64,
+  "instruction_positions_checked": 8,
+  "scope": "Static REA observations only; no original-source, game execution or ABI proof"
+}

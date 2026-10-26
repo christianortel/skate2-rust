@@ -1,0 +1,21 @@
+{
+  "schema": 1,
+  "scope": "Original entry from optimized v65 plus exact runtime-reached 0x827D1610 code extent; prior runtime/renderer and gates retained; no gameplay acceptance.",
+  "parent_precompile_sha256": "3576a95e5c6c96bfa5c4635fd77ea54679997fa05f81948e794e90891701162c",
+  "parent_execution_sha256": "8b97c5317d4e56da941dbd0af4713cb35ae7a4b77012f593c6f7fef27c741305",
+  "selected_ranges": 4237,
+  "compiler_options": 492,
+  "source_files": 238,
+  "source_snapshot_all_entries_current": true,
+  "native_checkpoint_quantum": 64,
+  "statement_budget_per_thread": 256000000,
+  "call_budget_per_thread": 16000000,
+  "wall_seconds": 300,
+  "required_optimization_level": 1,
+  "required_build_profile_sha256": "7a7e31a07217d6fb1f77fef4a488bcb7bed377ec2b482f5f2d1f011c3543c566",
+  "required_builder_sha256": "4a0dce94c3b6e83863079735047091ccb8a80c46511a8bb50d7993eb25c50355",
+  "database_budget_freeze_sha256": "d47c384d2bb0747c6cd5a131c738c009220ca29a3838f38f4f44487c399541ff",
+  "game_frame": false,
+  "translation_freeze_sha256": "87e1a1b543d975b5b784f87f5302ca1d0e9a7bd8c1349a3e529d5a179c194d86",
+  "unchanged_parent_aot_bodies": 4236
+}

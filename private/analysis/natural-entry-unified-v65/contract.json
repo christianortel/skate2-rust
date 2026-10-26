@@ -1,0 +1,21 @@
+{
+  "schema": 1,
+  "scope": "Original entry from optimized v64 plus exact reached zero-store callback; prior AOT/runtime/renderer and original-entry gates retained. No gameplay acceptance.",
+  "parent_precompile_sha256": "1aa57f4c8ac93720f2fa72c2e135f0bb385828c37b8b110a70c0188cc452ff6e",
+  "parent_execution_sha256": "8bbd599f23183b8cf74453972e163693790506b208a75204f1590d0233fb5a67",
+  "selected_ranges": 4236,
+  "compiler_options": 492,
+  "source_files": 238,
+  "source_snapshot_all_entries_current": true,
+  "native_checkpoint_quantum": 64,
+  "statement_budget_per_thread": 256000000,
+  "call_budget_per_thread": 16000000,
+  "wall_seconds": 300,
+  "required_optimization_level": 1,
+  "required_build_profile_sha256": "7a7e31a07217d6fb1f77fef4a488bcb7bed377ec2b482f5f2d1f011c3543c566",
+  "required_builder_sha256": "4a0dce94c3b6e83863079735047091ccb8a80c46511a8bb50d7993eb25c50355",
+  "database_budget_freeze_sha256": "d47c384d2bb0747c6cd5a131c738c009220ca29a3838f38f4f44487c399541ff",
+  "game_frame": false,
+  "translation_freeze_sha256": "b4e3d11cf9e0bdef4d88a0d4fd83138bb4946d9016645650015383740e5bbcb3",
+  "unchanged_parent_aot_bodies": 4235
+}
