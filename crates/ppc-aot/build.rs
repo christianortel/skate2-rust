@@ -50,6 +50,7 @@ fn rotate_insert(source: u32, target: u32, shift: u32, begin: u32) -> u32 {
         | ((shift & 32) >> 4)
 }
 fn main() {
+    write_xoris_fixtures();
     write_count_leading_doubleword_fixtures();
     write_scalar_frontier_fixtures();
     write_gamma_scalar_fixtures();
@@ -1783,6 +1784,34 @@ fn main() {
     let source =
         emitter::emit(&image, 0x1d0000, &functions).expect("native process fixtures translate");
     std::fs::write(out.join("process_threads.rs"), source).expect("write process fixtures");
+}
+
+fn write_xoris_fixtures() {
+    const BASE: u32 = 0xd00000;
+    let mut image = Vec::new();
+    let mut functions = Vec::new();
+    let mut cases = String::from("\npub const CASES:&[(u32,usize,usize,u32)]=&[\n");
+    for source in 0..32 {
+        for destination in [source, 0, (source + 1) % 32, 31] {
+            for immediate in [0, 1, 0x8000, 0xffff, 0x050c, 0xa55a] {
+                let entry = BASE + image.len() as u32;
+                let word: u32 = (27 << 26) | (source << 21) | (destination << 16) | immediate;
+                image.extend_from_slice(&word.to_be_bytes());
+                image.extend_from_slice(&0x4e800020_u32.to_be_bytes());
+                functions.push(emitter::Function {
+                    address: entry,
+                    instructions: 2,
+                });
+                cases.push_str(&format!("({entry},{source},{destination},{immediate}),\n"));
+            }
+        }
+    }
+    cases.push_str("];\n");
+    let mut source =
+        emitter::emit(&image, BASE, &functions).expect("canonical XORIS fixtures translate");
+    source.push_str(&cases);
+    let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    std::fs::write(out.join("xoris.rs"), source).expect("write XORIS fixtures");
 }
 
 fn write_scalar_frontier_fixtures() {

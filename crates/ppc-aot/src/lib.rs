@@ -621,9 +621,9 @@ pub fn emit_with_options(
                         )
                     }
                 }
-                24..=26 => {
-                    let op = if w >> 26 == 26 { "^" } else { "|" };
-                    let operand = (w & 0xffff) << if w >> 26 == 25 { 16 } else { 0 };
+                24..=27 => {
+                    let op = if w >> 26 >= 26 { "^" } else { "|" };
+                    let operand = (w & 0xffff) << if matches!(w >> 26, 25 | 27) { 16 } else { 0 };
                     if a == d {
                         format!("m.ctx.gpr[{a}] {op}= {operand}_u64;")
                     } else {
