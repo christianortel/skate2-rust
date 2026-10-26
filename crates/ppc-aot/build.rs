@@ -50,6 +50,7 @@ fn rotate_insert(source: u32, target: u32, shift: u32, begin: u32) -> u32 {
         | ((shift & 32) >> 4)
 }
 fn main() {
+    write_count_leading_doubleword_fixtures();
     write_scalar_frontier_fixtures();
     write_gamma_scalar_fixtures();
     write_indexed_single_memory_fixtures();
@@ -1895,6 +1896,32 @@ fn write_scalar_frontier_fixtures() {
     source.push_str("];\n");
     let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR"));
     std::fs::write(out.join("scalar_frontier.rs"), source).expect("write scalar frontier fixtures");
+}
+
+fn write_count_leading_doubleword_fixtures() {
+    const BASE: u32 = 0xc00000;
+    let mut image = Vec::new();
+    let mut functions = Vec::new();
+    let mut metadata = String::from("\npub const CASES:&[(u32,usize,usize)]=&[\n");
+    for source in 0..32 {
+        for destination in 0..32 {
+            let entry = BASE + image.len() as u32;
+            let word = x_form(source, destination, 0, 58, false);
+            image.extend_from_slice(&word.to_be_bytes());
+            image.extend_from_slice(&0x4e800020_u32.to_be_bytes());
+            functions.push(emitter::Function {
+                address: entry,
+                instructions: 2,
+            });
+            metadata.push_str(&format!("({entry},{source},{destination}),\n"));
+        }
+    }
+    metadata.push_str("];\n");
+    let mut source =
+        emitter::emit(&image, BASE, &functions).expect("canonical CNTLZD fixtures translate");
+    source.push_str(&metadata);
+    let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR"));
+    std::fs::write(out.join("count_leading_doubleword.rs"), source).expect("write CNTLZD fixtures");
 }
 
 fn write_packed_word_store_fixture() {

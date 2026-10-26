@@ -847,6 +847,9 @@ pub fn emit_with_options(
                 31 if xo == 26 && w & 1 == 0 && b == 0 => {
                     format!("m.ctx.gpr[{a}] = u64::from((m.ctx.gpr[{d}] as u32).leading_zeros());")
                 }
+                31 if xo == 58 && w & 1 == 0 && b == 0 => {
+                    format!("m.ctx.gpr[{a}] = u64::from(m.ctx.gpr[{d}].leading_zeros());")
+                }
                 31 if (xo == 0 || xo == 32) && w & 0x0040_0001 == 0 => {
                     if w & 0x0020_0000 != 0 {
                         format!(
