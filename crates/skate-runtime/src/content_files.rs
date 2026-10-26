@@ -358,6 +358,55 @@ impl NativeContentFiles {
         Ok(file)
     }
 
+    fn verified_directory(mount: &Mount, folded: &str) -> io::Result<Option<File>> {
+        // Only directories belonging to the imported namespace are exposed.
+        // Derive host spelling from its manifest, including on case-sensitive OSes.
+        let relative = if folded.is_empty() {
+            String::new()
+        } else {
+            let prefix = format!("{folded}/");
+            let Some((_, entry)) = mount.files.iter().find(|(p, _)| p.starts_with(&prefix)) else {
+                return Ok(None);
+            };
+            entry
+                .path
+                .split('/')
+                .take(folded.split('/').count())
+                .collect::<Vec<_>>()
+                .join("/")
+        };
+        let mut path = mount.root.clone();
+        if !ordinary(&path)?.is_dir() {
+            return Err(invalid("mounted root is not an ordinary directory"));
+        }
+        for component in relative.split('/').filter(|p| !p.is_empty()) {
+            path.push(component);
+            if !ordinary(&path)?.is_dir() {
+                return Err(invalid("imported directory changed kind"));
+            }
+        }
+        if !path.canonicalize()?.starts_with(&mount.root) {
+            return Err(invalid("imported directory escaped its mount"));
+        }
+        let mut options = OpenOptions::new();
+        options.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            options
+                .share_mode(1)
+                .custom_flags(0x0200_0000 | 0x0020_0000);
+        }
+        let file = options.open(&path)?;
+        if !file.metadata()?.is_dir()
+            || !ordinary(&path)?.is_dir()
+            || !path.canonicalize()?.starts_with(&mount.root)
+        {
+            return Err(invalid("imported directory identity changed while opening"));
+        }
+        Ok(Some(file))
+    }
+
     /// NtOpenFile has six console arguments. NtCreateFile supplies the same
     /// open subset through eight registers plus CreateOptions at SP+0x54.
     pub fn service(
@@ -393,9 +442,116 @@ impl NativeContentFiles {
                 )
             }
             240 => self.read(machine, args, target),
+            231 => self.full_attributes(machine, args, target),
             232 | 247 => self.information(machine, ordinal, args, target),
             _ => Err(unavailable(target)),
         }
+    }
+
+    /// Source wrapper 82C72DF8 queries the mounted filename, then consumes the
+    /// attributes at NETWORK_OPEN_INFORMATION+48. The native record is obtained
+    /// from the same verified file identity; no guest handle is published.
+    /// https://learn.microsoft.com/windows-hardware/drivers/ddi/wdm/nf-wdm-zwqueryfullattributesfile
+    fn full_attributes(
+        &mut self,
+        machine: &mut Machine,
+        args: [u32; 8],
+        target: u32,
+    ) -> Result<u32, Fault> {
+        machine.require_known_gprs((1 << 1) | (1 << 3) | (1 << 4))?;
+        let stack = u32::try_from(machine.ctx.gpr[1]).map_err(|_| unavailable(target))?;
+        let [object, output, ..] = args;
+        if machine.last_pc != Some(0x82c7_2e30)
+            || machine.ctx.lr != 0x82c7_2e34
+            || machine.memory.load_u32(GuestAddr(0x82c7_2e30))? != 0x4809_5bbd
+            || stack % 16 != 0
+            || stack.checked_add(88) != Some(object)
+            || stack.checked_add(112) != Some(output)
+            || machine.ctx.gpr[3] != u64::from(object)
+            || machine.ctx.gpr[4] != u64::from(output)
+            || machine.memory.load_u32(GuestAddr(stack))?
+                != stack.checked_add(176).ok_or_else(|| unavailable(target))?
+        {
+            return Err(unavailable(target));
+        }
+        machine.memory.validate_range(GuestAddr(stack), 176, 16)?;
+        machine.memory.validate_range(GuestAddr(output), 56, 4)?;
+        let object = machine.memory.read::<12>(GuestAddr(object), 4)?;
+        if u32::from_be_bytes(object[..4].try_into().unwrap()) != 0xffff_fffd
+            || u32::from_be_bytes(object[4..8].try_into().unwrap()) != stack + 80
+            || u32::from_be_bytes(object[8..].try_into().unwrap()) != 0x40
+        {
+            return Err(unavailable(target));
+        }
+        let descriptor = machine.memory.read::<8>(GuestAddr(stack + 80), 4)?;
+        let length = usize::from(u16::from_be_bytes(descriptor[..2].try_into().unwrap()));
+        let maximum = usize::from(u16::from_be_bytes(descriptor[2..4].try_into().unwrap()));
+        let source = u32::from_be_bytes(descriptor[4..].try_into().unwrap());
+        if length == 0 || length > 1024 || maximum < length {
+            return Err(unavailable(target));
+        }
+        machine
+            .memory
+            .validate_range(GuestAddr(source), length, 1)?;
+        disjoint(source, length, output, 56, target)?;
+        let mut name = Vec::with_capacity(length);
+        for i in 0..length {
+            name.push(machine.memory.read::<1>(GuestAddr(source + i as u32), 1)?[0]);
+        }
+        let root_directory = std::str::from_utf8(&name).ok().and_then(|s| {
+            match s.replace('\\', "/").to_ascii_lowercase().as_str() {
+                "game:/" | "d:/" => Some(String::new()),
+                "game:/data" | "d:/data" | "game:/data/" | "d:/data/" => Some("data".to_owned()),
+                _ => None,
+            }
+        });
+        let Some(path) = guest_path(&name).or(root_directory) else {
+            return Ok(NAME_INVALID);
+        };
+        let mount = self.mount.as_ref().ok_or_else(|| unavailable(target))?;
+        let (file, expected_bytes, directory) = if let Some(entry) = mount.files.get(&path) {
+            match Self::verified_file(mount, entry) {
+                Ok(file) => (file, Some(entry.bytes), false),
+                Err(error) => return Ok(status_for(&error)),
+            }
+        } else {
+            match Self::verified_directory(mount, &path) {
+                Ok(Some(directory)) => (directory, None, true),
+                Ok(None) => return Ok(NAME_NOT_FOUND),
+                Err(error) => return Ok(status_for(&error)),
+            }
+        };
+        let metadata = match if directory {
+            native_platform::directory_information(&file)
+        } else {
+            native_platform::file_information(&file)
+        } {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::Unsupported => {
+                return Err(unavailable(target));
+            }
+            Err(error) => return Ok(status_for(&error)),
+        };
+        if expected_bytes.is_some_and(|n| metadata.end_of_file != n) {
+            return Ok(FILE_CORRUPT);
+        }
+        let mut bytes = [0_u8; 56];
+        for (index, value) in [
+            metadata.creation_time,
+            metadata.last_access_time,
+            metadata.last_write_time,
+            metadata.change_time,
+            metadata.allocation_size,
+            metadata.end_of_file,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            bytes[index * 8..index * 8 + 8].copy_from_slice(&value.to_be_bytes());
+        }
+        bytes[48..52].copy_from_slice(&metadata.attributes.to_be_bytes());
+        machine.memory.write(GuestAddr(output), bytes, 4)?;
+        Ok(SUCCESS)
     }
 
     fn open(&mut self, machine: &mut Machine, args: [u32; 6], target: u32) -> Result<u32, Fault> {
@@ -809,6 +965,167 @@ pub(crate) mod tests {
                 fs::remove_dir_all(path).unwrap();
             }
         }
+    }
+
+    fn full_attributes_fixture() -> Fixture {
+        let mut f = Fixture::new();
+        f.machine
+            .memory
+            .map(GuestAddr(0x8000), vec![0xa5; 256])
+            .unwrap();
+        f.machine
+            .memory
+            .map(
+                GuestAddr(0x82c7_2e30),
+                0x4809_5bbd_u32.to_be_bytes().to_vec(),
+            )
+            .unwrap();
+        f.machine.ctx.gpr[1] = 0x8000;
+        f.machine.ctx.gpr[3] = 0x8058;
+        f.machine.ctx.gpr[4] = 0x8070;
+        f.machine.ctx.lr = 0x82c7_2e34;
+        f.machine.last_pc = Some(0x82c7_2e30);
+        f.machine
+            .memory
+            .store_u32(GuestAddr(0x8000), 0x80b0)
+            .unwrap();
+        for (a, v) in [(0x8058, 0xffff_fffd), (0x805c, 0x8050), (0x8060, 0x40)] {
+            f.machine.memory.store_u32(GuestAddr(a), v).unwrap();
+        }
+        full_attributes_name(&mut f, b"GaMe:\\DATA\\packet.bin");
+        f
+    }
+
+    fn full_attributes_name(f: &mut Fixture, name: &[u8]) {
+        f.name(name);
+        let descriptor = f.machine.memory.read::<8>(GuestAddr(0x1030), 4).unwrap();
+        f.machine
+            .memory
+            .write(GuestAddr(0x8050), descriptor, 4)
+            .unwrap();
+    }
+
+    fn query_full_attributes(f: &mut Fixture) -> Result<u32, Fault> {
+        f.files.service(
+            &mut f.machine,
+            231,
+            [0x8058, 0x8070, 0, 0, 0, 0, 0, 0],
+            TARGET,
+        )
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn full_attributes_by_path_returns_real_verified_metadata_without_open_handle_or_cursor() {
+        let mut f = full_attributes_fixture();
+        let host = File::open(f.root.join("data/Packet.BIN")).unwrap();
+        let expected = native_platform::file_information(&host).unwrap();
+        let before = f.machine.memory.read::<256>(GuestAddr(0x8000), 1).unwrap();
+        let snapshot = f.files.snapshot();
+        let registers = f.machine.ctx.gpr;
+        assert_eq!(query_full_attributes(&mut f).unwrap(), SUCCESS);
+        let after = f.machine.memory.read::<256>(GuestAddr(0x8000), 1).unwrap();
+        assert_eq!(&before[..112], &after[..112]);
+        assert_eq!(&before[168..], &after[168..]);
+        for (offset, value) in [
+            (0, expected.creation_time),
+            (16, expected.last_write_time),
+            (24, expected.change_time),
+            (32, expected.allocation_size),
+            (40, expected.end_of_file),
+        ] {
+            assert_eq!(&after[112 + offset..120 + offset], &value.to_be_bytes());
+        }
+        assert_eq!(&after[160..164], &expected.attributes.to_be_bytes());
+        assert_eq!(&after[164..168], &[0; 4]);
+        assert_eq!(f.files.snapshot(), snapshot);
+        assert_eq!(f.machine.ctx.gpr, registers);
+        drop(host);
+        full_attributes_name(&mut f, b"D:\\DaTa");
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        let directory = OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .custom_flags(0x0200_0000 | 0x0020_0000)
+            .open(f.root.join("data"))
+            .unwrap();
+        let native = native_platform::directory_information(&directory).unwrap();
+        assert_eq!(query_full_attributes(&mut f).unwrap(), SUCCESS);
+        assert_eq!(
+            f.machine.memory.load_u32(GuestAddr(0x80a0)).unwrap(),
+            native.attributes
+        );
+        assert_eq!(
+            native.attributes,
+            fs::metadata(f.root.join("data")).unwrap().file_attributes()
+        );
+        assert_eq!(native.attributes & 0x10, 0x10);
+        assert_eq!(f.files.snapshot(), snapshot);
+        drop(directory);
+    }
+
+    #[test]
+    fn full_attributes_by_path_failures_never_publish_output_or_handles() {
+        for (name, status) in [
+            (b"d:\\data\\missing.bin".as_slice(), NAME_NOT_FOUND),
+            (b"game:\\data\\..\\Packet.BIN".as_slice(), NAME_INVALID),
+        ] {
+            let mut f = full_attributes_fixture();
+            full_attributes_name(&mut f, name);
+            let before = f.machine.memory.read::<256>(GuestAddr(0x8000), 1).unwrap();
+            let snapshot = f.files.snapshot();
+            assert_eq!(query_full_attributes(&mut f).unwrap(), status);
+            assert_eq!(
+                f.machine.memory.read::<256>(GuestAddr(0x8000), 1).unwrap(),
+                before
+            );
+            assert_eq!(f.files.snapshot(), snapshot);
+        }
+        for case in 0..8 {
+            let mut f = full_attributes_fixture();
+            match case {
+                0 => f.machine.last_pc = Some(0x82c7_2e2c),
+                1 => f.machine.ctx.lr += 4,
+                2 => f
+                    .machine
+                    .memory
+                    .store_u32(GuestAddr(0x8000), 0x80a0)
+                    .unwrap(),
+                3 => f.machine.memory.store_u32(GuestAddr(0x8058), 0).unwrap(),
+                4 => f.machine.memory.store_u32(GuestAddr(0x8060), 0).unwrap(),
+                5 => f
+                    .machine
+                    .memory
+                    .write(GuestAddr(0x8052), [0; 2], 2)
+                    .unwrap(),
+                6 => f.machine.ctx.gpr[4] += 4,
+                _ => f
+                    .machine
+                    .memory
+                    .write(GuestAddr(0x8050), [0; 8], 4)
+                    .unwrap(),
+            }
+            let before = f.machine.memory.read::<256>(GuestAddr(0x8000), 1).unwrap();
+            let snapshot = f.files.snapshot();
+            assert!(query_full_attributes(&mut f).is_err());
+            assert_eq!(
+                f.machine.memory.read::<256>(GuestAddr(0x8000), 1).unwrap(),
+                before
+            );
+            assert_eq!(f.files.snapshot(), snapshot);
+        }
+        let mut f = full_attributes_fixture();
+        let file = f.root.join("data/Packet.BIN");
+        let mut bytes = fs::read(&file).unwrap();
+        bytes[0] ^= 1;
+        fs::write(file, bytes).unwrap();
+        let before = f.machine.memory.read::<256>(GuestAddr(0x8000), 1).unwrap();
+        assert_eq!(query_full_attributes(&mut f).unwrap(), FILE_CORRUPT);
+        assert_eq!(
+            f.machine.memory.read::<256>(GuestAddr(0x8000), 1).unwrap(),
+            before
+        );
+        assert!(f.files.snapshot().handles.is_empty());
     }
 
     #[test]

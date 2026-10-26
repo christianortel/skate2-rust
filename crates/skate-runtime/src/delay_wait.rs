@@ -57,6 +57,11 @@ impl Default for NativeDelays {
         }
     }
 }
+impl NativeDelays {
+    pub(super) fn has_pending(&self, caller: u32) -> bool {
+        self.active.iter().any(|delay| delay.caller == caller)
+    }
+}
 
 struct RetainedDelay {
     sequence: u64,
@@ -138,11 +143,12 @@ impl NativeKernel {
         }
         let (stack, arguments) = inputs(machine)?;
         let caller = self.thread_objects.validate_current(machine, target)?;
-        if self
-            .delays
-            .active
-            .iter()
-            .any(|delay| delay.caller == caller)
+        if self.alertable_delays.has_pending(caller)
+            || self
+                .delays
+                .active
+                .iter()
+                .any(|delay| delay.caller == caller)
         {
             return Err(unavailable());
         }

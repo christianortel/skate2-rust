@@ -2,6 +2,7 @@
 //! No host instruction interpreter or compatibility runtime is used.
 #![forbid(unsafe_code)]
 
+mod alertable_delay;
 mod content_cache;
 mod content_device;
 mod content_files;
@@ -31,6 +32,9 @@ mod tls;
 pub mod video;
 mod virtual_memory;
 
+pub use alertable_delay::{
+    AlertableDelayObservation, AlertableDelayRequest, NativeAlertableDelayReceipt,
+};
 pub use content_cache::{ContentCacheReadReceipt, ContentCacheReceipt, ContentCacheSnapshot};
 pub use content_device::{
     ContentDeviceObservation, ContentDeviceQuery, ContentDeviceReceipt, NativeContentDeviceSnapshot,
@@ -171,6 +175,9 @@ pub enum ServiceOutput {
     NativeDelay {
         receipt: NativeDelayReceipt,
     },
+    NativeAlertableDelay {
+        receipt: NativeAlertableDelayReceipt,
+    },
     PerformanceFrequency {
         receipt: PerformanceFrequencyReceipt,
     },
@@ -199,6 +206,7 @@ pub struct NativeKernel {
     timebase: timebase::NativeTimebase,
     tick_count: Option<tick_count::NativeTickCount>,
     delays: delay_wait::NativeDelays,
+    alertable_delays: alertable_delay::NativeAlertableDelays,
     thread_objects: thread_objects::NativeThreadObjects,
     thread_runtime: thread_runtime::NativeThreadRuntime,
     // The shared process kernel outlives all child operations. Startup leases
@@ -372,6 +380,7 @@ impl BootState {
             timebase: timebase::NativeTimebase::default(),
             tick_count: None,
             delays: delay_wait::NativeDelays::default(),
+            alertable_delays: alertable_delay::NativeAlertableDelays::default(),
             thread_objects: thread_objects::NativeThreadObjects::new(
                 layout.initial_thread,
                 layout.thread_type_identity,
@@ -579,6 +588,7 @@ impl Services for NativeKernel {
             ("xboxkrnl.exe", 210) => (0xff << 3) | (1 << 1),
             ("xboxkrnl.exe", 223) => 0b11_1111 << 3,
             ("xboxkrnl.exe", 240) => 0xff << 3,
+            ("xboxkrnl.exe", 231) => (0b11 << 3) | (1 << 13),
             ("xboxkrnl.exe", 232 | 247) => 0b1_1111 << 3,
             ("xboxkrnl.exe", 212 | 218) => (0b111 << 3) | (1 << 13),
             ("xboxkrnl.exe", 209 | 213) => 0b1111 << 3,
@@ -778,7 +788,7 @@ impl Services for NativeKernel {
                     }
                     Some(self.content_files.close(arguments[0]))
                 }
-                ("xboxkrnl.exe", 210 | 223 | 232 | 240 | 247) => {
+                ("xboxkrnl.exe", 210 | 223 | 231 | 232 | 240 | 247) => {
                     let inputs = std::array::from_fn(|i| machine.ctx.gpr[3 + i] as u32);
                     let before = self.content_files.cache_read_receipt().map(|r| r.sequence);
                     if ordinal == 240 {
@@ -1206,6 +1216,7 @@ mod tests {
             timebase: timebase::NativeTimebase::default(),
             tick_count: None,
             delays: delay_wait::NativeDelays::default(),
+            alertable_delays: alertable_delay::NativeAlertableDelays::default(),
             thread_objects: thread_objects::NativeThreadObjects::new(0x4000, 0x9000),
             thread_runtime: thread_runtime::NativeThreadRuntime::new(vec![0; 8], 64, 262144),
             calls: Vec::new(),

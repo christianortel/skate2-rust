@@ -4,6 +4,7 @@
 
 use std::{fs::File, io};
 pub mod capacity;
+pub mod delay;
 pub mod display;
 pub mod network;
 pub mod network_adapter;
@@ -38,6 +39,25 @@ pub fn file_information(file: &File) -> io::Result<FileInformation> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "native file information is currently implemented only on Windows",
+        ))
+    }
+}
+
+/// Query an already-open ordinary directory without changing its handle,
+/// ownership or attributes. Basic and standard information must both identify
+/// a nondeleting directory; reparse points and negative metadata are rejected.
+/// The two OS queries do not constitute an atomic metadata snapshot.
+pub fn directory_information(directory: &File) -> io::Result<FileInformation> {
+    #[cfg(windows)]
+    {
+        windows::directory_information(directory)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = directory;
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "native directory information is currently implemented only on Windows",
         ))
     }
 }
@@ -82,7 +102,43 @@ mod windows {
         })
     }
 
+    fn checked_directory_information(
+        basic: &FILE_BASIC_INFO,
+        standard: &FILE_STANDARD_INFO,
+    ) -> io::Result<FileInformation> {
+        if !standard.Directory
+            || standard.DeletePending
+            || basic.FileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0
+            || basic.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "native metadata requires an ordinary nondeleting directory",
+            ));
+        }
+        Ok(FileInformation {
+            creation_time: nonnegative(basic.CreationTime)?,
+            last_access_time: nonnegative(basic.LastAccessTime)?,
+            last_write_time: nonnegative(basic.LastWriteTime)?,
+            change_time: nonnegative(basic.ChangeTime)?,
+            allocation_size: nonnegative(standard.AllocationSize)?,
+            end_of_file: nonnegative(standard.EndOfFile)?,
+            attributes: basic.FileAttributes,
+        })
+    }
+
     pub(super) fn file_information(file: &File) -> io::Result<FileInformation> {
+        query_information(file, checked_information)
+    }
+
+    pub(super) fn directory_information(directory: &File) -> io::Result<FileInformation> {
+        query_information(directory, checked_directory_information)
+    }
+
+    fn query_information(
+        file: &File,
+        validate: fn(&FILE_BASIC_INFO, &FILE_STANDARD_INFO) -> io::Result<FileInformation>,
+    ) -> io::Result<FileInformation> {
         let borrowed = file.as_handle();
         let handle = borrowed.as_raw_handle();
         // SAFETY: std::File owns this valid handle for the complete call. The
@@ -125,7 +181,7 @@ mod windows {
         if succeeded == 0 {
             return Err(io::Error::last_os_error());
         }
-        checked_information(&basic, &standard)
+        validate(&basic, &standard)
     }
 
     #[cfg(test)]
@@ -240,6 +296,92 @@ mod windows {
                 file_information(&device).unwrap_err().kind(),
                 io::ErrorKind::Unsupported
             );
+        }
+
+        #[test]
+        fn actual_directory_metadata_preserves_all_attributes_and_handle_kind() {
+            let parent = std::env::temp_dir().canonicalize().unwrap();
+            let nonce = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let path = parent.join(format!(
+                "skate-native-directory-{}-{nonce}",
+                std::process::id()
+            ));
+            std::fs::create_dir(&path).unwrap();
+            let original_permissions = std::fs::metadata(&path).unwrap().permissions();
+            let mut readonly = original_permissions.clone();
+            readonly.set_readonly(true);
+            std::fs::set_permissions(&path, readonly).unwrap();
+            let directory = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(1)
+                .custom_flags(0x0220_0000) // BACKUP_SEMANTICS | OPEN_REPARSE_POINT
+                .open(&path)
+                .unwrap();
+            let before = directory.metadata().unwrap();
+            assert_ne!(before.file_attributes() & 1, 0); // Actual extra bit, not just DIRECTORY.
+            let actual = directory_information(&directory).unwrap();
+            assert_eq!(actual.attributes, before.file_attributes());
+            assert_eq!(actual.creation_time, before.creation_time());
+            assert_eq!(actual.last_access_time, before.last_access_time());
+            assert_eq!(actual.last_write_time, before.last_write_time());
+            assert_eq!(actual.end_of_file, before.file_size());
+            assert!(actual.change_time > 0);
+            assert!(directory.metadata().unwrap().is_dir()); // Borrow did not close it.
+            assert!(file_information(&directory).is_err()); // Existing file guard unchanged.
+            let regular = File::open(std::env::current_exe().unwrap()).unwrap();
+            assert!(directory_information(&regular).is_err());
+            assert_eq!(
+                directory_information(&File::open("NUL").unwrap())
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::Unsupported
+            );
+
+            // Guard/width checks use explicit structure inputs, independently
+            // of this host filesystem's often-zero directory allocation/EOF.
+            let basic = FILE_BASIC_INFO {
+                CreationTime: 1,
+                LastAccessTime: 2,
+                LastWriteTime: 3,
+                ChangeTime: 4,
+                FileAttributes: 0x31,
+            };
+            let standard = FILE_STANDARD_INFO {
+                AllocationSize: 0x1_0000_0101,
+                EndOfFile: 0x2_0000_0202,
+                NumberOfLinks: 1,
+                DeletePending: false,
+                Directory: true,
+            };
+            let wide = checked_directory_information(&basic, &standard).unwrap();
+            assert_eq!(
+                (wide.allocation_size, wide.end_of_file, wide.attributes),
+                (0x1_0000_0101, 0x2_0000_0202, 0x31)
+            );
+            for field in 0..10 {
+                let mut b = basic;
+                let mut s = standard;
+                match field {
+                    0 => b.CreationTime = -1,
+                    1 => b.LastAccessTime = -1,
+                    2 => b.LastWriteTime = -1,
+                    3 => b.ChangeTime = -1,
+                    4 => s.AllocationSize = -1,
+                    5 => s.EndOfFile = -1,
+                    6 => s.Directory = false,
+                    7 => s.DeletePending = true,
+                    8 => b.FileAttributes &= !FILE_ATTRIBUTE_DIRECTORY,
+                    _ => b.FileAttributes |= FILE_ATTRIBUTE_REPARSE_POINT,
+                }
+                assert!(checked_directory_information(&b, &s).is_err());
+            }
+            drop(directory);
+            assert!(path.canonicalize().unwrap().starts_with(&parent));
+            std::fs::set_permissions(&path, original_permissions).unwrap();
+            std::fs::remove_dir(&path).unwrap();
         }
     }
 }
