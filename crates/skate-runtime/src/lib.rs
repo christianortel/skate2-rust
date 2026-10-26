@@ -465,6 +465,7 @@ impl Services for NativeKernel {
             ("xam.xex", 651) => 4,
             ("xam.xex", 528) => 1,
             ("xam.xex", 522) => 3,
+            ("xam.xex", 750) => 8,
             ("xboxkrnl.exe", 207) => 1,
             ("xboxkrnl.exe", 405) => 2,
             ("xboxkrnl.exe", 407) => 3,
@@ -515,6 +516,7 @@ impl Services for NativeKernel {
             ("xam.xex", 651) => (0b1111 << 3) | (1 << 13) | (1 << 1),
             ("xam.xex", 528) => (1 << 3) | (1 << 13) | (1 << 1),
             ("xam.xex", 522) => (0b111 << 3) | (1 << 13) | (1 << 1),
+            ("xam.xex", 750) => (0xff << 3) | (1 << 13) | (1 << 1),
             ("xboxkrnl.exe", 405) => (0b11 << 3) | (1 << 13) | (1 << 1),
             ("xboxkrnl.exe", 407) => (0b111 << 3) | (1 << 13) | (1 << 1),
             ("xam.xex", 977) => 1 << 3,
@@ -570,6 +572,10 @@ impl Services for NativeKernel {
                 .outputs
                 .push(ServiceOutput::LaunchNetwork { receipt });
             Some(u64::from(result))
+        } else if library == "xam.xex" && ordinal == 750 {
+            Some(u64::from(
+                self.achievement_enumerator_service(machine, target)?,
+            ))
         } else if library == "xam.xex" && matches!(ordinal, 528 | 522) {
             Some(u64::from(
                 self.title_user_service(machine, ordinal, target)?,

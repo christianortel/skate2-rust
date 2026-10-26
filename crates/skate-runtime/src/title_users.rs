@@ -5,6 +5,9 @@
 //! Original 828DCCF0/82C6FEC8 prove the two supported query consumers. On failed
 //! XUID lookup the original constructor clears its own 8B destination before
 //! using it, so this bounded negative service leaves that destination untouched.
+//! The reached achievement request also handles an absent local profile with
+//! a declared native-port Win32 error. Its whole failure consumer bypasses both
+//! output locals. No achievement enumerator or progression is fabricated.
 use crate::{NativeKernel, ServiceOutput};
 use ppc_runtime::{Fault, GuestAddr, Machine};
 use serde::Serialize;
@@ -16,6 +19,7 @@ use std::{
 const SIGNIN: u32 = 0x82d0_807c;
 const XUID: u32 = 0x82d0_814c;
 const NO_SUCH_USER: u32 = 0x8007_0525;
+const NO_SUCH_USER_CODE: u32 = 1317;
 static NEXT_REGISTRY: AtomicU64 = AtomicU64::new(1);
 
 /// An opaque identity supplied by a frontend that owns an existing PC profile.
@@ -79,6 +83,23 @@ pub enum NativeTitleUserReceipt {
         guest_output_bytes: usize,
         output_coverage: &'static str,
     },
+    AchievementEnumeratorUnavailable {
+        registry_id: u64,
+        generation: u64,
+        observation_sequence: u64,
+        title_selector: u32,
+        user_index: u32,
+        requested_xuid: u64,
+        detail_flags: u32,
+        starting_index: u32,
+        requested_count: u32,
+        buffer_size_output_address: u32,
+        handle_output_address: u32,
+        result: u32,
+        guest_output_bytes: usize,
+        enumerator_created: bool,
+        policy: &'static str,
+    },
 }
 
 pub(super) struct NativeTitleUsers {
@@ -107,7 +128,7 @@ impl NativeTitleUsers {
             generation: self.generation,
             successful_queries: self.queries,
             slots: self.slots.clone(),
-            guest_coverage: "Only exact original-constructor vacant-slot queries: NotSignedIn0 and NoSuchUser HRESULT; native-bound slots and all Xbox/Live identity mappings unavailable",
+            guest_coverage: "Only reached vacant-slot constructor and achievement queries: NotSignedIn0, NoSuchUser HRESULT or Win32 absent-user error; no guest mapping for native-bound profiles, Xbox/Live identity or achievement enumerator",
         }
     }
 
@@ -207,6 +228,101 @@ impl NativeKernel {
             .as_mut()
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "native users not bound"))?
             .unbind(index)
+    }
+
+    fn achievement_enumerator_context(
+        &self,
+        machine: &Machine,
+        target: u32,
+    ) -> Result<[u32; 8], Fault> {
+        machine.require_known_gprs((0xff << 3) | (1 << 1) | (1 << 13))?;
+        let current = self.thread_objects.validate_current(machine, target)?;
+        if target != 0x82d0_813c
+            || !self.thread_objects.is_initial_thread(current)
+            || machine.last_pc != Some(0x82c6_feb8)
+            || !equal_address(machine.ctx.lr, 0x82c6_febc)
+            || machine.memory.load_u32(GuestAddr(0x82c6_feb8))? != 0x4809_8285
+            || machine.memory.load_u32(GuestAddr(0x828e_bfc4))? != 0x4838_3e7d
+        {
+            return Err(unavailable(target));
+        }
+        let inputs: [u32; 8] = std::array::from_fn(|i| machine.ctx.gpr[3 + i] as u32);
+        for register in [3, 4, 6, 7, 8, 9, 10] {
+            word(machine, register, target)?;
+        }
+        // This is the exact reached current-title/local-user request. XUID is
+        // validated as full64 zero, never truncated from an unknown identity.
+        if inputs[..2] != [0, 0] || machine.ctx.gpr[5] != 0 || inputs[3..6] != [u32::MAX, 0, 50] {
+            return Err(unavailable(target));
+        }
+        let stack = word(machine, 1, target)?;
+        if !stack.is_multiple_of(16) || !self.virtual_memory.initial_stack_contains(stack, 464) {
+            return Err(unavailable(target));
+        }
+        machine.memory.validate_range(GuestAddr(stack), 464, 16)?;
+        if machine.memory.load_u32(GuestAddr(stack))? != stack + 160
+            || machine.memory.load_u32(GuestAddr(stack + 152))? != 0x828e_bfc8
+            || machine.memory.load_u32(GuestAddr(stack + 160))? != stack + 464
+            || machine.memory.load_u32(GuestAddr(stack + 456))? != 0x828e_bdb4
+            || inputs[6] != stack + 248
+            || inputs[7] != stack + 244
+        {
+            return Err(unavailable(target));
+        }
+        // Validate both original writable cells without inspecting their old
+        // uninitialized bytes. They are not used on this whole failure path.
+        machine.memory.validate_range(GuestAddr(inputs[6]), 4, 4)?;
+        machine.memory.validate_range(GuestAddr(inputs[7]), 4, 4)?;
+        Ok(inputs)
+    }
+
+    pub(super) fn achievement_enumerator_service(
+        &mut self,
+        machine: &Machine,
+        target: u32,
+    ) -> Result<u32, Fault> {
+        let inputs = self.achievement_enumerator_context(machine, target)?;
+        let users = self
+            .title_users
+            .as_mut()
+            .ok_or_else(|| unavailable(target))?;
+        if users.slots[inputs[1] as usize].is_some() {
+            return Err(unavailable(target));
+        }
+        let observation = users
+            .queries
+            .checked_add(1)
+            .ok_or_else(|| unavailable(target))?;
+        self.calls
+            .last_mut()
+            .expect("call recorded")
+            .outputs
+            .try_reserve(1)
+            .map_err(|_| unavailable(target))?;
+        let receipt = NativeTitleUserReceipt::AchievementEnumeratorUnavailable {
+            registry_id: users.id,
+            generation: users.generation,
+            observation_sequence: observation,
+            title_selector: inputs[0],
+            user_index: inputs[1],
+            requested_xuid: machine.ctx.gpr[5],
+            detail_flags: inputs[3],
+            starting_index: inputs[4],
+            requested_count: inputs[5],
+            buffer_size_output_address: inputs[6],
+            handle_output_address: inputs[7],
+            result: NO_SUCH_USER_CODE,
+            guest_output_bytes: 0,
+            enumerator_created: false,
+            policy: "Native port rejects the actually vacant owned local slot with Win32 ERROR_NO_SUCH_USER before enumeration backend; console SDK validation order is not claimed",
+        };
+        users.queries = observation;
+        self.calls
+            .last_mut()
+            .expect("call recorded")
+            .outputs
+            .push(ServiceOutput::NativeTitleUser { receipt });
+        Ok(NO_SUCH_USER_CODE)
     }
 
     fn title_user_context(
@@ -492,6 +608,208 @@ mod tests {
 
     fn key(value: &str) -> NativePcProfileKey {
         NativePcProfileKey::new(value.into()).unwrap()
+    }
+
+    const ACHIEVEMENTS: u32 = 0x82d0_813c;
+
+    fn achievement_fixture() -> (Machine, NativeKernel) {
+        let (mut m, mut k) = fixture();
+        for (pc, instruction) in [(0x82c6_feb8, 0x4809_8285_u32), (0x828e_bfc4, 0x4838_3e7d)] {
+            m.memory
+                .map(GuestAddr(pc), instruction.to_be_bytes().to_vec())
+                .unwrap();
+        }
+        for (address, value) in [
+            (STACK, STACK + 160),
+            (STACK + 152, 0x828e_bfc8),
+            (STACK + 160, STACK + 464),
+            (STACK + 456, 0x828e_bdb4),
+        ] {
+            m.memory.store_u32(GuestAddr(address), value).unwrap();
+        }
+        k.imports.insert(ACHIEVEMENTS, ("xam.xex".into(), 750));
+        achievement_context(&mut m);
+        (m, k)
+    }
+
+    fn achievement_context(m: &mut Machine) {
+        m.ctx.gpr[1] = u64::from(STACK);
+        m.ctx.gpr[3..11].copy_from_slice(&[
+            0,
+            0,
+            0,
+            u64::MAX,
+            0,
+            50,
+            u64::from(STACK + 248),
+            u64::from(STACK + 244),
+        ]);
+        m.mark_gprs_known((1 << 1) | (0xff << 3) | (1 << 13));
+        m.last_pc = Some(0x82c6_feb8);
+        m.ctx.lr = 0x82c6_febc;
+    }
+
+    #[test]
+    fn achievement_request_reports_actual_vacancy_with_eight_inputs_and_no_enumerator_or_writes() {
+        let (mut m, mut k) = achievement_fixture();
+        k.enable_native_title_users().unwrap();
+        let objects = k.named_objects_snapshot();
+        for (n, flags) in [u64::MAX, u64::from(u32::MAX)].into_iter().enumerate() {
+            achievement_context(&mut m);
+            m.ctx.gpr[6] = flags;
+            for register in 11..13 {
+                m.invalidate_gpr(register, 0x1234);
+            }
+            let bytes: Vec<_> = m.memory.regions().map(|(a, b)| (a, b.to_vec())).collect();
+            k.call(&mut m, ACHIEVEMENTS).unwrap();
+            assert_eq!(m.ctx.gpr[3], 1317);
+            assert_ne!(m.ctx.gpr[3], u64::from(NO_SUCH_USER));
+            assert_eq!(
+                m.memory
+                    .regions()
+                    .map(|(a, b)| (a, b.to_vec()))
+                    .collect::<Vec<_>>(),
+                bytes
+            );
+            assert_eq!(k.named_objects_snapshot(), objects);
+            let call = k.calls.last().unwrap();
+            assert!(call.completed);
+            assert_eq!(call.result, Some(1317));
+            assert_eq!(
+                call.arguments,
+                [
+                    Some(0),
+                    Some(0),
+                    Some(0),
+                    Some(u32::MAX),
+                    Some(0),
+                    Some(50),
+                    Some(STACK + 248),
+                    Some(STACK + 244)
+                ]
+            );
+            assert!(matches!(
+                &call.outputs[0],
+                ServiceOutput::NativeTitleUser {
+                    receipt: NativeTitleUserReceipt::AchievementEnumeratorUnavailable {
+                        title_selector: 0,
+                        user_index: 0,
+                        requested_xuid: 0,
+                        detail_flags: u32::MAX,
+                        starting_index: 0,
+                        requested_count: 50,
+                        result: 1317,
+                        guest_output_bytes: 0,
+                        enumerator_created: false,
+                        ..
+                    }
+                }
+            ));
+            let state = k.native_title_users_snapshot().unwrap();
+            assert_eq!(state.successful_queries, n as u64 + 1);
+            assert_eq!(state.generation, 0);
+            assert!(state.slots.iter().all(Option::is_none));
+            assert_eq!(
+                m.memory.read::<8>(GuestAddr(STACK + 244), 4).unwrap(),
+                [0xa5; 8]
+            );
+        }
+    }
+
+    #[test]
+    fn achievement_request_needs_explicit_registry_and_occupied_user_needs_real_backend() {
+        let (mut m, mut k) = achievement_fixture();
+        assert!(k.call(&mut m, ACHIEVEMENTS).is_err());
+        assert!(k.native_title_users_snapshot().is_none());
+        assert!(!k.calls.last().unwrap().completed);
+        k.enable_native_title_users().unwrap();
+        k.bind_native_local_profile(0, key("actual-pc-profile"))
+            .unwrap();
+        let before = k.native_title_users_snapshot();
+        assert!(k.call(&mut m, ACHIEVEMENTS).is_err());
+        assert_eq!(k.native_title_users_snapshot(), before);
+        assert!(k.calls.last().unwrap().outputs.is_empty());
+        assert!(!k.calls.last().unwrap().completed);
+        k.unbind_native_local_profile(0).unwrap();
+        k.bind_native_local_profile(1, key("different-user"))
+            .unwrap();
+        k.call(&mut m, ACHIEVEMENTS).unwrap();
+        assert_eq!(m.ctx.gpr[3], 1317);
+        let after = k.native_title_users_snapshot().unwrap();
+        assert!(after.slots[0].is_none());
+        assert!(after.slots[1].is_some());
+        assert_eq!(after.successful_queries, 1);
+    }
+
+    #[test]
+    fn achievement_request_rejects_unknown_actual_inputs_other_forms_and_output_aliases() {
+        for case in 0..22 {
+            let (mut m, mut k) = achievement_fixture();
+            k.enable_native_title_users().unwrap();
+            match case {
+                0..8 => m.invalidate_gpr(3 + case, 0x1234),
+                8 => m.ctx.gpr[3] = 1,
+                9 => m.ctx.gpr[4] = 1,
+                10 => m.ctx.gpr[5] = 1 << 40,
+                11 => m.ctx.gpr[6] = u64::from(u32::MAX) | (1 << 40),
+                12 => m.ctx.gpr[6] = 0,
+                13 => m.ctx.gpr[7] = 1,
+                14 => m.ctx.gpr[8] = 0,
+                15 => m.ctx.gpr[8] = 51,
+                16 => m.ctx.gpr[9] += 4,
+                17 => m.ctx.gpr[10] = m.ctx.gpr[9],
+                18 => m.ctx.gpr.swap(9, 10),
+                19 => m.ctx.gpr[9] |= 1 << 40,
+                20 => m.ctx.gpr[10] = 0xffff_fffc,
+                _ => m.ctx.gpr[4] |= 1 << 40,
+            }
+            let before = k.native_title_users_snapshot();
+            let regs = m.ctx.gpr;
+            let bytes = m.memory.read::<512>(GuestAddr(STACK), 16).unwrap();
+            assert!(k.call(&mut m, ACHIEVEMENTS).is_err(), "case{case}");
+            assert_eq!(m.ctx.gpr, regs);
+            assert_eq!(k.native_title_users_snapshot(), before);
+            assert_eq!(m.memory.read::<512>(GuestAddr(STACK), 16).unwrap(), bytes);
+            assert!(k.calls.last().unwrap().outputs.is_empty());
+            assert!(!k.calls.last().unwrap().completed);
+        }
+    }
+
+    #[test]
+    fn achievement_request_rejects_wrong_owner_stack_caller_and_overflow_transactionally() {
+        for case in 0..14 {
+            let (mut m, mut k) = achievement_fixture();
+            k.enable_native_title_users().unwrap();
+            match case {
+                0 => m.invalidate_gpr(13, 0x1234),
+                1 => m.ctx.gpr[13] = 0x6200,
+                2 => m.exclusive_single_thread = false,
+                3 => m.ctx.lr += 4,
+                4 => m.last_pc = Some(0x82c6_febc),
+                5 => m.ctx.gpr[1] += 4,
+                6 => m.invalidate_gpr(1, 0x1234),
+                7 => {
+                    k.virtual_memory = crate::virtual_memory::NativeVirtualMemory::for_title(
+                        0x82000000, 0x1000000, STACK, 460,
+                    )
+                }
+                8 => m.memory.store_u32(GuestAddr(STACK), STACK + 144).unwrap(),
+                9 => m.memory.store_u32(GuestAddr(STACK + 152), 0).unwrap(),
+                10 => m.memory.store_u32(GuestAddr(STACK + 456), 0).unwrap(),
+                11 => m.memory.store_u32(GuestAddr(0x82c6_feb8), 0).unwrap(),
+                12 => m.memory.store_u32(GuestAddr(0x828e_bfc4), 0).unwrap(),
+                _ => k.title_users.as_mut().unwrap().queries = u64::MAX,
+            }
+            let before = k.native_title_users_snapshot();
+            let regs = m.ctx.gpr;
+            let bytes = m.memory.read::<512>(GuestAddr(STACK), 16).unwrap();
+            assert!(k.call(&mut m, ACHIEVEMENTS).is_err(), "case{case}");
+            assert_eq!(m.ctx.gpr, regs);
+            assert_eq!(k.native_title_users_snapshot(), before);
+            assert_eq!(m.memory.read::<512>(GuestAddr(STACK), 16).unwrap(), bytes);
+            assert!(k.calls.last().unwrap().outputs.is_empty());
+            assert!(!k.calls.last().unwrap().completed);
+        }
     }
 
     #[test]
