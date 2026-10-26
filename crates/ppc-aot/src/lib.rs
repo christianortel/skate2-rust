@@ -57,7 +57,7 @@ enum InstructionError {
 
 fn floating_result(destination: usize, call: &str, integer_result: bool) -> String {
     let status = if integer_result {
-        // FCTIDZ leaves classification architecturally undefined. Zero is only
+        // FCTID/FCTIDZ leave classification architecturally undefined. Zero is only
         // its stored representation; the separate mask prevents a parity claim.
         "m.ctx.fpscr = status & !0x1f000; m.ctx.fpscr_unknown_mask |= 0x1f000;"
     } else {
@@ -427,6 +427,9 @@ pub fn emit_with_options(
                 31 if xo == 986 && b == 0 && w & 1 == 0 => {
                     format!("m.ctx.gpr[{a}] = m.ctx.gpr[{d}] as i32 as i64 as u64;")
                 }
+                31 if xo == 986 && b == 0 && w & 1 != 0 => {
+                    format!("let value = m.ctx.gpr[{d}] as i32 as i64 as u64; m.record_result(value)?; m.ctx.gpr[{a}] = value;")
+                }
                 31 if xo == 457 && w & 1 == 0 => format!(
                     "m.ctx.gpr[{d}] = m.ctx.gpr[{a}].checked_div(m.ctx.gpr[{b}]).ok_or(Fault::UnsupportedIntegerState)?;"
                 ),
@@ -488,6 +491,12 @@ pub fn emit_with_options(
                 31 if xo == 23 && w & 1 == 0 => format!(
                     "m.ctx.gpr[{d}] = u64::from(m.memory.load_u32(m.indexed_ea({a},{b}))?);"
                 ),
+                31 if xo == 341 && w & 1 == 0 => format!(
+                    "m.ctx.gpr[{d}] = m.memory.load_u32_ram(m.indexed_ea({a},{b}))? as i32 as i64 as u64;"
+                ),
+                31 if xo == 534 && w & 1 == 0 => format!(
+                    "m.ctx.gpr[{d}] = u64::from(m.memory.load_u32_ram(m.indexed_ea({a},{b}))?.swap_bytes());"
+                ),
                 31 if xo == 87 && w & 1 == 0 => format!(
                     "m.ctx.gpr[{d}] = u64::from(m.memory.read::<1>(m.indexed_ea({a},{b}),1)?[0]);"
                 ),
@@ -500,6 +509,16 @@ pub fn emit_with_options(
                 31 if xo == 539 && w & 1 == 0 => format!(
                     "m.ctx.gpr[{a}] = m.ctx.gpr[{d}].checked_shr((m.ctx.gpr[{b}] & 127) as u32).unwrap_or(0);"
                 ),
+                31 if xo == 27 && w & 1 == 0 => format!(
+                    "m.ctx.gpr[{a}] = m.ctx.gpr[{d}].checked_shl((m.ctx.gpr[{b}] & 127) as u32).unwrap_or(0);"
+                ),
+                31 if xo == 536 && w & 1 == 0 => format!(
+                    "m.ctx.gpr[{a}] = u64::from((m.ctx.gpr[{d}] as u32).checked_shr((m.ctx.gpr[{b}] & 63) as u32).unwrap_or(0));"
+                ),
+                31 if (w >> 2) & 511 == 413 && w & 1 == 0 => {
+                    let shift = ((w >> 11) & 31) | ((w & 2) << 4);
+                    format!("let source = m.ctx.gpr[{d}]; let value = ((source as i64) >> {shift}) as u64; let carry = source >> 63 != 0 && source & ((1_u64 << {shift}) - 1) != 0; m.ctx.xer = (m.ctx.xer & !0x20000000) | (u32::from(carry) << 29); m.ctx.gpr[{a}] = value;")
+                }
                 40 => format!(
                     "m.ctx.gpr[{d}] = u64::from(u16::from_be_bytes(m.memory.read(m.ea({a},{imm}),2)?));"
                 ),
@@ -520,6 +539,9 @@ pub fn emit_with_options(
                 31 if xo == 149 && w & 1 == 0 => {
                     format!("m.memory.store_u64(m.indexed_ea({a},{b}),m.ctx.gpr[{d}])?;")
                 }
+                31 if xo == 183 && a != 0 && w & 1 == 0 => format!(
+                    "let ea = m.indexed_ea({a},{b}); let value = m.ctx.gpr[{d}] as u32; m.memory.store_u32(ea,value)?; m.ctx.gpr[{a}] = u64::from(ea.0);"
+                ),
                 31 if xo == 215 && w & 1 == 0 => {
                     format!("m.memory.write(m.indexed_ea({a},{b}),[m.ctx.gpr[{d}] as u8],1)?;")
                 }
@@ -686,6 +708,10 @@ pub fn emit_with_options(
                         false,
                     )
                 }
+                59 if xo & 31 == 28 && w & 1 == 0 => {
+                    let c = (w >> 6) & 31;
+                    floating_result(d, &format!("ppc_runtime::bounded_fmsubs(m.ctx.fpr[{a}],m.ctx.fpr[{c}],m.ctx.fpr[{b}],m.ctx.fpscr)"), false)
+                }
                 59 if xo & 31 == 29 && w & 1 == 0 => {
                     let c = (w >> 6) & 31;
                     floating_result(
@@ -693,6 +719,22 @@ pub fn emit_with_options(
                         &format!("ppc_runtime::bounded_fmadds(m.ctx.fpr[{a}],m.ctx.fpr[{c}],m.ctx.fpr[{b}],m.ctx.fpscr)"),
                         false,
                     )
+                }
+                63 if xo == 814 && w & 1 == 0 && a == 0 => floating_result(
+                    d, &format!("ppc_runtime::bounded_fctid(m.ctx.fpr[{b}],m.ctx.fpscr)"), true
+                ),
+                63 if [18,25,28,29,30].contains(&(xo & 31)) && w & 1 == 0
+                    && (xo & 31 != 25 || b == 0) && (xo & 31 != 18 || (w >> 6) & 31 == 0) => {
+                    let c = (w >> 6) & 31;
+                    let call = match xo & 31 {
+                        18 => format!("ppc_runtime::bounded_fdiv(m.ctx.fpr[{a}],m.ctx.fpr[{b}],m.ctx.fpscr)"),
+                        25 => format!("ppc_runtime::bounded_fmul(m.ctx.fpr[{a}],m.ctx.fpr[{c}],m.ctx.fpscr)"),
+                        operation => {
+                            let name = match operation {28 => "bounded_fmsub",29 => "bounded_fmadd",_ => "bounded_fnmsub"};
+                            format!("ppc_runtime::{name}(m.ctx.fpr[{a}],m.ctx.fpr[{c}],m.ctx.fpr[{b}],m.ctx.fpscr)")
+                        }
+                    };
+                    floating_result(d, &call, false)
                 }
                 63 if [12, 815, 846].contains(&xo) && w & 1 == 0 && a == 0 => {
                     let name = match xo {
@@ -743,6 +785,12 @@ pub fn emit_with_options(
                         "let source = if fsel_nonnegative(m.ctx.fpr[{a}]) {{ {c} }} else {{ {b} }}; let integer = m.fpr_has_integer_origin(source); m.ctx.fpr[{d}] = m.ctx.fpr[source]; m.set_fpr_integer_origin({d},integer);"
                     )
                 }
+                31 if xo == 535 && w & 1 == 0 => format!(
+                    "m.ctx.fpr[{d}] = exact_lfs(m.memory.load_u32(m.indexed_ea({a},{b}))?,m.ctx.fpscr)?; m.set_fpr_integer_origin({d},false);"
+                ),
+                31 if xo == 663 && w & 1 == 0 => format!(
+                    "m.memory.store_u32(m.indexed_ea({a},{b}), exact_stfs(m.ctx.fpr[{d}],m.ctx.fpscr)?)?;"
+                ),
                 31 if xo == 983 && w & 1 == 0 => {
                     format!("m.store_fpr_word({d},m.indexed_ea({a},{b}))?;")
                 }
@@ -766,6 +814,12 @@ pub fn emit_with_options(
                 }
                 31 if xo == 28 && w & 1 == 0 => {
                     format!("m.ctx.gpr[{a}] = m.ctx.gpr[{d}] & m.ctx.gpr[{b}];")
+                }
+                31 if xo == 28 && w & 1 != 0 => {
+                    format!("let value = m.ctx.gpr[{d}] & m.ctx.gpr[{b}]; m.record_result(value)?; m.ctx.gpr[{a}] = value;")
+                }
+                31 if xo == 412 && w & 1 == 0 => {
+                    format!("m.ctx.gpr[{a}] = m.ctx.gpr[{d}] | !m.ctx.gpr[{b}];")
                 }
                 31 if (xo == 60 || xo == 316) && w & 1 == 0 => {
                     let op = if xo == 60 { "& !" } else { "^" };

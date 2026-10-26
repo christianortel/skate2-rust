@@ -3,7 +3,12 @@
 #![forbid(unsafe_code)]
 
 pub mod process;
+mod scalar_fp;
 pub mod vector_fp;
+pub use scalar_fp::{
+    bounded_fctid, bounded_fdiv, bounded_fmadd, bounded_fmsub, bounded_fmsubs, bounded_fmul,
+    bounded_fnmsub,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GuestAddr(pub u32);

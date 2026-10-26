@@ -50,6 +50,9 @@ fn rotate_insert(source: u32, target: u32, shift: u32, begin: u32) -> u32 {
         | ((shift & 32) >> 4)
 }
 fn main() {
+    write_scalar_frontier_fixtures();
+    write_gamma_scalar_fixtures();
+    write_indexed_single_memory_fixtures();
     write_indexed_halfword_load_fixtures();
     write_ds_word_algebraic_fixtures();
     write_formatter_integer_fixtures();
@@ -1781,6 +1784,119 @@ fn main() {
     std::fs::write(out.join("process_threads.rs"), source).expect("write process fixtures");
 }
 
+fn write_scalar_frontier_fixtures() {
+    const BASE: u32 = 0xb00000;
+    let mut image = Vec::new();
+    let mut functions = Vec::new();
+    let mut cases = Vec::new();
+    let mut append = |word: u32, class, d, a, b, shift| {
+        let address = BASE + image.len() as u32;
+        image.extend_from_slice(&word.to_be_bytes());
+        image.extend_from_slice(&0x4e800020_u32.to_be_bytes());
+        functions.push(emitter::Function {
+            address,
+            instructions: 2,
+        });
+        cases.push((address, class, d, a, b, shift));
+        address
+    };
+    for class in 0..9_u32 {
+        if class == 5 {
+            for d in 0..32 {
+                for a in [d, (d + 1) % 32] {
+                    for shift in [0, 1, 2, 31, 32, 63] {
+                        let word = (31 << 26)
+                            | (d << 21)
+                            | (a << 16)
+                            | ((shift & 31) << 11)
+                            | (413 << 2)
+                            | ((shift >> 5) << 1);
+                        append(word, class, d, a, 0, shift);
+                    }
+                }
+            }
+            continue;
+        }
+        for r in 0..32 {
+            for (d, a, mut b) in [
+                (r, (r + 1) % 32, (r + 2) % 32),
+                (r, r, r),
+                (r, (r + 1) % 32, r),
+                (r, r, (r + 1) % 32),
+            ] {
+                if class == 8 && a == 0 {
+                    continue;
+                }
+                if class == 2 {
+                    b = 0;
+                }
+                let xo = [412, 28, 986, 27, 536, 0, 534, 341, 183][class as usize];
+                let word = (31 << 26)
+                    | (d << 21)
+                    | (a << 16)
+                    | (b << 11)
+                    | (xo << 1)
+                    | u32::from(class == 1 || class == 2);
+                append(word, class, d, a, b, 0);
+            }
+        }
+    }
+    let mut actual = Vec::new();
+    // Individual original instruction words; no original function is public.
+    for word in [
+        0x7d01616e_u32,
+        0x7d605c2c,
+        0x7d274aaa,
+        0x7d4a4c30,
+        0x7d2b5836,
+        0x7d043b38,
+        0x7d6b5039,
+        0x7d681674,
+        0x7d4a07b5,
+    ] {
+        let xo = (word >> 1) & 1023;
+        let class = match xo {
+            412 => 0,
+            28 => 1,
+            986 => 2,
+            27 => 3,
+            536 => 4,
+            826 | 827 => 5,
+            534 => 6,
+            341 => 7,
+            183 => 8,
+            _ => unreachable!(),
+        };
+        let shift = if class == 5 {
+            ((word >> 11) & 31) | ((word & 2) << 4)
+        } else {
+            0
+        };
+        let entry = append(
+            word,
+            class,
+            (word >> 21) & 31,
+            (word >> 16) & 31,
+            (word >> 11) & 31,
+            shift,
+        );
+        actual.push((entry, word));
+    }
+    let mut source = emitter::emit(&image, BASE, &functions)
+        .expect("canonical scalar frontier fixtures translate");
+    source.push_str("\npub const CASES:&[(u32,u32,usize,usize,usize,u32)]=&[\n");
+    for (entry, class, d, a, b, shift) in cases {
+        source.push_str(&format!("({entry},{class},{d},{a},{b},{shift}),\n"));
+    }
+    source.push_str("];\npub const ACTUAL:&[(u32,u32)]=&[\n");
+    for (entry, word) in actual {
+        source.push_str(&format!("({entry},{word}),\n"));
+    }
+    source.push_str("];\n");
+    let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR"));
+    std::fs::write(out.join("scalar_frontier.rs"), source).expect("write scalar frontier fixtures");
+}
+
 fn write_packed_word_store_fixture() {
     let programs: &[(u32, &[u32])] = &[
         (0x290000, &[0x91230006, 0x91430002, 0x4e800020]), // stw r9,6(r3); stw r10,2(r3); blr
@@ -2099,4 +2215,104 @@ fn write_vector_byte_splat_fixtures() {
     .expect("byte splat fixtures and explicit reserved-form boundaries translate");
     source.push_str(&metadata);
     std::fs::write(out.join("vector_byte_splat.rs"), source).expect("write byte splat fixtures");
+}
+
+fn write_indexed_single_memory_fixtures() {
+    const BASE: u32 = 0x900000;
+    let mut programs = Vec::new();
+    for d in 0..32 {
+        for (a, b) in [((d + 1) % 32, (d + 7) % 32), (d, d), (0, d), (d, 0)] {
+            let slot = programs.len() as u32 / 2;
+            for (store, xo) in [(false, 535), (true, 663)] {
+                programs.push((
+                    BASE + slot * 32 + u32::from(store) * 16,
+                    x_form(d, a, b, xo, false),
+                ));
+            }
+        }
+    }
+    programs.extend([(BASE + 0x1000, 0x7dbe4c2e), (BASE + 0x1010, 0x7fde2d2e)]);
+    let mut image = vec![0; 0x1020];
+    let functions: Vec<_> = programs
+        .into_iter()
+        .map(|(address, word)| {
+            let start = (address - BASE) as usize;
+            image[start..start + 4].copy_from_slice(&word.to_be_bytes());
+            image[start + 4..start + 8].copy_from_slice(&0x4e800020_u32.to_be_bytes());
+            emitter::Function {
+                address,
+                instructions: 2,
+            }
+        })
+        .collect();
+    let source = emitter::emit(&image, BASE, &functions)
+        .expect("canonical indexed single memory fixtures must translate");
+    let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    std::fs::write(out.join("indexed_single_memory.rs"), source)
+        .expect("write indexed single memory fixture");
+}
+
+fn write_gamma_scalar_fixtures() {
+    const BASE: u32 = 0xa00000;
+    let mut image = Vec::new();
+    let mut functions = Vec::new();
+    let mut cases = Vec::new();
+    for class in 0..7_u32 {
+        for (d, mut a, mut c, mut b) in [
+            (7, 1, 2, 3),
+            (1, 1, 2, 3),
+            (2, 1, 2, 3),
+            (3, 1, 2, 3),
+            (0, 1, 2, 3),
+            (7, 0, 2, 3),
+            (7, 1, 0, 3),
+            (7, 1, 2, 0),
+            (0, 0, 0, 0),
+            (31, 30, 29, 28),
+        ] {
+            let address = BASE + image.len() as u32;
+            let word: u32 = if class == 6 {
+                a = 0;
+                c = 0;
+                (63 << 26) | (d << 21) | (b << 11) | (814 << 1)
+            } else {
+                let xo = match class {
+                    0 => 28,
+                    1 => {
+                        b = 0;
+                        25
+                    }
+                    2 => 29,
+                    3 => 28,
+                    4 => 30,
+                    _ => {
+                        c = 0;
+                        18
+                    }
+                };
+                ((if class == 0 { 59 } else { 63 }) << 26)
+                    | (d << 21)
+                    | (a << 16)
+                    | (b << 11)
+                    | (c << 6)
+                    | (xo << 1)
+            };
+            image.extend_from_slice(&word.to_be_bytes());
+            image.extend_from_slice(&0x4e800020u32.to_be_bytes());
+            functions.push(emitter::Function {
+                address,
+                instructions: 2,
+            });
+            cases.push((address, class, d, a, c, b));
+        }
+    }
+    let mut source = emitter::emit(&image, BASE, &functions)
+        .expect("canonical renderer scalar FP fixtures must translate");
+    source.push_str("\npub const CASES:&[(u32,u32,usize,usize,usize,usize)]=&[\n");
+    for (address, class, d, a, c, b) in cases {
+        source.push_str(&format!("(0x{address:08x},{class},{d},{a},{c},{b}),\n"));
+    }
+    source.push_str("];\n");
+    let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    std::fs::write(out.join("gamma_scalar.rs"), source).expect("write renderer scalar FP fixtures");
 }
