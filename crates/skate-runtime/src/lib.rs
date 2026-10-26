@@ -20,6 +20,7 @@ mod synchronization;
 mod system_telemetry;
 mod thread_objects;
 mod thread_runtime;
+mod tick_count;
 mod time;
 mod timebase;
 mod timer;
@@ -67,6 +68,7 @@ pub use thread_runtime::{
     ChildThreadLayout, ChildThreadSnapshot, CommittedThreadSpawn, PreparedThreadSpawn,
     ThreadCreateRequest, ThreadExitRequest, ThreadResumeRequest, ThreadServiceRequest,
 };
+pub use tick_count::{NativeTickCountRead, NativeTickCountSnapshot};
 pub use timebase::{SKATE2_TIMEBASE_HZ, TimebaseRead, TimebaseSnapshot};
 pub use timer::{TimerArmReceipt, TimerWaitPoll};
 pub use timer_wait::TimerWaitRequest;
@@ -191,6 +193,7 @@ pub struct NativeKernel {
     system_telemetry: Option<system_telemetry::NativeSystemTelemetry>,
     title_address: Option<title_address::NativeTitleAddress>,
     timebase: timebase::NativeTimebase,
+    tick_count: Option<tick_count::NativeTickCount>,
     delays: delay_wait::NativeDelays,
     thread_objects: thread_objects::NativeThreadObjects,
     thread_runtime: thread_runtime::NativeThreadRuntime,
@@ -363,6 +366,7 @@ impl BootState {
             system_telemetry: None,
             title_address: None,
             timebase: timebase::NativeTimebase::default(),
+            tick_count: None,
             delays: delay_wait::NativeDelays::default(),
             thread_objects: thread_objects::NativeThreadObjects::new(
                 layout.initial_thread,
@@ -473,6 +477,9 @@ impl NativeKernel {
 }
 
 impl Services for NativeKernel {
+    fn checkpoint(&mut self, machine: &mut Machine, pc: u32) -> std::result::Result<(), Fault> {
+        self.refresh_native_tick_count(machine, pc)
+    }
     fn read_timebase(
         &mut self,
         _machine: &mut Machine,
@@ -1193,6 +1200,7 @@ mod tests {
             system_telemetry: None,
             title_address: None,
             timebase: timebase::NativeTimebase::default(),
+            tick_count: None,
             delays: delay_wait::NativeDelays::default(),
             thread_objects: thread_objects::NativeThreadObjects::new(0x4000, 0x9000),
             thread_runtime: thread_runtime::NativeThreadRuntime::new(vec![0; 8], 64, 262144),

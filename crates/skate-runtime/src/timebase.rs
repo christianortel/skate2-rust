@@ -1,4 +1,4 @@
-//! Native monotonic time for the reached original MFTB instruction boundary.
+//! Shared native monotonic epoch for MFTB and the reached millisecond data field.
 use serde::Serialize;
 use std::time::{Duration, Instant};
 
@@ -51,6 +51,18 @@ fn scale_nanoseconds(nanoseconds: u128) -> Option<u64> {
 }
 
 impl NativeTimebase {
+    pub(super) fn read_milliseconds(&mut self) -> Result<(u128, u64), TimebaseError> {
+        let elapsed = Instant::now()
+            .checked_duration_since(self.epoch)
+            .ok_or(TimebaseError::BeforeEpoch)?;
+        if self.last_elapsed.is_some_and(|previous| elapsed < previous) {
+            return Err(TimebaseError::Reversed);
+        }
+        let milliseconds =
+            u64::try_from(elapsed.as_millis()).map_err(|_| TimebaseError::Overflow)?;
+        self.last_elapsed = Some(elapsed);
+        Ok((elapsed.as_nanos(), milliseconds))
+    }
     pub(super) fn snapshot(&self) -> TimebaseSnapshot {
         TimebaseSnapshot {
             source: "std::time::Instant",
