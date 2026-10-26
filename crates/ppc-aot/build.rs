@@ -51,6 +51,7 @@ fn rotate_insert(source: u32, target: u32, shift: u32, begin: u32) -> u32 {
 }
 fn main() {
     write_indexed_halfword_load_fixtures();
+    write_ds_word_algebraic_fixtures();
     write_vector_byte_splat_fixtures();
     write_add_record_fixtures();
     write_floating_fused_fixtures();
@@ -1776,6 +1777,38 @@ fn main() {
     let source =
         emitter::emit(&image, 0x1d0000, &functions).expect("native process fixtures translate");
     std::fs::write(out.join("process_threads.rs"), source).expect("write process fixtures");
+}
+
+fn write_ds_word_algebraic_fixtures() {
+    let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR"));
+    let mut image = Vec::new();
+    let mut functions = Vec::new();
+    let mut metadata = String::from("pub const CASES: &[(u32,usize,usize,i16)] = &[\n");
+    for d in 0..32 {
+        for a in [0, d, (d + 1) % 32] {
+            for displacement in [-32768_i16, -4660, -4, 0, 4, 4660, 32764] {
+                let address = 0x260000 + image.len() as u32;
+                let word = (58 << 26)
+                    | (d as u32) << 21
+                    | (a as u32) << 16
+                    | u32::from(displacement as u16 & !3)
+                    | 2;
+                image.extend_from_slice(&word.to_be_bytes());
+                image.extend_from_slice(&0x4e800020_u32.to_be_bytes());
+                functions.push(emitter::Function {
+                    address,
+                    instructions: 2,
+                });
+                metadata.push_str(&format!("({address},{d},{a},{displacement}),\n"));
+            }
+        }
+    }
+    metadata.push_str("];\n");
+    let mut source = emitter::emit(&image, 0x260000, &functions)
+        .expect("strict DS-form word algebraic load fixtures translate");
+    source.push_str(&metadata);
+    std::fs::write(out.join("ds_word_algebraic.rs"), source)
+        .expect("write DS-form word algebraic load fixtures");
 }
 
 fn write_indexed_halfword_load_fixtures() {

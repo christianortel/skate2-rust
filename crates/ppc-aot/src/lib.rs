@@ -545,6 +545,10 @@ pub fn emit_with_options(
                 58 if w & 3 == 0 => {
                     format!("m.ctx.gpr[{d}] = m.memory.load_u64_ram(m.ea({a},{imm}))?;")
                 }
+                58 if w & 3 == 2 => format!(
+                    "m.ctx.gpr[{d}] = m.memory.load_u32_ram(m.ea({a},{}))? as i32 as i64 as u64;",
+                    imm & !3
+                ),
                 50 => {
                     format!(
                         "m.ctx.fpr[{d}] = f64::from_bits(m.memory.load_u64(m.ea({a},{imm}))?); m.set_fpr_integer_origin({d},false);"
