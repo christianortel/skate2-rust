@@ -53,6 +53,7 @@ fn main() {
     write_indexed_halfword_load_fixtures();
     write_ds_word_algebraic_fixtures();
     write_formatter_integer_fixtures();
+    write_packed_word_store_fixture();
     write_vector_byte_splat_fixtures();
     write_add_record_fixtures();
     write_floating_fused_fixtures();
@@ -1778,6 +1779,27 @@ fn main() {
     let source =
         emitter::emit(&image, 0x1d0000, &functions).expect("native process fixtures translate");
     std::fs::write(out.join("process_threads.rs"), source).expect("write process fixtures");
+}
+
+fn write_packed_word_store_fixture() {
+    let programs: &[(u32, &[u32])] = &[
+        (0x290000, &[0x91230006, 0x91430002, 0x4e800020]), // stw r9,6(r3); stw r10,2(r3); blr
+        (0x29000c, &[0x91230006, 0x4e800020]),             // isolate one faulting word store
+    ];
+    let mut image = Vec::new();
+    let mut functions = Vec::new();
+    for &(address, words) in programs {
+        image.extend(words.iter().flat_map(|word| word.to_be_bytes()));
+        functions.push(emitter::Function {
+            address,
+            instructions: words.len(),
+        });
+    }
+    let source = emitter::emit(&image, 0x290000, &functions)
+        .expect("strict packed ordinary RAM word stores translate");
+    let out = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap());
+    std::fs::write(out.join("packed_word_store.rs"), source)
+        .expect("write packed word-store fixture");
 }
 
 fn write_formatter_integer_fixtures() {

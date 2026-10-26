@@ -292,6 +292,13 @@ impl GuestMemory {
     pub fn store_u32(&mut self, address: GuestAddr, value: u32) -> Result<(), Fault> {
         self.write(address, value.to_be_bytes(), 4)
     }
+    /// Ordinary big-endian RAM word store, including unaligned addresses.
+    /// Validate one complete owned mapping and segment before any bytes change.
+    /// Device/cache-inhibited memory and atomic access are unsupported.
+    pub fn store_u32_ram(&mut self, address: GuestAddr, value: u32) -> Result<(), Fault> {
+        Self::validate_ram_scalar_boundary(address, 4)?;
+        self.write(address, value.to_be_bytes(), 1)
+    }
     pub fn load_u64(&self, address: GuestAddr) -> Result<u64, Fault> {
         Ok(u64::from_be_bytes(self.read(address, 8)?))
     }

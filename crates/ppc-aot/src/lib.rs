@@ -547,7 +547,7 @@ pub fn emit_with_options(
                 34 => format!(
                     "m.ctx.gpr[{d}] = u64::from(m.memory.read::<1>(m.ea({a},{imm}),1)?[0]);"
                 ),
-                36 => format!("m.memory.store_u32(m.ea({a},{imm}), m.ctx.gpr[{d}] as u32)?;"),
+                36 => format!("m.memory.store_u32_ram(m.ea({a},{imm}), m.ctx.gpr[{d}] as u32)?;"),
                 35 if a != 0 && a != d => format!(
                     "let ea = m.ea({a},{imm}); let value = m.memory.read::<1>(ea,1)?[0]; m.ctx.gpr[{d}] = u64::from(value); m.ctx.gpr[{a}] = u64::from(ea.0);"
                 ),
